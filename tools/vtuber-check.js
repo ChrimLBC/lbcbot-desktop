@@ -364,12 +364,20 @@ function standIn() {
         // The camera unplugged while it runs: the page stops and says so, its shortcuts let go (not "Tracking" over a frozen picture).
         await page.click('#vt-go');
         const again = await until(async () => (await stats()).faces >= 5, 30000);
+        // (…while a shortcut is being changed: the recording ends with it, so the next key pressed anywhere isn't taken as the shortcut.)
+        const keyBefore = await page.textContent('.vt-mood[data-mood="relaxed"] .vt-key');
+        await page.click('.vt-mood[data-mood="relaxed"] .vt-key');
         await page.evaluate(() => window.__checkCamera.getVideoTracks().forEach((t) => t.stop()));
         const unplugged = await until(async () => (await stats()).phase === 'off' && /camera stopped/.test(await page.textContent('#vt-why')), 3000);
         const heldUnplugged = await app.evaluate(() => global.__vtuberTestKeys.held());
         check('the camera unplugged: the page stops and says so, its shortcuts let go', !!again && !!unplugged && heldUnplugged.length === 0,
             { phase: (await stats()).phase, why: await page.textContent('#vt-why'), held: heldUnplugged });
         if (unplugged) await shot('11-camera-stopped');
+        const recording = await page.evaluate(() => !!document.querySelector('.is-listening'));
+        await page.keyboard.press('Control+Shift+K');
+        const keyAfter = await page.textContent('.vt-mood[data-mood="relaxed"] .vt-key');
+        check('…a shortcut being changed then stops being changed (a key pressed after is not taken)', !recording && keyAfter === keyBefore,
+            { recording, keyBefore, keyAfter });
         await app.evaluate(({ ipcMain }) => {
             ipcMain.removeHandler('vtuber-start');
             ipcMain.handle('vtuber-start', () => ({ ok: false, blocked: 'mac' }));

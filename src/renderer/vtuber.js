@@ -174,6 +174,7 @@ function fail(run, { why, blocked = false }) {
     if (run !== state.run) return;
     state.run += 1;
     release();
+    endListen(); // (a shortcut being recorded on a chip that's now hidden would take the next key pressed anywhere)
     Object.assign(state, { phase: 'off', why, blocked });
     api.stop().catch(() => {});
     paint();
@@ -182,6 +183,7 @@ function fail(run, { why, blocked = false }) {
 function stop() {
     state.run += 1;
     release();
+    endListen();
     Object.assign(state, { phase: 'off', why: '', blocked: false });
     paint();
     api.stop().catch(() => {});
@@ -502,8 +504,10 @@ window.vtuberStats = () => {
     wire();
     const got = await api.get();
     if (got) Object.assign(state, { settings: got.settings, status: got.status, platform: got.platform });
-    // (The page was loaded again while main still ran: they start from the same place, stopped.)
-    if (state.status && state.status.tracking) state.status = await api.stop();
+    // (The page was loaded again while main still ran, or while a Start waited on the camera question: they start from the same place,
+    // stopped. Always, as a Start still waiting reports not tracking yet.)
+    const stopped = await api.stop();
+    if (stopped) state.status = stopped;
     paint();
     listCameras();
 })();
