@@ -4,10 +4,13 @@
     <meta charset="utf-8" />
     <!-- Local files only, so a strict CSP costs nothing and closes off script injection through a log line or an
          overlay name. The one remote origin is Twitch's box-art CDN, for images only: the category pictures in
-         Stream setup. Note style-src 'self' forbids inline styles, so everything visual lives in renderer.css. -->
+         Stream setup. Note style-src 'self' forbids inline styles, so everything visual lives in renderer.css.
+         The VTuber page's face tracker (2026-12-06, VT-9) adds the two things it can't run without, both local:
+         'wasm-unsafe-eval' to compile MediaPipe's WebAssembly (not eval: no script text can be run from a string),
+         and connect-src 'self' to read that wasm and the face model from the app's own files. -->
 
     <meta http-equiv="Content-Security-Policy"
-          content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data: https://static-cdn.jtvnw.net;" />
+          content="default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: https://static-cdn.jtvnw.net;" />
     <title>LBCBot</title>
     <link rel="stylesheet" href="renderer.css" />
 </head>
@@ -38,6 +41,7 @@
             <button type="button" class="nav__item" data-pane="templates"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span>Stream Planner</span></button>
             <button type="button" class="nav__item is-active" data-pane="dashboards"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg><span>Dashboards</span></button>
             <button type="button" class="nav__item" data-pane="overlays"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>Overlays</span></button>
+            <button type="button" class="nav__item" data-pane="vtuber"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg><span>VTuber</span></button>
             <button type="button" class="nav__item" data-pane="activity"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg><span>Activity</span></button>
         </nav>
 
@@ -433,6 +437,83 @@
             </div>
         </section>
 
+        <!-- -------------------------------------------------------------- VTuber -->
+        <!--
+          The VTuber page (2026-12-06, VT-9): the camera moves the 3D avatar in OBS. MediaPipe reads the face here (vtuber.js), main
+          sends each frame to OBS (main/vtuber.js), only while an overlay whose avatar follows the face is showing. One card: the camera
+          picture with the face drawn on it, the camera, Calibrate and Start; under it where the frames are going. The moods (VRM's five,
+          set by hand as VSeeFace, VTube Studio and Warudo set them) appear once it runs: their shortcuts are only held while it runs.
+        -->
+        <section class="pane" id="pane-vtuber">
+            <header class="pane__head">
+                <span class="pane__mark"><svg class="pane__mark-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>
+                <h2>VTuber</h2>
+                <p class="pane__sub">Your camera moves your avatar in OBS. The picture stays on this computer.</p>
+            </header>
+
+            <section class="card vt-card">
+                <div class="vt-view" id="vt-view">
+                    <canvas class="vt-view__pic" id="vt-pic" width="640" height="360"></canvas>
+                    <span class="pill vt-view__state" id="vt-state" hidden></span>
+                    <div class="vt-view__empty" id="vt-empty">
+                        <svg class="vt-view__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+                        <p class="vt-view__why" id="vt-why" role="alert"></p>
+                        <button type="button" class="obs-link vt-view__fix" id="vt-camera-settings" hidden>Open camera settings</button>
+                    </div>
+                </div>
+
+                <div class="row vt-bar">
+                    <select id="vt-camera" title="Camera" aria-label="Camera"></select>
+                    <span class="vt-bar__cam" id="vt-camera-name"></span>
+                    <button type="button" class="icon-btn vt-bar__cal" id="vt-calibrate" title="Calibrate: sit as you usually do, look at the screen, then press" aria-label="Calibrate"><svg class="vt-cal__aim" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg><svg class="vt-cal__done" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></button>
+                    <button type="button" class="primary vt-bar__go" id="vt-go"><svg class="vt-go__start" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg><svg class="vt-go__stop" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg><span id="vt-go-label">Start</span></button>
+                </div>
+
+                <!-- Where the frames are going, or why they aren't: one line, its height kept, so nothing moves as it changes. -->
+                <div class="vt-obs" id="vt-obs">
+                    <span class="dot dot--off" id="vt-obs-dot"></span>
+                    <span class="vt-obs__text" id="vt-obs-text"></span>
+                    <button type="button" class="obs-link vt-obs__go" id="vt-obs-go" hidden>OBS settings</button>
+                    <button type="button" class="icon-btn vt-obs__refresh" id="vt-refresh" title="Look again" aria-label="Look again" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></button>
+                </div>
+            </section>
+
+            <!-- The moods: a click or its shortcut puts one on, again takes it off, another switches. A shortcut is clicked to change
+                 it (press the new keys; Esc keeps it, Backspace clears it). -->
+            <section class="card vt-moods" id="vt-moods" hidden>
+                <div class="card__head">
+                    <h3>Moods</h3>
+                    <span class="card__meta vt-moods__meta">Shortcuts work in any app while this runs</span>
+                </div>
+                <div class="vt-moods__grid">
+                    <div class="vt-mood" data-mood="happy">
+                        <button type="button" class="vt-mood__btn" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg><span>Happy</span></button>
+                        <button type="button" class="vt-key" title="Change the shortcut"></button>
+                    </div>
+                    <div class="vt-mood" data-mood="angry">
+                        <button type="button" class="vt-mood__btn" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M16 16.5s-1.5-2-4-2-4 2-4 2"/><path d="M7.5 8.5l3 1.5"/><path d="M16.5 8.5l-3 1.5"/></svg><span>Angry</span></button>
+                        <button type="button" class="vt-key" title="Change the shortcut"></button>
+                    </div>
+                    <div class="vt-mood" data-mood="sad">
+                        <button type="button" class="vt-mood__btn" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M16 16.5s-1.5-2-4-2-4 2-4 2"/><line x1="9" y1="10" x2="9.01" y2="10"/><line x1="15" y1="10" x2="15.01" y2="10"/></svg><span>Sad</span></button>
+                        <button type="button" class="vt-key" title="Change the shortcut"></button>
+                    </div>
+                    <div class="vt-mood" data-mood="relaxed">
+                        <button type="button" class="vt-mood__btn" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9 15s1.2 1 3 1 3-1 3-1"/><path d="M7.5 10.5q1.5-1.2 3 0"/><path d="M13.5 10.5q1.5-1.2 3 0"/></svg><span>Relaxed</span></button>
+                        <button type="button" class="vt-key" title="Change the shortcut"></button>
+                    </div>
+                    <div class="vt-mood" data-mood="surprised">
+                        <button type="button" class="vt-mood__btn" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="15.5" r="2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg><span>Surprised</span></button>
+                        <button type="button" class="vt-key" title="Change the shortcut"></button>
+                    </div>
+                </div>
+                <div class="row vt-smile">
+                    <label for="vt-smile">A held smile puts on Happy</label>
+                    <input type="checkbox" id="vt-smile" />
+                </div>
+            </section>
+        </section>
+
         <!-- -------------------------------------------------------------- Activity -->
         <section class="pane" id="pane-activity">
             <header class="pane__head">
@@ -446,5 +527,6 @@
 </div>
 
 <script src="renderer.js"></script>
+<script type="module" src="vtuber.js"></script>
 </body>
 </html>

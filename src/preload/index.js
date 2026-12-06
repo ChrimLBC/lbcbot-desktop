@@ -60,6 +60,24 @@ contextBridge.exposeInMainWorld('lbcbot', {
     checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
     restartForUpdate: () => ipcRenderer.invoke('restart-for-update'),
 
+    // The VTuber page (vtuber.js in main): the page runs the camera and its face tracker and hands each frame over; main checks it and
+    // sends it to OBS. No picture or point crosses, only the frame's numbers. `frame` is one-way: 30 a second, nothing to answer.
+    vtuber: {
+        get: () => ipcRenderer.invoke('vtuber-get'),
+        update: (patch) => ipcRenderer.invoke('vtuber-update', patch),
+        start: () => ipcRenderer.invoke('vtuber-start'),
+        stop: () => ipcRenderer.invoke('vtuber-stop'),
+        refresh: () => ipcRenderer.invoke('vtuber-refresh'),
+        mood: (mood) => ipcRenderer.invoke('vtuber-mood', mood),
+        openCameraSettings: () => ipcRenderer.invoke('vtuber-camera-settings'),
+        frame: (frame) => ipcRenderer.send('vtuber-frame', frame),
+        onStatus: (handler) => {
+            const listener = (_event, status) => handler(status);
+            ipcRenderer.on('vtuber-status', listener);
+            return () => ipcRenderer.removeListener('vtuber-status', listener);
+        },
+    },
+
     // Push channels. Each returns an unsubscribe so a re-render cannot stack duplicate listeners.
     onState: (handler) => {
         const listener = (_event, payload) => handler(payload);

@@ -18,6 +18,7 @@
   },
   "license": "UNLICENSED",
   "dependencies": {
+    "@mediapipe/tasks-vision": "1.2.3",
     "@stomp/stompjs": "^7.3.0",
     "electron-updater": "^6.8.11",
     "obs-websocket-js": "^5.0.8"
@@ -31,7 +32,10 @@
     "productName": "LBCBot",
     "files": [
       "src/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/@mediapipe/tasks-vision/**/*.map",
+      "!node_modules/@mediapipe/tasks-vision/vision_bundle.{cjs,js}",
+      "!node_modules/@mediapipe/tasks-vision/wasm/vision_wasm_module_internal.*"
     ],
     "publish": [
       {
@@ -44,7 +48,12 @@
       "category": "public.app-category.video",
       "target": [
         "dmg"
-      ]
+      ],
+      "extendInfo": {
+        "NSCameraUsageDescription": "LBCBot's VTuber page uses your camera to move your avatar in OBS. The pictures stay on this computer."
+      },
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist"
     },
     "win": {
       "target": [

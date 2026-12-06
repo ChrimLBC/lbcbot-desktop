@@ -1,0 +1,384 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * The VTuber page's check (HANDOFF-vtuber step 4 part 2, VT-9): the app from source with no window on screen, a recorded face as its camera
+ * and a stand-in for OBS, driven as a person would.
+ *
+ *   node tools/vtuber-check.js <camera.y4m> [out dir]
+ *     PLAYWRIGHT_CORE  where playwright-core is (it drives Electron; not a dependency of the app)
+ *     VTUBER_APP       an app.asar from `electron-builder --dir` instead of the source: the packaged files (MediaPipe's wasm, the model)
+ *                      read from inside the archive. Run by this repo's Electron, so it is still a test run (not `app.isPackaged`).
+ *
+ * The camera is a FILE: Chromium's fake device plays it (test mode only: main/index.js's LBCBOT_TEST_CAMERA), so no check turns a camera on.
+ * The stand-in speaks obs-websocket 5 (Hello, Identify, requests, events) over a local port, holds one scene with the overlay's browser source
+ * and records each CallVendorRequest the app makes: obs-browser's emit_event, as OBS would hand it to the page. It is never OBS itself.
+ *
+ * It proves, one pass each: the page tracks the camera's face and Calibrates (saved); frames reach "OBS" only while a following source is
+ * shown (not before, not once hidden, not in another scene); a mood's button and its shortcut set the mood; OBS lost is said. The frames OBS
+ * received are written to <out>/received.json for the web app's avatar check (LBCBot-frontend tools/avatar-track-check.js, TRACK_RECEIVED),
+ * which plays them to an avatar. Screenshots of each state go to <out>/*.png (946x920 at 110%, the half-screen size).
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { WebSocketServer } = require('ws');
+const msgpack = require('@msgpack/msgpack');
+
+const CAMERA = process.argv[2];
+const OUT = process.argv[3] || fs.mkdtempSync(path.join(os.tmpdir(), 'vtuber-check-'));
+const ROOT = path.join(__dirname, '..');
+const APP = process.env.VTUBER_APP || ROOT;
+const OVERLAY = 'ovl-follow';
+
+const loadPlaywright = () => {
+    for (const p of [process.env.PLAYWRIGHT_CORE, 'playwright-core', 'playwright'].filter(Boolean)) { try { return require(p); } catch { /* next */ } }
+    throw new Error('playwright-core not found: set PLAYWRIGHT_CORE');
+};
+
+let failed = 0;
+const results = [];
+const check = (name, ok, extra) => {
+    if (!ok) failed += 1;
+    results.push({ name, ok: !!ok, extra });
+    console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra !== undefined ? ` ${JSON.stringify(extra)}` : ''}`);
+};
+
+/** Wait for a condition, asking every 50 ms, at most `ms`: its last answer (falsy when it never came). */
+async function until(fn, ms, every = 50) {
+    const end = Date.now() + ms;
+    for (;;) {
+        const v = await fn();
+        if (v || Date.now() > end) return v;
+        await new Promise((r) => setTimeout(r, every));
+    }
+}
+
+/* ---- The stand-in for OBS --------------------------------------------------------------------------------------------------------- */
+
+const overlayUrl = (overlayId) => `https://lbcbot.com/component-view?isComponentView=true&componentType=OVERLAY&data=${
+    Buffer.from(JSON.stringify({ key: 'not-a-real-key', overlayId })).toString('base64')}`;
+
+function standIn() {
+    const scenes = {
+        Live: [
+            { sceneItemId: 1, sourceName: 'Game', inputKind: 'game_capture', sourceType: 'OBS_SOURCE_TYPE_INPUT', sceneItemEnabled: true, isGroup: null },
+            { sceneItemId: 2, sourceName: 'Avatar', inputKind: 'browser_source', sourceType: 'OBS_SOURCE_TYPE_INPUT', sceneItemEnabled: false, isGroup: null },
+        ],
+        'Be right back': [],
+    };
+    const inputs = { Avatar: { inputKind: 'browser_source', inputSettings: { url: overlayUrl(OVERLAY), width: 1920, height: 1080 } } };
+    let program = 'Live';
+    const vendor = [];
+    const wire = []; // each CallVendorRequest's size on the wire, in bytes
+    const asked = {};
+    const sockets = new Set();
+    // (obs-websocket 5 speaks JSON or MessagePack, as the client asks: the app's obs-websocket-js, required from Node, asks for MessagePack.)
+    const wss = new WebSocketServer({
+        host: '127.0.0.1', port: 0,
+        handleProtocols: (p) => (p.has('obswebsocket.msgpack') ? 'obswebsocket.msgpack' : p.has('obswebsocket.json') ? 'obswebsocket.json' : false),
+    });
+    const pack = (ws) => (ws.protocol === 'obswebsocket.msgpack' ? (m) => ws.send(msgpack.encode(m)) : (m) => ws.send(JSON.stringify(m)));
+    const unpack = (ws, buf) => (ws.protocol === 'obswebsocket.msgpack' ? msgpack.decode(buf) : JSON.parse(String(buf)));
+
+    const answer = (type, d) => {
+        asked[type] = (asked[type] || 0) + 1;
+        switch (type) {
+            case 'GetVersion': return { obsVersion: '31.0.0', obsWebSocketVersion: '5.5.4', rpcVersion: 1, availableRequests: [], supportedImageFormats: [], platform: 'macos', platformDescription: '' };
+            case 'GetCurrentProgramScene': return { sceneName: program, sceneUuid: program, currentProgramSceneName: program, currentProgramSceneUuid: program };
+            case 'GetStudioModeEnabled': return { studioModeEnabled: false };
+            case 'GetSceneItemList': return scenes[d.sceneName] ? { sceneItems: scenes[d.sceneName] } : null;
+            case 'GetInputSettings': return inputs[d.inputName] || null;
+            case 'GetStreamStatus': return { outputActive: false, outputReconnecting: false, outputTimecode: '00:00:00.000', outputDuration: 0, outputCongestion: 0, outputBytes: 0, outputSkippedFrames: 0, outputTotalFrames: 0 };
+            case 'GetSceneList': return { currentProgramSceneName: program, currentPreviewSceneName: null, scenes: Object.keys(scenes).map((n, i) => ({ sceneName: n, sceneIndex: i })) };
+            case 'CallVendorRequest':
+                vendor.push({ at: Date.now(), d });
+                return { vendorName: d.vendorName, requestType: d.requestType, responseData: {} };
+            default: return null;
+        }
+    };
+
+    wss.on('connection', (ws) => {
+        const send = pack(ws);
+        sockets.add(ws);
+        ws.on('close', () => sockets.delete(ws));
+        send({ op: 0, d: { obsWebSocketVersion: '5.5.4', rpcVersion: 1 } });
+        ws.on('message', (buf) => {
+            let m;
+            try { m = unpack(ws, buf); } catch { return; }
+            if (m.op === 1) send({ op: 2, d: { negotiatedRpcVersion: 1 } });
+            if (m.op !== 6) return;
+            const { requestType, requestId, requestData } = m.d || {};
+            if (requestType === 'CallVendorRequest') wire.push(buf.length);
+            const data = answer(requestType, requestData || {});
+            send({
+                op: 7,
+                d: {
+                    requestType, requestId,
+                    requestStatus: data ? { result: true, code: 100 } : { result: false, code: 600, comment: 'Not in the stand-in' },
+                    ...(data ? { responseData: data } : {}),
+                },
+            });
+        });
+    });
+    const emit = (eventType, eventData) => {
+        for (const ws of sockets) pack(ws)({ op: 5, d: { eventType, eventIntent: 1 << 2, eventData } });
+    };
+    return {
+        vendor,
+        wire,
+        asked,
+        listening: () => new Promise((resolve) => (wss.address() ? resolve() : wss.once('listening', resolve))),
+        port: () => wss.address().port,
+        connected: () => sockets.size > 0,
+        show(on) {
+            scenes.Live[1].sceneItemEnabled = on;
+            emit('SceneItemEnableStateChanged', { sceneName: 'Live', sceneUuid: 'Live', sceneItemId: 2, sceneItemEnabled: on });
+        },
+        switchTo(name) {
+            program = name;
+            emit('CurrentProgramSceneChanged', { sceneName: name, sceneUuid: name });
+        },
+        close: () => new Promise((resolve) => {
+            for (const ws of sockets) ws.terminate();
+            wss.close(() => resolve());
+        }),
+    };
+}
+
+/* ---- The run ---------------------------------------------------------------------------------------------------------------------- */
+
+(async () => {
+    if (!CAMERA || !fs.existsSync(CAMERA) || !/\.(y4m|mjpeg)$/i.test(CAMERA)) {
+        check('a camera FILE is given (.y4m or .mjpeg: Chromium\'s fake device plays it)', false, { CAMERA });
+        process.exit(1);
+    }
+    fs.mkdirSync(OUT, { recursive: true });
+    const { _electron } = loadPlaywright();
+    const obs = standIn();
+    await obs.listening();
+    const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'vtuber-check-data-'));
+    fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({
+        obsConnections: [{ id: 'standin', url: `ws://127.0.0.1:${obs.port()}`, name: 'Stand-in', reported: '', local: true, enabled: true }],
+        autoConnectObs: true,
+    }));
+    const settingsNow = () => JSON.parse(fs.readFileSync(path.join(userData, 'settings.json'), 'utf8'));
+
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+    Object.assign(env, {
+        LBCBOT_DEV_APP_NAME: 'LBCBot VTuber check',
+        LBCBOT_DEV_USER_DATA: userData,
+        LBCBOT_TEST_CAMERA: CAMERA,
+        LBCBOT_TEST_HIDDEN: '1',
+        LBCBOT_TEST_FOLLOWING: OVERLAY,
+    });
+    const app = await _electron.launch({ executablePath: require(path.join(ROOT, 'node_modules/electron')), args: [APP], env, cwd: ROOT, timeout: 30000 });
+    const errors = [];
+    try {
+        const page = await app.firstWindow({ timeout: 20000 });
+        page.on('pageerror', (e) => errors.push(String(e.message || e)));
+        // (Expected, and checked below: MediaPipe's wasm prints its CPU helper's start on stderr, and its usage report to Google is refused.)
+        const refused = [];
+        page.on('console', (m) => {
+            if (m.type() !== 'error') return;
+            const text = m.text();
+            if (/^INFO: Created TensorFlow Lite XNNPACK delegate/.test(text)) return;
+            if (/odml\.pa\.googleapis\.com/.test(text) && /Content Security Policy/.test(text)) { refused.push(text); return; }
+            errors.push(text);
+        });
+        const network = [];
+        page.on('request', (r) => { if (!/^(file|data|blob|devtools|chrome-extension):/.test(r.url())) network.push(r.url()); });
+        const visible = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w) => w.isVisible()));
+        check('no window on screen', visible.length > 0 && visible.every((v) => !v), visible);
+        // The half-screen size: 946x920 at 110%.
+        await app.evaluate(({ BrowserWindow }) => {
+            const w = BrowserWindow.getAllWindows()[0];
+            w.setContentSize(946, 920);
+            w.webContents.setZoomFactor(1.1);
+        });
+        await page.waitForLoadState('domcontentloaded');
+        const cams = await page.evaluate(async () => (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput').map((d) => d.label));
+        // (The fake device is the only camera Chromium lists with these switches; if it ever weren't, nothing is started.)
+        check('the only camera is the recorded face', cams.length >= 1 && cams.every((l) => !l || /fake|\.y4m|file/i.test(l)), cams);
+        if (!(cams.length >= 1 && cams.every((l) => !l || /fake|\.y4m|file/i.test(l)))) throw new Error('not the fake camera: stopped');
+
+        const shotAt = {};
+        const shot = async (name) => {
+            // (The pointer off the controls, so no hover ring is in the picture; then two frames drawn, at most half a second: the page's last
+            // change is in the picture, not the one before it.)
+            await page.mouse.move(1, 1);
+            await page.evaluate(() => Promise.race([
+                new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise((r) => setTimeout(r, 500))]));
+            shotAt[name] = Date.now();
+            // (capturePage: the window is never shown, so Chromium's own screenshot of it can wait for a paint that never comes.)
+            const png = await app.evaluate(async ({ BrowserWindow }) => (await BrowserWindow.getAllWindows()[0].webContents.capturePage()).toPNG().toString('base64'));
+            fs.writeFileSync(path.join(OUT, `${name}.png`), Buffer.from(png, 'base64'));
+        };
+        const stats = () => page.evaluate(() => window.vtuberStats());
+        // What the app costs over a stretch: each process's CPU (Electron's share of one core since the last reading, so a reading first
+        // starts the stretch) and its memory (MB).
+        const metrics = () => app.evaluate(({ app: a }) => a.getAppMetrics().map((m) => ({ type: m.type, cpu: m.cpu.percentCPUUsage, mb: m.memory.workingSetSize / 1024 })));
+        const cost = {};
+        const costOver = async (name, wait) => {
+            await metrics();
+            const t = Date.now();
+            await wait();
+            const m = await metrics();
+            const by = {};
+            for (const x of m) { const b = by[x.type] || (by[x.type] = { cpu: 0, mb: 0 }); b.cpu += x.cpu; b.mb += x.mb; }
+            for (const b of Object.values(by)) { b.cpu = Math.round(b.cpu * 10) / 10; b.mb = Math.round(b.mb); }
+            cost[name] = { seconds: Math.round((Date.now() - t) / 100) / 10, cpu: Math.round(m.reduce((a, x) => a + x.cpu, 0) * 10) / 10, mb: Math.round(m.reduce((a, x) => a + x.mb, 0)), by };
+        };
+        const obsText = () => page.textContent('#vt-obs-text');
+
+        check('the app connects to the stand-in OBS', !!(await until(() => obs.connected(), 10000)));
+        await page.click('.nav__item[data-pane="vtuber"]');
+        await until(async () => (await obsText()) === 'OBS is connected.', 5000);
+        await shot('1-off');
+        await costOver('not started', () => new Promise((r) => setTimeout(r, 3000)));
+
+        // 1. It tracks the camera's face; nothing goes to OBS while no following source is shown.
+        const t0 = Date.now();
+        await page.click('#vt-go');
+        const on = await until(async () => (await stats()).faces >= 30, 30000);
+        const s1 = await stats();
+        check(`Start: it tracks the camera's face (${s1.faces} faces in ${s1.frames} frames, on the ${s1.delegate}, first face ${Date.now() - t0} ms after Start)`, !!on && s1.faces >= 30, s1);
+        await until(async () => /Show the overlay/.test(await obsText()), 5000);
+        const before = await stats();
+        await costOver('tracking, nothing shown', () => until(async () => (await stats()).frames >= before.frames + 90, 8000));
+        check('not shown in OBS: no frame sent', obs.vendor.length === 0 && (await stats()).sent === 0, { vendor: obs.vendor.length, line: await obsText() });
+        await shot('2-tracking-not-shown');
+
+        // 2. Shown: frames go, as emit_event, near 30 a second.
+        obs.show(true);
+        let flowing = false;
+        await costOver('tracking and sending', async () => { flowing = await until(() => obs.vendor.length >= 90, 10000); });
+        const sent = obs.vendor.slice();
+        const first = sent[0] && sent[0].d;
+        const wellFormed = !!first && first.vendorName === 'obs-browser' && first.requestType === 'emit_event' && first.requestData.event_name === 'lbcbot-avatar-track'
+            && first.requestData.event_data.v === 1;
+        const span = sent.length > 1 ? (sent[sent.length - 1].at - sent[0].at) / 1000 : 0;
+        const hz = span ? (sent.length - 1) / span : 0;
+        check(`shown: frames reach OBS as obs-browser's emit_event "lbcbot-avatar-track" (${sent.length} in ${span.toFixed(1)} s, ${hz.toFixed(1)} a second)`,
+            !!flowing && wellFormed && hz <= 31.5 && hz >= 20, first && first.requestData);
+        const keys = first ? Object.keys(first.requestData.event_data) : [];
+        check(`each frame is numbers only (${keys.length} keys)`, !!first && keys.every((k) => typeof first.requestData.event_data[k] === 'number'), keys);
+        await until(async () => /^Sending to Avatar/.test(await obsText()), 3000);
+        await shot('3-sending');
+
+        // 3. Calibrate: saved, used.
+        await page.click('#vt-calibrate');
+        await until(async () => page.evaluate(() => document.getElementById('vt-calibrate').classList.contains('is-ok')), 2000);
+        await shot('4-calibrated');
+        const cal = await until(() => { const s = settingsNow(); return s.vtuber && s.vtuber.calibration; }, 3000);
+        check('Calibrate: one press, saved on this computer (v1, the head\'s rest and its eyes)', !!cal && cal.v === 1 && Array.isArray(cal.rot) && cal.rot.length === 9, cal && { v: cal.v, t: cal.t });
+
+        // 4. A mood's button, then its shortcut.
+        const moodIn = async (key, ms = 3000) => until(() => {
+            const last = obs.vendor[obs.vendor.length - 1];
+            return last && last.d.requestData.event_data[key] >= 0.99;
+        }, ms);
+        await page.click('.vt-mood[data-mood="happy"] .vt-mood__btn');
+        const happy = await moodIn('ha');
+        const pressed = await page.getAttribute('.vt-mood[data-mood="happy"] .vt-mood__btn', 'aria-pressed');
+        check('a mood\'s button puts it on (happy, eased in within 3 s)', !!happy && pressed === 'true', { pressed });
+        await shot('5-mood-happy');
+        const held = await app.evaluate(() => global.__vtuberTestKeys.held());
+        const pressedKey = await app.evaluate(() => global.__vtuberTestKeys.press('Control+Shift+2'));
+        const angry = await moodIn('an');
+        const last = obs.vendor[obs.vendor.length - 1].d.requestData.event_data;
+        check(`its shortcut switches to another (Control+Shift+2: angry, happy off; ${held.length} shortcuts held while it runs)`, pressedKey && !!angry && last.ha === 0 && held.length === 5, { ha: last.ha, an: last.an });
+        await app.evaluate(() => global.__vtuberTestKeys.press('Control+Shift+2'));
+        const off = await until(() => { const l = obs.vendor[obs.vendor.length - 1].d.requestData.event_data; return l.an === 0; }, 3000);
+        check('pressed again, it goes off', !!off);
+        // (A still for the progress page: the head turned well aside, as the web check's avatar will draw it from the same frame.)
+        if (await until(() => { const l = obs.vendor[obs.vendor.length - 1].d.requestData.event_data; return Math.abs(l.hy) >= 22; }, 20000, 20)) await shot('5b-turned');
+
+        // 5. Hidden, then shown in a scene that isn't on: nothing more.
+        obs.show(false);
+        await until(async () => /Show the overlay/.test(await obsText()), 3000);
+        const n1 = obs.vendor.length, f1 = (await stats()).frames;
+        await until(async () => (await stats()).frames >= f1 + 45, 5000);
+        const after1 = obs.vendor.length;
+        obs.show(true);
+        await until(async () => obs.vendor.length > after1 + 5, 5000);
+        obs.switchTo('Be right back');
+        await until(async () => /Show the overlay/.test(await obsText()), 3000);
+        const n2 = obs.vendor.length, f2 = (await stats()).frames;
+        await until(async () => (await stats()).frames >= f2 + 45, 5000);
+        check(`hidden, or another scene on: no more frames (${after1 - n1} after the hide's answer, ${obs.vendor.length - n2} after the switch)`,
+            after1 - n1 <= 3 && obs.vendor.length - n2 <= 3);
+        obs.switchTo('Live');
+        await until(async () => /^Sending to/.test(await obsText()), 3000);
+
+        // 6. The face lost (the reel's last two seconds are no one), said on the picture.
+        const lost = await until(async () => (await page.textContent('#vt-state')) === 'No face', 40000, 100);
+        check('the face lost: the page says so', !!lost);
+        if (lost) await shot('6-face-lost');
+        await until(async () => (await page.textContent('#vt-state')) === 'Tracking', 10000, 100);
+
+        // 7. OBS gone: said, and nothing breaks.
+        const received = obs.vendor.map((x) => ({ at: x.at, frame: x.d.requestData.event_data }));
+        await obs.close();
+        const gone = await until(async () => (await obsText()) === "OBS isn't connected.", 10000);
+        check('OBS lost: the page says so, and keeps tracking', !!gone && (await stats()).phase === 'on');
+        await shot('7-obs-lost');
+
+        check('…and still says so', (await obsText()) === "OBS isn't connected.");
+
+        // The states seen less often, for the design pass: a shortcut being changed; no overlay following and a shortcut another app
+        // holds (the status as main would send it); the system's camera switch off (main's answer to Start, as on a Mac that said no).
+        await page.click('.vt-mood[data-mood="relaxed"] .vt-key');
+        await shot('8-shortcut-listening');
+        await page.keyboard.press('Escape');
+        await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('vtuber-status', {
+            tracking: true, obs: 'on', following: 0, shown: [], mood: null, hotkeys: { happy: 'ok', angry: 'ok', sad: 'taken', relaxed: 'ok', surprised: 'ok' } }));
+        await until(async () => /Follow my face/.test(await obsText()), 2000);
+        await shot('9-no-overlay-follows');
+
+        // The time, camera to OBS: the page's capture-to-sent, main's send-to-answer.
+        const s2 = await stats();
+        const main = await page.evaluate(() => window.lbcbot.vtuber.get().then((g) => g.timing));
+        fs.writeFileSync(path.join(OUT, 'received.json'), JSON.stringify({ v: 1, source: 'vtuber-check', camera: path.basename(CAMERA), shots: shotAt, frames: received }));
+        const bytes = obs.wire.length ? obs.wire.reduce((a, b) => a + b, 0) / obs.wire.length : 0;
+
+        // 8. Stop: the camera and the tracker let go.
+        await page.click('#vt-go');
+        const stopped = await until(async () => (await stats()).phase === 'off', 3000);
+        // (Stopped, the page still open: a measured stretch of three seconds, not a wait for anything.)
+        await costOver('stopped, page open', () => new Promise((r) => setTimeout(r, 3000)));
+        const heldAfter = await app.evaluate(() => global.__vtuberTestKeys.held());
+        check('Stop: the camera let go, its shortcuts too', !!stopped && heldAfter.length === 0, heldAfter);
+        await app.evaluate(({ ipcMain }) => {
+            ipcMain.removeHandler('vtuber-start');
+            ipcMain.handle('vtuber-start', () => ({ ok: false, blocked: 'mac' }));
+        });
+        await page.click('#vt-go');
+        const blocked = await until(async () => /allowed to use the camera/.test(await page.textContent('#vt-why'))
+            && page.isVisible('#vt-camera-settings'), 3000);
+        check('the camera switched off in the system: said, with the way to its setting', !!blocked);
+        await shot('10-camera-blocked');
+        check('the page threw nothing', errors.length === 0, errors.slice(0, 3));
+        check(`nothing left the computer: no request but the app's own files (MediaPipe's usage report to Google refused by the page's rules ${refused.length ? 'when it tried' : '(not tried in this run)'})`,
+            network.length === 0, network.slice(0, 3));
+        const out = {
+            ok: failed === 0, results, latency: { frameToSentMs: s2.frameToSentMs, landmarker: s2.landmarker, sendToObsAnswerMs: main },
+            bytesPerFrame: Math.round(bytes), framesReceived: received.length, delegate: s2.delegate, cost, asked: obs.asked,
+        };
+        fs.writeFileSync(path.join(OUT, 'result.json'), JSON.stringify(out, null, 2));
+        console.log(JSON.stringify({ latency: out.latency, bytesPerFrame: out.bytesPerFrame, delegate: out.delegate, asked: out.asked }));
+        console.log(`COST ${JSON.stringify(cost)}`);
+    } catch (e) {
+        check(`the check ran (${String(e && e.message).split('\n')[0]})`, false);
+    } finally {
+        const log = await app.windows()[0].textContent('#log').catch(() => '');
+        fs.writeFileSync(path.join(OUT, 'app-log.txt'), log || '');
+        await app.close().catch(() => {});
+        await obs.close().catch(() => {});
+        fs.rmSync(userData, { recursive: true, force: true });
+    }
+    console.log(`${failed ? 'FAILED' : 'ALL PASS'} (${results.length} checks) -> ${OUT}`);
+    process.exit(failed ? 1 : 0);
+})();

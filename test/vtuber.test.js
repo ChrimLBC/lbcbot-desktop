@@ -1,0 +1,388 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const { ObsBridge } = require('../src/main/obs');
+const {
+    Vtuber, makeMoods, makeRate, cleanSettings, validHotkey, overlayIdOf, followingOf, DEFAULT_HOTKEYS, SHOWN_EVENTS,
+} = require('../src/main/vtuber');
+
+const urlOf = (overlayId, host = 'https://lbcbot.com') => `${host}/component-view?isComponentView=true&componentType=OVERLAY&data=${
+    Buffer.from(JSON.stringify({ key: 'lbco_secret', overlayId })).toString('base64')}`;
+
+/**
+ * An OBS stand-in with scenes: `scenes` name -> items; `inputs` name -> url. It answers what ShownWatch asks and records each call.
+ * `hold` keeps every CallVendorRequest unanswered (OBS busy).
+ */
+class FakeObs extends EventEmitter {
+    constructor({ scenes, inputs, program = 'Main', preview = null, hold = false }) {
+        super();
+        Object.assign(this, { scenes, inputs: { ...inputs }, program, preview, hold });
+        this.calls = [];
+    }
+
+    async connect() {}
+
+    async disconnect() {}
+
+    async call(name, args = {}) {
+        this.calls.push([name, args]);
+        switch (name) {
+            case 'GetCurrentProgramScene': return { sceneName: this.program, currentProgramSceneName: this.program };
+            case 'GetStudioModeEnabled': return { studioModeEnabled: !!this.preview };
+            case 'GetCurrentPreviewScene': return { sceneName: this.preview, currentPreviewSceneName: this.preview };
+            case 'GetSceneItemList':
+            case 'GetGroupSceneItemList':
+                if (!this.scenes[args.sceneName]) throw new Error('No source was found');
+                return { sceneItems: this.scenes[args.sceneName].map((i) => ({ ...i })) };
+            case 'GetInputSettings': return { inputSettings: { url: this.inputs[args.inputName] || '' } };
+            case 'CallVendorRequest': return this.hold ? new Promise(() => {}) : { vendorName: 'obs-browser', requestType: 'emit_event', responseData: {} };
+            default: return {};
+        }
+    }
+
+    count(name) { return this.calls.filter(([n]) => n === name).length; }
+
+    /** Listeners on the events the page's watch uses, beyond the bridge's own (obs.js wireEvents). */
+    listening() { return SHOWN_EVENTS.reduce((n, e) => n + this.listenerCount(e), 0) - (this.own || 0); }
+}
+
+const scenesWith = (avatarShown = true) => ({
+    Main: [
+        { sceneItemId: 1, sourceName: 'Camera', inputKind: 'av_capture_input', sourceType: 'OBS_SOURCE_TYPE_INPUT', sceneItemEnabled: true },
+        { sceneItemId: 2, sourceName: 'Inner', sourceType: 'OBS_SOURCE_TYPE_SCENE', sceneItemEnabled: true },
+        { sceneItemId: 3, sourceName: 'Alerts', inputKind: 'browser_source', sourceType: 'OBS_SOURCE_TYPE_INPUT', sceneItemEnabled: true },
+    ],
+    Inner: [{ sceneItemId: 1, sourceName: 'Box', sourceType: 'OBS_SOURCE_TYPE_SCENE', isGroup: true, sceneItemEnabled: true }],
+    Box: [{ sceneItemId: 1, sourceName: 'LBCBot - Avatar', inputKind: 'browser_source', sourceType: 'OBS_SOURCE_TYPE_INPUT', sceneItemEnabled: avatarShown }],
+    Other: [{ sceneItemId: 1, sourceName: 'LBCBot - Second', inputKind: 'browser_source', sourceType: 'OBS_SOURCE_TYPE_INPUT', sceneItemEnabled: true }],
+});
+const INPUTS = { 'LBCBot - Avatar': urlOf('7'), Alerts: urlOf('9'), 'LBCBot - Second': urlOf('7') };
+const FOLLOWING = () => ({ following: new Set(['7']), all: new Set(['7', '9']) });
+
+/** A Vtuber over one FakeObs behind a real ObsBridge, on a hand-wound clock with timers that run when `flush()` says. */
+function setup({ obsOptions = {}, readFollowing = FOLLOWING, shortcuts, saved = {} } = {}) {
+    const client = new FakeObs({ scenes: scenesWith(), inputs: INPUTS, ...obsOptions });
+    const bridge = new ObsBridge({ client, settings: () => ({ obsUrl: 'ws://127.0.0.1:4455' }), name: () => 'Main PC' });
+    bridge.connected = true;
+    client.own = SHOWN_EVENTS.reduce((n, e) => n + client.listenerCount(e), 0);
+    let clock = 1_000_000;
+    const timers = new Map();
+    let nextTimer = 1;
+    const statuses = [];
+    let store = saved;
+    const registered = new Map();
+    const keys = shortcuts || {
+        register: (accel, fn) => { if (registered.has(accel)) return false; registered.set(accel, fn); return true; },
+        unregister: (accel) => { registered.delete(accel); },
+    };
+    const v = new Vtuber({
+        bridges: () => [bridge],
+        readFollowing,
+        shortcuts: keys,
+        load: () => store,
+        save: (value) => { store = JSON.parse(JSON.stringify(value)); },
+        onStatus: (s) => statuses.push(s),
+        now: () => clock,
+        setTimer: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
+        clearTimer: (id) => timers.delete(id),
+    });
+    const flush = async () => {
+        for (let i = 0; i < 5; i += 1) {
+            const fns = [...timers.values()];
+            timers.clear();
+            for (const fn of fns) fn();
+            await new Promise((r) => setImmediate(r));
+        }
+    };
+    return { v, bridge, client, statuses, flush, registered, tick: (ms) => { clock += ms; }, stored: () => store };
+}
+
+const FACE = { v: 1, hy: 12.34, hp: -3, hr: 1, ex: 0.1, ey: 0, bl: 0.05, br: 0.05, mo: 0.3, aa: 0.4, ha: 0, re: 0 };
+const vendorCalls = (client) => client.calls.filter(([n]) => n === 'CallVendorRequest').map(([, a]) => a);
+
+test('nothing is asked of OBS, and no listener attached, until tracking starts; none after it stops', async () => {
+    const { v, client, flush } = setup();
+    await v.ready();
+    assert.equal(v.frame(FACE), 'not-tracking');
+    assert.equal(client.calls.length, 0);
+    assert.equal(client.listening(), 0);
+    await v.start();
+    await flush();
+    assert.ok(client.listening() >= SHOWN_EVENTS.length);
+    v.stop();
+    assert.equal(client.listening(), 0);
+    const before = client.calls.length;
+    // (Events the bridge itself doesn't use: its own SceneItemEnableStateChanged forwarding reads the scene, as before VT-9.)
+    client.emit('CurrentPreviewSceneChanged', { sceneName: 'Main' });
+    client.emit('SceneItemCreated', { sceneName: 'Box', sourceName: 'LBCBot - Avatar' });
+    await flush();
+    assert.equal(client.calls.length, before);
+    assert.equal(v.frame(FACE), 'not-tracking');
+});
+
+test('a following source shown (in a group in a nested scene) is found, and the frame goes to OBS as obs-browser emit_event', async () => {
+    const { v, client, flush } = setup();
+    await v.start();
+    await flush();
+    assert.deepEqual(v.status.shown, [{ obs: 'Main PC', sources: ['LBCBot - Avatar'] }]);
+    assert.equal(v.frame(FACE), 'sent');
+    const [req] = vendorCalls(client);
+    assert.equal(req.vendorName, 'obs-browser');
+    assert.equal(req.requestType, 'emit_event');
+    assert.equal(req.requestData.event_name, 'lbcbot-avatar-track');
+    assert.equal(req.requestData.event_data.v, 1);
+    assert.equal(req.requestData.event_data.hy, 12.3);
+    assert.equal(req.requestData.event_data.aa, 0.4);
+    // (The other browser source, of an overlay that doesn't follow, never counts.)
+    assert.ok(!v.status.shown[0].sources.includes('Alerts'));
+});
+
+test('a frame is untrusted numbers: each clamped, anything else dropped, a non-frame never sent', async () => {
+    const { v, client, flush } = setup();
+    await v.start();
+    await flush();
+    assert.equal(v.frame({ v: 1, hy: 1e9, bl: -4, mo: 'open', url: 'https://evil', __proto__: { ha: 1 }, nested: { a: 1 } }), 'sent');
+    const sent = vendorCalls(client)[0].requestData.event_data;
+    assert.equal(sent.hy, 60);
+    assert.equal(sent.bl, 0);
+    assert.equal(sent.mo, 0);
+    assert.equal(sent.ha, 0);
+    assert.equal(sent.url, undefined);
+    assert.equal(sent.nested, undefined);
+    assert.ok(Object.values(sent).every((n) => typeof n === 'number' && Number.isFinite(n)));
+    for (const bad of [null, 'v=1', [1, 2], { v: 2, hy: 1 }, 42]) assert.equal(v.frame(bad), 'bad');
+    assert.equal(vendorCalls(client).length, 1);
+});
+
+test('nothing is sent while no following source is shown: hidden, another scene, then shown again, all from OBS events', async () => {
+    const { v, client, flush } = setup({ obsOptions: { scenes: scenesWith(false) } });
+    await v.start();
+    await flush();
+    assert.deepEqual(v.status.shown, []);
+    assert.equal(v.frame(FACE), 'none-shown');
+    client.scenes.Box[0].sceneItemEnabled = true;
+    client.emit('SceneItemEnableStateChanged', { sceneName: 'Box', sceneItemId: 1, sceneItemEnabled: true });
+    await flush();
+    assert.equal(v.frame(FACE), 'sent');
+    client.program = 'Other'; // its source is of the following overlay too
+    client.emit('CurrentProgramSceneChanged', { sceneName: 'Other' });
+    await flush();
+    assert.deepEqual(v.status.shown[0].sources, ['LBCBot - Second']);
+    client.inputs['LBCBot - Second'] = urlOf('9'); // pointed at another overlay
+    client.emit('InputSettingsChanged', { inputName: 'LBCBot - Second', inputSettings: {} });
+    await flush();
+    assert.deepEqual(v.status.shown, []);
+    assert.equal(v.frame(FACE), 'none-shown');
+});
+
+test('studio mode: a following source in the preview counts too', async () => {
+    const scenes = { ...scenesWith(), Main: [] };
+    const { v, flush } = setup({ obsOptions: { scenes, preview: 'Other' } });
+    await v.start();
+    await flush();
+    assert.deepEqual(v.status.shown[0].sources, ['LBCBot - Second']);
+});
+
+test('capped near 30 a second: 60 frames a second send 30, a burst sends 2', async () => {
+    const { v, client, flush, tick } = setup();
+    await v.start();
+    await flush();
+    const results = [];
+    // (Each frame its own task, as each IPC message is: an answered emit is out of flight before the next.)
+    for (let i = 0; i < 120; i += 1) { tick(1000 / 60); results.push(v.frame(FACE)); await new Promise((r) => setImmediate(r)); }
+    const sent = vendorCalls(client).length;
+    assert.ok(sent >= 59 && sent <= 62, `sent ${sent} of 120 over 2 s`);
+    assert.equal(results.filter((r) => r === 'capped').length, 120 - sent);
+    tick(1000);
+    const burst = Array.from({ length: 10 }, () => v.frame(FACE));
+    assert.deepEqual(burst.filter((r) => r === 'sent').length, 2);
+});
+
+test('a slow OBS loses frames, never queues them: at most 3 in flight', async () => {
+    const { v, client, flush, tick } = setup({ obsOptions: { hold: true } });
+    await v.start();
+    await flush();
+    const results = [];
+    for (let i = 0; i < 10; i += 1) { tick(40); results.push(v.frame(FACE)); }
+    assert.equal(vendorCalls(client).length, 3);
+    assert.deepEqual(results.slice(3), Array(7).fill('busy'));
+});
+
+test('lost OBS stops the sending and the watching; back, it starts again', async () => {
+    const { v, bridge, client, flush, tick } = setup();
+    await v.start();
+    await flush();
+    assert.equal(v.frame(FACE), 'sent');
+    bridge.connected = false;
+    v.obsChanged();
+    assert.equal(client.listening(), 0);
+    assert.equal(v.status.obs, 'off');
+    tick(100);
+    assert.equal(v.frame(FACE), 'none-shown');
+    bridge.connected = true;
+    v.obsChanged();
+    await flush();
+    tick(100);
+    assert.equal(v.frame(FACE), 'sent');
+    assert.equal(vendorCalls(client).length, 2);
+});
+
+test('the following overlays: a shown AVATAR widget with Follow my face on', () => {
+    const avatar = (cfg, extra = {}) => ({ widgetType: 'AVATAR', avatar: { avatarConfig: JSON.stringify(cfg) }, ...extra });
+    const { following, all } = followingOf([
+        { overlayId: 7, widgets: [{ widgetType: 'TEXT' }, avatar({ tracked: true })] },
+        { overlayId: 8, widgets: [avatar({ tracked: false })] },
+        { overlayId: 9, widgets: [avatar({ tracked: true }, { visible: false })] },
+        { overlayId: 10, widgets: [{ widgetType: 'AVATAR', avatar: { avatarConfig: '{not json' } }] },
+        { overlayId: 11, widgets: [{ widgetType: 'TEXT', avatar: { avatarConfig: JSON.stringify({ tracked: true }) } }] },
+        null,
+    ]);
+    assert.deepEqual([...following], ['7']);
+    assert.deepEqual([...all], ['7', '8', '9', '10', '11']);
+    assert.deepEqual([...followingOf('nope').all], []);
+});
+
+test("a source's overlay from its URL ('+' in the base64 kept); anything else none", () => {
+    assert.equal(overlayIdOf(urlOf('7')), '7');
+    assert.equal(overlayIdOf(urlOf(123456)), '123456');
+    // ({"key":"~~~","overlayId":"5"} has a '+' in its base64, put in the URL as it is.)
+    const plus = Buffer.from(JSON.stringify({ key: '~~~', overlayId: '5' })).toString('base64');
+    assert.ok(plus.includes('+'));
+    assert.equal(overlayIdOf(`https://lbcbot.com/component-view?componentType=OVERLAY&data=${plus}`), '5');
+    for (const bad of ['', 'https://twitch.tv', 'https://lbcbot.com/component-view?componentType=CHAT&data=e30=', urlOf({ evil: 1 }), 'not a url', null]) {
+        assert.equal(overlayIdOf(bad), null);
+    }
+});
+
+test("an overlay the last read didn't have, shown, reads the list again (at most every 30 s)", async () => {
+    let reads = 0;
+    const { v, client, flush, tick } = setup({ readFollowing: () => { reads += 1; return reads === 1 ? { following: new Set(), all: new Set(['9']) } : FOLLOWING(); } });
+    await v.start();
+    await flush();
+    assert.equal(reads, 1); // (Started inside 30 s of the read: not again yet.)
+    tick(31_000);
+    client.emit('SceneItemCreated', { sceneName: 'Box', sourceName: 'LBCBot - Avatar' });
+    await flush();
+    await flush();
+    assert.equal(reads, 2);
+    assert.deepEqual(v.status.shown[0].sources, ['LBCBot - Avatar']);
+});
+
+test("the hotkeys' mood: a press toggles it, another switches, eased over 200 ms; the camera's moods set aside while one is on", () => {
+    let clock = 0;
+    const m = makeMoods({ now: () => clock });
+    const frame = () => ({ ha: 0.8, an: 0, sa: 0, re: 0, su: 0 });
+    assert.deepEqual(m.apply(frame()), frame(), 'no mood pressed: the camera\'s own');
+    assert.equal(m.press('sad'), 'sad');
+    clock += 100;
+    let f = m.apply(frame());
+    assert.equal(f.sa, 0.5);
+    assert.equal(f.ha, 0, 'the camera\'s happy set aside');
+    clock += 150;
+    assert.equal(m.apply(frame()).sa, 1);
+    assert.equal(m.press('happy'), 'happy', 'another switches');
+    clock += 100;
+    f = m.apply(frame());
+    assert.equal(f.sa, 0.5);
+    assert.equal(f.ha, 0.5);
+    assert.equal(m.press('happy'), null, 'the same again: off');
+    clock += 500;
+    assert.deepEqual(m.apply(frame()), frame(), 'faded out: the camera\'s again');
+    assert.equal(m.press('bored'), null);
+});
+
+test('hotkeys are registered only while tracking; one taken by another app says so; a press sets the mood that goes out', async () => {
+    const taken = new Set(['Control+Shift+3']);
+    const held = new Map();
+    const shortcuts = {
+        register: (a, fn) => { if (taken.has(a) || held.has(a)) return false; held.set(a, fn); return true; },
+        unregister: (a) => held.delete(a),
+    };
+    const { v, client, flush, tick } = setup({ shortcuts });
+    await v.ready();
+    assert.equal(held.size, 0);
+    await v.start();
+    await flush();
+    assert.equal(held.size, 4);
+    assert.equal(v.status.hotkeys.sad, 'taken');
+    assert.equal(v.status.hotkeys.happy, 'ok');
+    held.get('Control+Shift+1')();
+    assert.equal(v.status.mood, 'happy');
+    tick(300);
+    v.frame(FACE);
+    assert.equal(vendorCalls(client).at(-1).requestData.event_data.ha, 1);
+    v.stop();
+    assert.equal(held.size, 0);
+    assert.equal(v.status.mood, null);
+    assert.equal(v.pressMood('happy'), null, 'not tracking: no mood');
+});
+
+test('a hotkey a person can set has Control, Alt or Command and one key', () => {
+    for (const ok of ['Control+Shift+1', 'Alt+F5', 'CommandOrControl+Alt+K', 'Control+num5']) assert.ok(validHotkey(ok), ok);
+    for (const bad of ['A', 'Shift+A', 'Control+', 'Control+Control+1', 'Control+Shift+Enter+1', 'Hyper+1', '', null, 'Control+' + 'x'.repeat(80)]) {
+        assert.ok(!validHotkey(bad), String(bad));
+    }
+});
+
+test("Calibrate's save and load: checked on the way in, the same back; a bad one is none", async () => {
+    const { v } = setup();
+    const { frame } = await v.ready();
+    const shapes = { eyeBlinkLeft: 0.1, mouthSmileLeft: 0.2, jawOpen: 0.05 };
+    const matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, -3, -45, 1];
+    const cal = frame.calibrationOf(shapes, matrix);
+    const saved = await v.update({ calibration: { ...cal, extra: 'x' } });
+    assert.deepEqual(saved.calibration, frame.readCalibration(cal));
+    assert.equal(saved.calibration.extra, undefined);
+    const back = await v.settings();
+    assert.deepEqual(back.calibration, saved.calibration);
+    // (A tracker given it reads the face as calibrated: the same numbers as the one that took it.)
+    const a = frame.makeFaceFrames({ filter: false }), b = frame.makeFaceFrames({ filter: false });
+    a.calibrate(shapes, matrix);
+    assert.ok(b.setCalibration(back.calibration));
+    const tilted = [0.98, 0, -0.17, 0, 0, 1, 0, 0, 0.17, 0, 0.98, 0, 4, -3, -45, 1];
+    assert.deepEqual(b.frame(shapes, tilted, 1), a.frame(shapes, tilted, 1));
+    assert.equal((await v.update({ calibration: { v: 2, rot: [] } })).calibration, null);
+    assert.equal((await v.update({ calibration: 'x' })).calibration, null);
+});
+
+test("the page's other settings: the camera, each hotkey (a bad one keeps the default, '' is none), the smile", async () => {
+    const { v, stored } = setup();
+    let s = await v.update({ cameraId: 'abc', smile: true, hotkeys: { happy: 'Alt+H', sad: 'Q', angry: '' } });
+    assert.equal(s.cameraId, 'abc');
+    assert.equal(s.smile, true);
+    assert.deepEqual(s.hotkeys, { ...DEFAULT_HOTKEYS, happy: 'Alt+H', angry: '' });
+    s = await v.update({ cameraId: 'x'.repeat(300), smile: 'yes' });
+    assert.equal(s.cameraId, '');
+    assert.equal(s.smile, false);
+    assert.equal(s.hotkeys.happy, 'Alt+H', 'kept from before');
+    assert.deepEqual(cleanSettings(stored(), null).hotkeys, s.hotkeys);
+    assert.deepEqual(cleanSettings(undefined, null), { cameraId: '', calibration: null, hotkeys: { ...DEFAULT_HOTKEYS }, smile: false });
+});
+
+test('the rate: hz on average, burst at once', () => {
+    let clock = 0;
+    const r = makeRate({ hz: 30, burst: 2, now: () => clock });
+    assert.ok(r.take() && r.take() && !r.take());
+    clock += 34;
+    assert.ok(r.take() && !r.take());
+});
+
+test("src/shared is the web app's tracker as SOURCE.json says (tools/sync-tracker.sh), and the model is the one NOTICE names", () => {
+    const dir = path.join(__dirname, '..', 'src', 'shared');
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'SOURCE.json'), 'utf8'));
+    assert.match(manifest.commit, /^[0-9a-f]{40}$/);
+    for (const [file, { sha256 }] of Object.entries(manifest.files)) {
+        const got = crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, file))).digest('hex');
+        assert.equal(got, sha256, `${file} differs from the web app's at ${manifest.commit.slice(0, 8)}: change it there, then sync`);
+    }
+    const model = fs.readFileSync(path.join(__dirname, '..', 'src', 'assets', 'vtuber', 'face_landmarker.task'));
+    const notice = fs.readFileSync(path.join(__dirname, '..', 'src', 'assets', 'vtuber', 'NOTICE'), 'utf8');
+    assert.ok(notice.includes(crypto.createHash('sha256').update(model).digest('hex')));
+    const pkg = require('../package.json');
+    assert.equal(pkg.dependencies['@mediapipe/tasks-vision'], '1.2.3', 'pinned exactly: its wasm is shipped as it is');
+});

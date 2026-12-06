@@ -74,12 +74,18 @@ const DEFAULTS = {
      */
     accounts: [],
     activeAccount: null,
+    /**
+     * The VTuber page's, this machine's (vtuber.js checks it both ways): `{ cameraId, calibration, hotkeys, smile }`, the camera picked,
+     * the last Calibrate (the face at rest: kept here, sent nowhere), each mood's hotkey, and whether a held smile sets happy. Written only
+     * through saveVtuber.
+     */
+    vtuber: {},
 };
 
 /** Keys only this module writes: a renderer's settings patch never reaches them, and `settings()` never answers them. */
 const PRIVATE = ['credential', 'obsPassword', 'obsPasswords', 'greensplitToken', 'accounts', 'activeAccount'];
 /** Keys a renderer may read but not write: they change only through their own calls. */
-const LOCKED = ['obsConnections'];
+const LOCKED = ['obsConnections', 'vtuber'];
 const without = (object, keys) => Object.fromEntries(Object.entries(object || {}).filter(([key]) => !keys.includes(key)));
 
 let cache = null;
@@ -252,6 +258,18 @@ module.exports = {
         Object.assign(cache, sites.stripEndpointSettings(without(patch, [...PRIVATE, ...LOCKED])).settings);
         write();
         return module.exports.settings();
+    },
+
+    /** The VTuber page's saved settings, as saved (vtuber.js reads them checked). */
+    vtuber() {
+        return read().vtuber || {};
+    },
+
+    /** Save the VTuber page's settings, already checked by vtuber.js. */
+    saveVtuber(value) {
+        read();
+        cache.vtuber = value;
+        write();
     },
 
     /** Saved geometry + open-at-quit flag for one dashboard, or null if we have never shown it. */

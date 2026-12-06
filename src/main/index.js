@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, shell, screen, session, desktopCapturer, systemPreferences } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, screen, session, desktopCapturer, systemPreferences, globalShortcut } = require('electron');
 const path = require('node:path');
 const store = require('./store');
 const sites = require('./sites');
@@ -14,6 +14,7 @@ const { routeDeviceCommand } = require('./devicecontrol');
 const { Updater } = require('./updater');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
+const { Vtuber, followingOf } = require('./vtuber');
 
 /*
  * Dev only: run from source beside an installed copy without touching it. A different Electron binary reading the
@@ -28,6 +29,22 @@ if (!app.isPackaged && process.env.LBCBOT_DEV_APP_NAME) {
     }
 }
 
+/*
+ * Test only, from source (a packaged build ignores all three): the VTuber page's checks (tools/vtuber-check.js) run the app with no window on
+ * screen and a video FILE as the camera, Chromium's fake device, so no check ever turns on a real camera. LBCBOT_TEST_FOLLOWING names the
+ * overlays that follow (no account needed). With no window, the mood shortcuts are held in the app, never taken from the system
+ * (testShortcuts below). Read before 'ready': Chromium's switches take effect only then.
+ */
+const TEST = !app.isPackaged ? {
+    camera: process.env.LBCBOT_TEST_CAMERA || '',
+    hidden: process.env.LBCBOT_TEST_HIDDEN === '1',
+    following: process.env.LBCBOT_TEST_FOLLOWING || '',
+} : { camera: '', hidden: false, following: '' };
+if (TEST.camera) {
+    app.commandLine.appendSwitch('use-fake-device-for-media-stream');
+    app.commandLine.appendSwitch('use-file-for-fake-video-capture', TEST.camera);
+}
+
 /**
  * Main process: owns every connection (LBCBot, OBS, GreenSplit) and relays between them.
  *
@@ -38,6 +55,8 @@ if (!app.isPackaged && process.env.LBCBOT_DEV_APP_NAME) {
 
 let mainWindow = null;
 let lbcbot = null;
+/** The VTuber page's main half (vtuber.js): its frames to OBS, its hotkeys, its saved settings. */
+let vtuber = null;
 let obs = null;
 let greensplit = null;
 let updater = null;
@@ -77,6 +96,7 @@ function createWindow() {
         minHeight: 520,
         title: 'LBCBot',
         backgroundColor: '#15161a',
+        show: !TEST.hidden,
         webPreferences: {
             preload: path.join(__dirname, '..', 'preload', 'index.js'),
             contextIsolation: true,
@@ -86,6 +106,8 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
     mainWindow.on('closed', () => {
         mainWindow = null;
+        // (The page's camera went with it: its hotkeys and OBS listeners go too.)
+        if (vtuber) vtuber.stop();
     });
 }
 
@@ -126,9 +148,10 @@ const DASHBOARD_PARTITION = 'persist:lbcbot-dashboard';
 /*
  * Bumped when the web app needs to tell a newer build apart (its util/desktopLinks reads it). 1.1 (2026-11-22): Twitch
  * links honour #open-in-browser. An older build would load such a link into its one Twitch window instead, replacing
- * whatever the streamer had open there, so the web app offers it only from 1.1.
+ * whatever the streamer had open there, so the web app offers it only from 1.1. 1.2 (2026-12-06, VT-9): the VTuber page
+ * sends a face to OBS, so the avatar's "Follow my face" is offered from 1.2.
  */
-const DESKTOP_TOKEN_VERSION = '1.1';
+const DESKTOP_TOKEN_VERSION = '1.2';
 
 function buildUserAgent() {
     const base = app.userAgentFallback || '';
@@ -308,6 +331,61 @@ function registerPickerIpc() {
         return true;
     });
 }
+
+/**
+ * The app's own window may use a camera (the VTuber page: video only, never the microphone), and nothing else in the default session may
+ * capture at all. The rule above, kept: a page nobody sees never turns on the camera. The VTuber page's preview shows the camera whenever it
+ * runs, and it runs only from its Start. Everything other than capture keeps Electron's default answer.
+ */
+function applyMainWindowCameraPolicy() {
+    const own = (contents) => !!mainWindow && !mainWindow.isDestroyed() && contents === mainWindow.webContents
+        && contents.getURL().startsWith('file://');
+    session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+        if (!CAPTURE_PERMISSIONS.has(permission)) return callback(true);
+        const types = (details && details.mediaTypes) || [];
+        const ok = own(contents) && permission === 'media' && types.length > 0 && types.every((t) => t === 'video');
+        if (!ok) log(`Denied ${permission}: only the VTuber page may use a camera, and only the camera`);
+        callback(ok);
+    });
+    session.defaultSession.setPermissionCheckHandler((contents, permission) => !CAPTURE_PERMISSIONS.has(permission) || own(contents));
+}
+
+/**
+ * Test mode's shortcuts: held in the app, never taken from the system (a check run must not grab keys from whoever is using this computer),
+ * and pressed by the check through `global.__vtuberTestKeys.press(accel)`. Otherwise globalShortcut's own register and unregister.
+ */
+function testShortcuts() {
+    const held = new Map();
+    global.__vtuberTestKeys = { press: (accel) => (held.has(accel) ? (held.get(accel)(), true) : false), held: () => [...held.keys()] };
+    return {
+        register: (accel, fn) => (held.has(accel) ? false : (held.set(accel, fn), true)),
+        unregister: (accel) => { held.delete(accel); },
+    };
+}
+
+/**
+ * Whether the system lets this app use the camera, asking once where it can: macOS asks (Info.plist's NSCameraUsageDescription says why);
+ * Windows can't be asked, so a camera switched off in its privacy settings answers 'win' and the page says where to switch it on.
+ * Test mode's camera is a file: no system camera, nothing asked.
+ */
+async function cameraAllowed() {
+    if (TEST.camera) return { ok: true };
+    if (process.platform !== 'darwin' && process.platform !== 'win32') return { ok: true };
+    let status = 'granted';
+    try { status = systemPreferences.getMediaAccessStatus('camera'); } catch { return { ok: true }; }
+    if (status === 'granted') return { ok: true };
+    if (process.platform === 'darwin' && status === 'not-determined') {
+        const granted = await systemPreferences.askForMediaAccess('camera').catch(() => false);
+        return granted ? { ok: true } : { ok: false, blocked: 'mac' };
+    }
+    return { ok: false, blocked: process.platform === 'darwin' ? 'mac' : 'win' };
+}
+
+/** Where the system's camera switch is: fixed addresses, never one from a page. */
+const CAMERA_SETTINGS = {
+    darwin: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Camera',
+    win32: 'ms-settings:privacy-webcam',
+};
 
 function applyPermissionPolicy() {
     const s = session.fromPartition(DASHBOARD_PARTITION);
@@ -1035,7 +1113,10 @@ function buildServices() {
             return bridge;
         },
         onLog: log,
-        onStatus: (status) => send('obs-status', status),
+        onStatus: (status) => {
+            send('obs-status', status);
+            if (vtuber) vtuber.obsChanged();
+        },
         onObsEvent: async (event) => {
             // OBS -> LBCBot, from every OBS, tagged with which one (obsId, name). Fire and forget: a
             // failed post must not stall the OBS event stream, and the user will see it in the log.
@@ -1049,6 +1130,25 @@ function buildServices() {
         onStats: async (payload, options) => {
             if (store.hasCredential()) await lbcbot.postObsStats(payload, options);
         },
+    });
+
+    // The VTuber page's frames go out through the OBS connections above (vtuber.js), to the overlays that follow a face.
+    vtuber = new Vtuber({
+        bridges: () => obs.bridges.values(),
+        readFollowing: async () => {
+            if (TEST.following) {
+                const ids = new Set(TEST.following.split(',').map((x) => x.trim()).filter(Boolean));
+                return { following: ids, all: ids };
+            }
+            if (!store.hasCredential()) return null;
+            const result = await lbcbot.getOverlays();
+            return result.ok ? followingOf(result.data) : null;
+        },
+        shortcuts: TEST.hidden ? testShortcuts() : globalShortcut,
+        load: () => store.vtuber(),
+        save: (value) => store.saveVtuber(value),
+        onStatus: (status) => send('vtuber-status', status),
+        onLog: log,
     });
 
     greensplit = new GreenSplitBridge({
@@ -1470,6 +1570,39 @@ function registerIpc() {
      * One-click overlay setup: mint a scoped overlay key, build the component-view URL, and hand it straight to OBS.
      * The URL is never shown or copied anywhere.
      */
+    /*
+     * The VTuber page. Its frames are fire-and-forget (send, not invoke: 30 a second, nothing to answer), taken only from this app's own
+     * window; vtuber.js checks each one. The camera itself runs in the page: here are its saved settings, Start and Stop, the moods.
+     */
+    const fromOwnWindow = (event) => !!mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents;
+    ipcMain.on('vtuber-frame', (event, frame) => {
+        if (fromOwnWindow(event)) vtuber.frame(frame);
+    });
+    ipcMain.handle('vtuber-get', async (event) => {
+        if (!fromOwnWindow(event)) return null;
+        return { settings: await vtuber.settings(), status: vtuber.status, platform: process.platform, timing: vtuber.timing() };
+    });
+    ipcMain.handle('vtuber-update', async (event, patch) => (fromOwnWindow(event) ? vtuber.update(patch) : null));
+    ipcMain.handle('vtuber-start', async (event) => {
+        if (!fromOwnWindow(event)) return { ok: false };
+        const camera = await cameraAllowed();
+        if (!camera.ok) return camera;
+        // (Tracking goes on behind OBS, the window covered or minimized: Chromium would otherwise slow its timers.)
+        mainWindow.webContents.setBackgroundThrottling(false);
+        return { ok: true, status: await vtuber.start() };
+    });
+    ipcMain.handle('vtuber-stop', async (event) => {
+        if (!fromOwnWindow(event)) return null;
+        mainWindow.webContents.setBackgroundThrottling(true);
+        return vtuber.stop();
+    });
+    ipcMain.handle('vtuber-refresh', async (event) => (fromOwnWindow(event) ? vtuber.refresh() : null));
+    ipcMain.handle('vtuber-mood', async (event, mood) => (fromOwnWindow(event) ? vtuber.pressMood(mood) : null));
+    ipcMain.handle('vtuber-camera-settings', async (event) => {
+        const url = CAMERA_SETTINGS[process.platform];
+        if (fromOwnWindow(event) && url) await shell.openExternal(url);
+    });
+
     ipcMain.handle('add-overlay-to-obs', async (_event, { overlayId, overlayName, sceneName, width, height }) => {
         const target = obs.first;
         if (!target || !target.connected) {
@@ -1532,6 +1665,7 @@ app.whenReady().then(async () => {
     applySessionUserAgent();
     // Same timing requirement, same reason: a handler set after a WebContents exists does not govern it.
     applyPermissionPolicy();
+    applyMainWindowCameraPolicy();
     // Before any window can load Twitch: one signed-out page is enough to lock a dashboard behind a Windows dialog.
     applyTwitchPasskeyPolicy(session.fromPartition(DASHBOARD_PARTITION));
     // Before any dashboard window loads, so none reads the storage being cleared.
@@ -1597,6 +1731,12 @@ app.on('web-contents-created', (_event, contents) => keepChatOnRaid(contents, lo
 // opposite things for whether it should come back next launch. See the window's close handler.
 app.on('before-quit', () => {
     isQuitting = true;
+});
+
+// (The VTuber page's hotkeys are the system's while it tracks: given back on the way out, whatever stopped it.)
+app.on('will-quit', () => {
+    if (vtuber) vtuber.stop();
+    globalShortcut.unregisterAll();
 });
 
 // The bridge is only useful while running, and a streamer closing the window means they are done with it — so quit

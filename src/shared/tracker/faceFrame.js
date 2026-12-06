@@ -1,0 +1,256 @@
+/**
+ * The face tracker's maths (HANDOFF-vtuber step 4, VT-8): a camera's face, as MediaPipe's Face Landmarker reads it (its 52 ARKit blendshapes
+ * and its facial transformation matrix), made into the small frame an overlay's avatar follows (util/avatar/trackFrame).
+ *
+ * <p>How, as VTuber apps do it:
+ * - The head's turn from the matrix (Euler YXZ: yaw, then pitch, then roll), relative to one Calibrate: a neutral face looking at the
+ *   screen (VSeeFace's and Warudo's Calibrate). Its lean from the matrix's place, relative to the same.
+ * - Each blendshape relative to its own neutral, then through an input range (Warudo's per-blendshape "threshold and sensitivity": the
+ *   input range read as 0..1), then folded into the VRM presets a model without "perfect sync" shapes has, as VSeeFace's and Warudo's
+ *   VRM fallbacks do: eyeBlink to each eye's blink, eyeLook* to the gaze (eye bones or the look shapes), and the mouth's shape to the five
+ *   vowels: open (jawOpen) for A, rounded (mouthFunnel, mouthPucker) for O and U, wide (mouthStretch, mouthSmile) for I and E, split by
+ *   how open it is.
+ * - No moods from the camera (VT-9), as VSeeFace leaves its expressions to hotkeys unless its expression detection is trained, and VTube Studio
+ *   and Warudo play theirs from hotkeys: the desktop app's hotkeys set them. Talking moves the mouth's corners (MediaPipe's mouthSmile reads
+ *   0.2 to 0.45 through plain speech on the recorded face), and a VRM's happy and relaxed shut its eyes (a VRoid's: ^ ^ and > <), so moods read
+ *   from the mouth shut the avatar's eyes while the person's were open. Asked for (`moods: 'smile'`, off by default): a held, clear smile from the
+ *   Calibrate's rest reads happy, and nothing else does.
+ * - Every number then through a One Euro filter (Casiez, Roussel and Vogel, CHI 2012): smooth when still, quick when it moves.
+ *
+ * <p>Pure: no DOM, no MediaPipe (util/tracker/faceTracker runs it on a video). The tracker never enters the overlay's bundle: only
+ * util/avatar/trackFrame does.
+ */
+import { packTrack } from '../avatar/trackFrame.js';
+
+const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x || 0);
+const clampTo = (x, lo, hi) => (x < lo ? lo : x > hi ? hi : x || 0);
+/** `x` through the input range [lo, hi], read as 0..1 (Warudo's threshold and sensitivity). */
+export const remap = (x, lo, hi) => clamp01((x - lo) / (hi - lo));
+const DEG = 180 / Math.PI;
+
+// ---- The One Euro filter ----
+
+/**
+ * A One Euro filter (Casiez, Roussel and Vogel, CHI 2012): a low-pass whose cutoff rises with the speed, so a still value holds still and a
+ * moving one doesn't lag. `minCutoff` (Hz) the jitter it takes out at rest, `beta` how fast the cutoff rises with speed (per unit/s),
+ * `dCutoff` (Hz) the speed's own smoothing. A gap longer than `gapS` starts it again where the value is.
+ * @returns (value, tSec) => the value filtered; `.reset()`
+ */
+export const oneEuro = ({ minCutoff = 1, beta = 0, dCutoff = 1, gapS = 0.5 } = {}) => {
+    let x = null, dx = 0, last = null;
+    const alpha = (cutoff, dt) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
+    const f = (value, t) => {
+        if (x === null || last === null || !(t - last <= gapS)) { x = value; dx = 0; last = t; return x; }
+        const dt = t - last;
+        if (!(dt > 0)) return x;
+        last = t;
+        dx += alpha(dCutoff, dt) * ((value - x) / dt - dx);
+        x += alpha(minCutoff + beta * Math.abs(dx), dt) * (value - x);
+        return x;
+    };
+    f.reset = () => { x = null; dx = 0; last = null; };
+    return f;
+};
+
+// ---- The head, from the matrix ----
+
+/** 3×3 rotation (row-major, 9) of a 4×4 column-major matrix, its scale divided out. */
+export const rotationOf = (m, out = new Array(9)) => {
+    const sx = Math.hypot(m[0], m[1], m[2]) || 1, sy = Math.hypot(m[4], m[5], m[6]) || 1, sz = Math.hypot(m[8], m[9], m[10]) || 1;
+    out[0] = m[0] / sx; out[1] = m[4] / sy; out[2] = m[8] / sz;
+    out[3] = m[1] / sx; out[4] = m[5] / sy; out[5] = m[9] / sz;
+    out[6] = m[2] / sx; out[7] = m[6] / sy; out[8] = m[10] / sz;
+    return out;
+};
+/** bᵀ · a for 3×3 row-major rotations: `a` relative to `b`, in `b`'s own axes. */
+export const relativeTo = (a, b, out = new Array(9)) => {
+    // (bᵀ·a: a in b's own axes, as a bone's turn is read from its bind pose. A head's turn from its rest: with the camera off to the side, a nod
+    // stays a nod, about the head's own axis.)
+    for (let r = 0; r < 3; r += 1) for (let c = 0; c < 3; c += 1) out[r * 3 + c] = b[r] * a[c] + b[3 + r] * a[3 + c] + b[6 + r] * a[6 + c];
+    return out;
+};
+/**
+ * The head's turn in degrees, in the person's own terms, from a rotation in the camera's axes (MediaPipe's: x to the picture's right, which is
+ * the person's left; y up; z toward the camera), as Euler YXZ: `hy` + turned to their left, `hp` + looking up, `hr` + the top of the head
+ * to their left.
+ */
+export const turnOf = (R, out = {}) => {
+    out.hy = Math.atan2(R[2], R[8]) * DEG;
+    out.hp = -Math.asin(clampTo(-R[5], -1, 1)) * DEG;
+    out.hr = -Math.atan2(R[3], R[4]) * DEG;
+    return out;
+};
+/** A column-major 4×4 from a turn in the person's terms (degrees) and a place (cm): the inverse of turnOf, for checks and calibration. */
+export const matrixOf = ({ hy = 0, hp = 0, hr = 0 } = {}, [tx, ty, tz] = [0, 0, -50]) => {
+    const y = hy / DEG, x = -hp / DEG, z = -hr / DEG;
+    const cy = Math.cos(y), sy = Math.sin(y), cx = Math.cos(x), sx = Math.sin(x), cz = Math.cos(z), sz = Math.sin(z);
+    // R = Ry · Rx · Rz (row-major)
+    const R = [cy * cz + sy * sx * sz, -cy * sz + sy * sx * cz, sy * cx,
+        cx * sz, cx * cz, -sx,
+        -sy * cz + cy * sx * sz, sy * sz + cy * sx * cz, cy * cx];
+    return [R[0], R[3], R[6], 0, R[1], R[4], R[7], 0, R[2], R[5], R[8], 0, tx, ty, tz, 1];
+};
+
+// ---- The face, from the blendshapes ----
+
+/** The 52 ARKit blendshapes MediaPipe names (its categoryName), the ones this reads. */
+export const SHAPES = ['_neutral', 'browDownLeft', 'browDownRight', 'browInnerUp', 'browOuterUpLeft', 'browOuterUpRight', 'cheekPuff', 'cheekSquintLeft',
+    'cheekSquintRight', 'eyeBlinkLeft', 'eyeBlinkRight', 'eyeLookDownLeft', 'eyeLookDownRight', 'eyeLookInLeft', 'eyeLookInRight', 'eyeLookOutLeft',
+    'eyeLookOutRight', 'eyeLookUpLeft', 'eyeLookUpRight', 'eyeSquintLeft', 'eyeSquintRight', 'eyeWideLeft', 'eyeWideRight', 'jawForward', 'jawLeft',
+    'jawOpen', 'jawRight', 'mouthClose', 'mouthDimpleLeft', 'mouthDimpleRight', 'mouthFrownLeft', 'mouthFrownRight', 'mouthFunnel', 'mouthLeft',
+    'mouthLowerDownLeft', 'mouthLowerDownRight', 'mouthPressLeft', 'mouthPressRight', 'mouthPucker', 'mouthRight', 'mouthRollLower', 'mouthRollUpper',
+    'mouthShrugLower', 'mouthShrugUpper', 'mouthSmileLeft', 'mouthSmileRight', 'mouthStretchLeft', 'mouthStretchRight', 'mouthUpperUpLeft',
+    'mouthUpperUpRight', 'noseSneerLeft', 'noseSneerRight'];
+/** The gaze's shapes: not taken relative to their neutral one by one (the gaze is, as a whole). */
+const GAZE = new Set(['eyeLookDownLeft', 'eyeLookDownRight', 'eyeLookInLeft', 'eyeLookInRight', 'eyeLookOutLeft', 'eyeLookOutRight', 'eyeLookUpLeft', 'eyeLookUpRight']);
+/** How far the eyes' shapes go for a full look (their scores at the eye's corner, about): a gaze of 1. */
+const GAZE_FULL = 0.6;
+
+/**
+ * An eye's blink score (from its rest) read as open up to BLINK_OPEN and shut from BLINK_SHUT, less BLINK_DOWN of a look down: fitted on the
+ * recorded face (tools/tracker-check.js), where each of its blinks (14 in 25 s) reads shut and nothing else does.
+ */
+export const BLINK_OPEN = 0.15, BLINK_SHUT = 0.45, BLINK_DOWN = 0.1;
+/** A shape relative to its neutral one: what's left of its range above where it rests, 0..1. */
+const fromRest = (v, rest) => (rest > 0 && rest < 0.95 ? clamp01((v - rest) / (1 - rest)) : clamp01(v));
+const avg = (a, b) => (a + b) / 2;
+
+/**
+ * One face in the person's own terms (unfiltered, uncalibrated where `cal` is null) from MediaPipe's `shapes` (name → score) and `matrix`
+ * (4×4 column-major, cm), into `out`. `cal`: a Calibrate's (calibrationOf).
+ */
+export const faceOf = (shapes, matrix, cal, out = {}, scratch = {}) => {
+    const s = (name) => {
+        const v = shapes[name] || 0;
+        return cal && !GAZE.has(name) ? fromRest(v, cal.shapes[name] || 0) : clamp01(v);
+    };
+    // The head.
+    const R = rotationOf(matrix, scratch.R || (scratch.R = new Array(9)));
+    turnOf(cal ? relativeTo(R, cal.rot, scratch.rel || (scratch.rel = new Array(9))) : R, out);
+    // The lean: from where it rested, in the head's axes at rest when calibrated, as its turn is (a lean to the side stays one, not toward the camera).
+    const t0 = cal ? cal.t : [0, 0, 0], r0 = cal ? cal.rot : null;
+    const dx = matrix[12] - t0[0], dy = matrix[13] - t0[1], dz = matrix[14] - t0[2];
+    const lx = r0 ? r0[0] * dx + r0[3] * dy + r0[6] * dz : dx, ly = r0 ? r0[1] * dx + r0[4] * dy + r0[7] * dz : dy, lz = r0 ? r0[2] * dx + r0[5] * dy + r0[8] * dz : dz;
+    out.lx = clampTo(lx / 10, -1, 1); out.ly = clampTo(ly / 10, -1, 1); out.lz = clampTo(lz / 10, -1, 1);
+    // The gaze (the subject's own left eye is "Left"; out = toward its own side): + to their left, + up.
+    const gx = avg((shapes.eyeLookOutLeft || 0) - (shapes.eyeLookInLeft || 0), (shapes.eyeLookInRight || 0) - (shapes.eyeLookOutRight || 0)) / GAZE_FULL;
+    const gy = avg((shapes.eyeLookUpLeft || 0) - (shapes.eyeLookDownLeft || 0), (shapes.eyeLookUpRight || 0) - (shapes.eyeLookDownRight || 0)) / GAZE_FULL;
+    out.ex = clampTo(gx - (cal ? cal.ex : 0), -1, 1); out.ey = clampTo(gy - (cal ? cal.ey : 0), -1, 1);
+    // The blinks: shut by under half the lid's score (MediaPipe's scores for a full blink peak about 0.5 above an open eye's); looking down
+    // lowers the lids too, so a little of that is taken off first (a little only: MediaPipe reads a blink as a look down as well).
+    const down = Math.max(0, -out.ey);
+    out.bl = remap(s('eyeBlinkLeft') - BLINK_DOWN * down, BLINK_OPEN, BLINK_SHUT);
+    out.br = remap(s('eyeBlinkRight') - BLINK_DOWN * down, BLINK_OPEN, BLINK_SHUT);
+    // The mouth: how open, how rounded, how wide.
+    const jaw = s('jawOpen'), open = remap(jaw - s('mouthClose'), 0.04, 0.5);
+    const funnel = remap(s('mouthFunnel'), 0.08, 0.45), pucker = remap(s('mouthPucker'), 0.12, 0.6), round = Math.max(funnel, pucker);
+    const smile = avg(s('mouthSmileLeft'), s('mouthSmileRight')), stretch = avg(s('mouthStretchLeft'), s('mouthStretchRight'));
+    const wide = remap(Math.max(stretch, smile * 0.7), 0.08, 0.45) * (1 - round);
+    out.mo = open;
+    let aa = open * (1 - round) * (1 - 0.6 * wide), oh = funnel * clamp01(0.3 + open), ou = pucker * (1 - 0.5 * funnel) * (1 - 0.5 * open);
+    let ih = wide * clamp01(jaw / 0.12) * (1 - open), ee = wide * open;
+    // (The strongest kept, the rest by how near they come to it: two at once at most, as a mouth makes one sound at a time.)
+    let most = Math.max(aa, ih, ou, ee, oh);
+    if (most > 0) { aa *= aa / most; ih *= ih / most; ou *= ou / most; ee *= ee / most; oh *= oh / most; }
+    const total = aa + ih + ou + ee + oh;
+    if (total > 1) { aa /= total; ih /= total; ou /= total; ee /= total; oh /= total; }
+    out.aa = aa; out.ih = ih; out.ou = ou; out.ee = ee; out.oh = oh;
+    // The brows.
+    const up = avg(s('browInnerUp'), avg(s('browOuterUpLeft'), s('browOuterUpRight'))), down2 = avg(s('browDownLeft'), s('browDownRight'));
+    out.bu = remap(up, 0.1, 0.6); out.bd = remap(down2, 0.1, 0.5);
+    // The smile, from its rest: what `moods: 'smile'` reads (makeFaceFrames), held. No mood is read from one face: they're set by hand.
+    out.smile = smile;
+    out.ha = 0; out.an = 0; out.sa = 0; out.re = 0; out.su = 0;
+    return out;
+};
+
+/** A Calibrate: the face now taken as neutral (looking at the screen): its turn, its place, its gaze and each shape's rest. JSON-safe, saved per machine. */
+export const calibrationOf = (shapes, matrix) => {
+    const R = rotationOf(matrix);
+    const raw = faceOf(shapes, matrix, null);
+    const rest = {};
+    for (const n of SHAPES) if (!GAZE.has(n) && shapes[n] > 0) rest[n] = Math.min(0.9, shapes[n]);
+    return { v: 1, rot: R, t: [matrix[12], matrix[13], matrix[14]], ex: raw.ex, ey: raw.ey, shapes: rest };
+};
+/** A saved Calibrate read back, or null: numbers only, each in range. */
+export const readCalibration = (c) => {
+    if (!c || typeof c !== 'object' || c.v !== 1 || !Array.isArray(c.rot) || c.rot.length !== 9 || !Array.isArray(c.t) || c.t.length !== 3) return null;
+    const num = (x, lo, hi) => (typeof x === 'number' && Number.isFinite(x) ? clampTo(x, lo, hi) : 0);
+    const shapes = {};
+    for (const n of SHAPES) if (c.shapes && typeof c.shapes[n] === 'number') shapes[n] = num(c.shapes[n], 0, 0.9);
+    return { v: 1, rot: c.rot.map((x) => num(x, -1, 1)), t: c.t.map((x) => num(x, -500, 500)), ex: num(c.ex, -1, 1), ey: num(c.ey, -1, 1), shapes };
+};
+
+// ---- The frames ----
+
+/** Each number's One Euro filter: [minCutoff Hz, beta]. The head's in degrees; the blinks and the mouth quick. */
+export const FILTERS = {
+    hy: [1.2, 0.05], hp: [1.2, 0.05], hr: [1.2, 0.05],
+    lx: [1.0, 0.5], ly: [1.0, 0.5], lz: [1.0, 0.5],
+    ex: [2.0, 0.6], ey: [2.0, 0.6],
+    bl: [5.0, 3.0], br: [5.0, 3.0],
+    mo: [3.0, 1.5], aa: [3.0, 1.5], ih: [3.0, 1.5], ou: [3.0, 1.5], ee: [3.0, 1.5], oh: [3.0, 1.5],
+    bu: [2.0, 1.0], bd: [2.0, 1.0],
+    ha: [1.5, 1.0], an: [1.5, 1.0], sa: [1.5, 1.0], re: [1.5, 1.0], su: [1.5, 1.0],
+};
+
+/**
+ * `moods: 'smile'`: a smile (from the Calibrate's rest) past SMILE_ON held SMILE_HOLD_S reads happy, until it's been under SMILE_OFF for
+ * SMILE_LET_GO_S. Fitted on the recorded face: its held smiles (0.7 to 0.9) read, its plain talk (0.2 to 0.45, a flicker past 0.6 for a syllable)
+ * never does. A smile while talking (the corners past 0.6 throughout) still reads happy: it's a smile.
+ */
+export const SMILE_ON = 0.6, SMILE_OFF = 0.4, SMILE_HOLD_S = 0.5, SMILE_LET_GO_S = 0.15;
+/** The camera's moods: none (the default: they're set by hotkeys), or 'smile' (a held, clear smile reads happy). */
+export const MOOD_MODES = ['none', 'smile'];
+
+/**
+ * The least a mood is sent at, after its filter: under it, none. A VRM's own face can say a mood stops its blinks or its mouth at any weight
+ * (VRM 1.0's overrideBlink "block", as VRoid's smile does: its eyes are already shut), so the filter's tail after a smile (a few hundredths
+ * for a second) would hold the blinks; this is VTube Studio's dead zone on an input.
+ */
+export const MOOD_FLOOR = 0.05;
+const MOOD_KEYS = ['ha', 'an', 'sa', 're', 'su'];
+
+/**
+ * The tracker's frames: each face it reads (`shapes`, `matrix`, at `tSec`) made into a frame to send (packTrack's: version 1, clamped, rounded),
+ * calibrated by the last Calibrate and filtered. `calibrate(shapes, matrix)` takes this face as neutral (and returns it, to save);
+ * `setCalibration(saved)` uses a saved one; `lost()` forgets the filters' state (the next face starts where it is). `moods`: MOOD_MODES'
+ * (`setMoods` changes it): the frame's moods are 0 unless a held smile reads happy.
+ */
+export const makeFaceFrames = ({ filter = true, moods = 'none' } = {}) => {
+    let cal = null, mode = MOOD_MODES.includes(moods) ? moods : 'none', heldS = 0, lowS = 0, happy = false, lastT = null, was = 'low';
+    const f = {}, raw = {}, scratch = {};
+    for (const [k, [minCutoff, beta]] of Object.entries(FILTERS)) f[k] = oneEuro({ minCutoff, beta, dCutoff: 1 });
+    // (The smile's state and the moods' filters: a mood let go is gone at once, not faded over the next frames.)
+    const letGo = () => { heldS = 0; lowS = 0; happy = false; lastT = null; was = 'low'; for (const k of MOOD_KEYS) if (f[k]) f[k].reset(); };
+    return {
+        frame(shapes, matrix, tSec) {
+            faceOf(shapes, matrix, cal, raw, scratch);
+            if (mode === 'smile') {
+                // (Held: the time from the first frame past SMILE_ON, each frame's gap counted up to 0.2 s. A frame dipping under it, still past
+                // SMILE_OFF, takes its gap back rather than starting again: one frame of a camera's noise doesn't. Let go likewise: under SMILE_OFF
+                // from its first frame there for SMILE_LET_GO_S.)
+                const dt = lastT === null ? 0 : clampTo(tSec - lastT, 0, 0.2), now = raw.smile >= SMILE_ON ? 'on' : raw.smile >= SMILE_OFF ? 'band' : 'low';
+                // (A frame's gap counts once the smile was past the line, or back from a dip into the band: not on its way up through it.)
+                if (now === 'on') heldS += was === 'on' || (was === 'band' && heldS > 0) ? dt : 0;
+                else if (now === 'band') heldS = Math.max(0, heldS - dt);
+                else heldS = 0;
+                lowS = now === 'low' && was === 'low' ? lowS + dt : 0;
+                was = now;
+                if (heldS >= SMILE_HOLD_S - 1e-9) happy = true;
+                if (lowS >= SMILE_LET_GO_S - 1e-9) { happy = false; heldS = 0; }
+                raw.ha = happy ? 1 : 0;
+            }
+            lastT = tSec;
+            if (filter) for (const k of Object.keys(FILTERS)) raw[k] = f[k](raw[k], tSec);
+            for (let i = 0; i < MOOD_KEYS.length; i += 1) if (raw[MOOD_KEYS[i]] < MOOD_FLOOR) raw[MOOD_KEYS[i]] = 0;
+            return packTrack(raw);
+        },
+        calibrate(shapes, matrix) { cal = calibrationOf(shapes, matrix); letGo(); return cal; },
+        setCalibration(saved) { cal = readCalibration(saved); letGo(); return !!cal; },
+        get calibrated() { return !!cal; },
+        setMoods(m) { mode = MOOD_MODES.includes(m) ? m : 'none'; letGo(); return mode; },
+        get moods() { return mode; },
+        lost() { for (const k of Object.keys(f)) f[k].reset(); letGo(); },
+    };
+};

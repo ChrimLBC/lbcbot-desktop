@@ -1,0 +1,15 @@
+face_landmarker.task
+
+MediaPipe Face Landmarker model (float16, version 1), from Google's MediaPipe:
+https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+sha256 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
+
+Copyright 2023 The MediaPipe Authors.
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and
+limitations under the License.
+
+Shipped with the app and read from its own files: the camera's pictures never leave the computer, and no model is downloaded at run time.
+The runtime that reads it, @mediapipe/tasks-vision 1.2.3 (Apache-2.0), is an npm dependency (package.json), its wasm shipped the same way.

@@ -1,0 +1,475 @@
+'use strict';
+
+const path = require('path');
+const { pathToFileURL } = require('url');
+
+/**
+ * The VTuber page's main half (HANDOFF-vtuber step 4 part 2, VT-9): the frames the page's face tracker makes go out to OBS, to the overlays
+ * whose 3D avatar follows the face ("Follow my face", the web app's AVATAR widget), and nowhere else.
+ *
+ * <p>How it goes: the page (renderer/vtuber.js) runs MediaPipe on the camera and hands each frame here over IPC. Each is read as untrusted
+ * numbers (the web app's own trackFrame: every key clamped, the rest dropped), the hotkeys' mood is laid over it, and it goes to each OBS
+ * that shows a following source, as obs-browser's `emit_event` (CallVendorRequest): obs-browser hands it to every browser source as a window
+ * event, which the avatar reads. Capped near 30 a second, at most 3 in flight to one OBS (a slow OBS loses frames, never queues them).
+ *
+ * <p>Only while a following source is SHOWN: a browser source of an overlay with a following avatar, enabled, in the program scene or (studio
+ * mode) the preview, nested scenes and groups included. Learned from OBS's own events while tracking (no poll): a scene switched, a source
+ * shown or hidden, added, removed, renamed or pointed elsewhere starts one walk of the shown scenes. Nothing is asked of OBS, and no listener
+ * is attached, while the page isn't tracking. Which overlays follow is read from the API once per Start (and on Refresh).
+ *
+ * <p>Nothing leaves the computer but to OBS: no frame, picture or point goes to the API or anywhere else.
+ *
+ * <p>The moods (VRM's five presets) are set by hand, as VSeeFace, VTube Studio and Warudo set theirs: a global hotkey (Electron's
+ * globalShortcut, registered only while tracking) or the page's button toggles one; another switches to it. It eases in over 200 ms, and
+ * while one is on the camera's moods (the page's "a held smile sets happy") are set aside.
+ */
+
+const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
+/** Each mood's key in a frame (trackFrame's TRACK_MOODS). */
+const MOOD_KEY = { happy: 'ha', angry: 'an', sad: 'sa', relaxed: 're', surprised: 'su' };
+/** Control, not Command: Command+Shift+3/4/5 are the Mac's screenshots. */
+const DEFAULT_HOTKEYS = Object.freeze({ happy: 'Control+Shift+1', angry: 'Control+Shift+2', sad: 'Control+Shift+3', relaxed: 'Control+Shift+4', surprised: 'Control+Shift+5' });
+const RATE_HZ = 30, BURST = 2, IN_FLIGHT = 3, MOOD_EASE_MS = 200, WALK_DEBOUNCE_MS = 150, REREAD_MS = 30_000;
+/** The OBS events that can change which sources are shown (obs-websocket 5's Scenes, Inputs, SceneItems and Ui, all in its default subscription). */
+const SHOWN_EVENTS = ['CurrentProgramSceneChanged', 'CurrentPreviewSceneChanged', 'StudioModeStateChanged', 'SceneItemEnableStateChanged',
+    'SceneItemCreated', 'SceneItemRemoved', 'SceneNameChanged', 'SceneRemoved', 'InputSettingsChanged', 'InputNameChanged', 'InputRemoved'];
+
+/**
+ * A hotkey a person can set: at least one of Control, Alt or Command with one key. A plain key, or Shift with one, would be taken from every
+ * app while tracking (typing in chat).
+ */
+const MODIFIER = /^(?:Command|Cmd|Control|Ctrl|CommandOrControl|CmdOrCtrl|Alt|Option|Shift|Super|Meta)$/;
+const KEY = /^(?:[0-9A-Z]|F(?:[1-9]|1[0-9]|2[0-4])|num[0-9]|Space|Tab|Up|Down|Left|Right|Home|End|PageUp|PageDown|Insert|Delete|[-=[\];',./`\\])$/;
+const validHotkey = (accel) => {
+    if (typeof accel !== 'string' || accel.length > 60) return false;
+    const parts = accel.split('+');
+    if (parts.length === 2 && parts[1] === '' && parts[0] && MODIFIER.test(parts[0])) return false; // ("Ctrl+" alone)
+    const key = parts.pop(), mods = parts;
+    return KEY.test(key) && mods.length > 0 && mods.every((m) => MODIFIER.test(m)) && new Set(mods).size === mods.length
+        && mods.some((m) => !/^Shift$/.test(m));
+};
+
+/** The page's saved settings, read back (or written) checked: what isn't right is dropped. `readCalibration`: faceFrame's. */
+const cleanSettings = (raw, readCalibration) => {
+    const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const hotkeys = {};
+    const given = r.hotkeys && typeof r.hotkeys === 'object' ? r.hotkeys : {};
+    for (const m of MOODS) {
+        const k = Object.prototype.hasOwnProperty.call(given, m) ? given[m] : DEFAULT_HOTKEYS[m];
+        hotkeys[m] = k === '' ? '' : validHotkey(k) ? k : DEFAULT_HOTKEYS[m];
+    }
+    return {
+        cameraId: typeof r.cameraId === 'string' && r.cameraId.length <= 256 ? r.cameraId : '',
+        calibration: (r.calibration && readCalibration && readCalibration(r.calibration)) || null,
+        hotkeys,
+        smile: r.smile === true,
+    };
+};
+
+/** A token bucket: `hz` a second on average, `burst` at once (a camera's frames come unevenly). */
+function makeRate({ hz = RATE_HZ, burst = BURST, now = Date.now } = {}) {
+    let tokens = burst, at = now();
+    return {
+        take() {
+            const t = now();
+            tokens = Math.min(burst, tokens + (Math.max(0, t - at) * hz) / 1000);
+            at = t;
+            if (tokens < 1) return false;
+            tokens -= 1;
+            return true;
+        },
+        reset() { tokens = burst; at = now(); },
+    };
+}
+
+/**
+ * The hotkeys' mood: `press(mood)` toggles it (another switches to it), `apply(frame)` lays it over a frame, eased over `easeMs`. While one
+ * is on or fading, all five come from here: the camera's are set aside.
+ */
+function makeMoods({ easeMs = MOOD_EASE_MS, now = Date.now } = {}) {
+    let on = null, at = now();
+    const level = Object.fromEntries(MOODS.map((m) => [m, 0]));
+    const step = () => {
+        const t = now(), d = Math.max(0, t - at) / easeMs;
+        at = t;
+        for (const m of MOODS) level[m] = m === on ? Math.min(1, level[m] + d) : Math.max(0, level[m] - d);
+    };
+    return {
+        get on() { return on; },
+        press(mood) {
+            if (!MOODS.includes(mood)) return on;
+            step();
+            on = on === mood ? null : mood;
+            return on;
+        },
+        clear() { on = null; for (const m of MOODS) level[m] = 0; at = now(); },
+        apply(frame) {
+            step();
+            if (!MOODS.some((m) => level[m] > 0)) return frame;
+            for (const m of MOODS) frame[MOOD_KEY[m]] = Math.round(level[m] * 100) / 100;
+            return frame;
+        },
+    };
+}
+
+/**
+ * The overlay a browser source shows, from its URL (index.js's add-overlay-to-obs: component-view, `data` = base64 JSON with overlayId, put in
+ * the URL as it is, so a '+' in it is a '+'), or null. The URL carries the overlay's key: only the id is kept, nothing else is logged or sent.
+ */
+const overlayIdOf = (url) => {
+    try {
+        const u = String(url || '');
+        if (u.length > 8192 || !/[?&]componentType=OVERLAY(?:&|#|$)/.test(u)) return null;
+        const m = /[?&]data=([^&#]*)/.exec(u);
+        if (!m || !m[1]) return null;
+        const id = JSON.parse(Buffer.from(decodeURIComponent(m[1]).replace(/ /g, '+'), 'base64').toString('utf8')).overlayId;
+        return (typeof id === 'string' && id.length <= 64) || Number.isSafeInteger(id) ? String(id) : null;
+    } catch {
+        return null;
+    }
+};
+
+/** An avatar widget's settings (a JSON string, the web app's avatarConfig), or {}. */
+const avatarConfigOf = (w) => {
+    try {
+        const c = JSON.parse((w && w.avatar && w.avatar.avatarConfig) || '{}');
+        return c && typeof c === 'object' ? c : {};
+    } catch {
+        return {};
+    }
+};
+
+/**
+ * From the account's overlays (GET /users/overlay): `{ following, all }`, Sets of overlay ids: those with a shown AVATAR widget set to follow
+ * the face ("Follow my face": its avatarConfig's `tracked`), and every one.
+ */
+const followingOf = (overlays) => {
+    const following = new Set(), all = new Set();
+    for (const o of Array.isArray(overlays) ? overlays : []) {
+        if (!o || o.overlayId == null) continue;
+        const id = String(o.overlayId);
+        all.add(id);
+        const widgets = Array.isArray(o.widgets) ? o.widgets : [];
+        if (widgets.some((w) => w && w.widgetType === 'AVATAR' && w.visible !== false && avatarConfigOf(w).tracked === true)) following.add(id);
+    }
+    return { following, all };
+};
+
+/**
+ * One OBS's following sources that are shown, kept up to date from its events while started. `follows(overlayId)` says whether an overlay
+ * has a following avatar; `onChange()` is told when the list changes.
+ */
+class ShownWatch {
+    constructor({ bridge, follows, onChange = () => {}, onUnknown = () => {}, onLog = () => {}, setTimer = setTimeout, clearTimer = clearTimeout, debounceMs = WALK_DEBOUNCE_MS }) {
+        Object.assign(this, { bridge, follows, onChange, onUnknown, onLog, setTimer, clearTimer, debounceMs });
+        this.shown = [];
+        /** Each browser source's overlay id (or null), by input name: read once, dropped when OBS says it changed. */
+        this.overlays = new Map();
+        this.seq = 0;
+        this.timer = null;
+        this.listeners = null;
+        this.walking = null;
+    }
+
+    start() {
+        if (this.listeners) return this.walk();
+        const obs = this.bridge.obs;
+        this.listeners = SHOWN_EVENTS.map((name) => {
+            const fn = (e) => {
+                if (e && (name === 'InputSettingsChanged' || name === 'InputRemoved')) this.overlays.delete(e.inputName);
+                if (e && name === 'InputNameChanged') this.overlays.delete(e.oldInputName);
+                this.schedule();
+            };
+            obs.on(name, fn);
+            return [name, fn];
+        });
+        return this.walk();
+    }
+
+    stop() {
+        if (this.listeners) for (const [name, fn] of this.listeners) this.bridge.obs.off(name, fn);
+        this.listeners = null;
+        if (this.timer) this.clearTimer(this.timer);
+        this.timer = null;
+        this.seq += 1; // a walk in flight lands nowhere
+        this.overlays.clear();
+        this.set([]);
+    }
+
+    schedule() {
+        if (!this.listeners) return;
+        if (this.timer) this.clearTimer(this.timer);
+        this.timer = this.setTimer(() => { this.timer = null; this.walk(); }, this.debounceMs);
+    }
+
+    /** The sources a new list of following overlays changes (Refresh, or the API read once more). */
+    recheck() { this.schedule(); }
+
+    async overlayOf(inputName) {
+        if (this.overlays.has(inputName)) return this.overlays.get(inputName);
+        const r = await this.bridge.obs.call('GetInputSettings', { inputName }).catch(() => null);
+        const id = overlayIdOf(r && r.inputSettings && r.inputSettings.url);
+        this.overlays.set(inputName, id);
+        return id;
+    }
+
+    async walk() {
+        const seq = ++this.seq;
+        const obs = this.bridge.obs;
+        if (!this.bridge.connected) { this.set([]); return this.shown; }
+        try {
+            const scenes = new Set();
+            const prog = await obs.call('GetCurrentProgramScene');
+            scenes.add(prog.sceneName || prog.currentProgramSceneName);
+            const studio = await obs.call('GetStudioModeEnabled').catch(() => null);
+            if (studio && studio.studioModeEnabled) {
+                const preview = await obs.call('GetCurrentPreviewScene').catch(() => null);
+                if (preview) scenes.add(preview.sceneName || preview.currentPreviewSceneName);
+            }
+            const shown = new Set(), seen = new Set();
+            let unknown = false;
+            const visit = async (name, group, depth) => {
+                const key = `${group ? 'g' : 's'}:${name}`;
+                if (!name || depth > 8 || seen.has(key)) return;
+                seen.add(key);
+                const list = await obs.call(group ? 'GetGroupSceneItemList' : 'GetSceneItemList', { sceneName: name }).catch(() => null);
+                for (const item of (list && list.sceneItems) || []) {
+                    if (!item.sceneItemEnabled) continue;
+                    if (item.isGroup) await visit(item.sourceName, true, depth + 1);
+                    else if (item.sourceType === 'OBS_SOURCE_TYPE_SCENE') await visit(item.sourceName, false, depth + 1);
+                    else if (item.inputKind === 'browser_source') {
+                        const id = await this.overlayOf(item.sourceName);
+                        const follows = id ? this.follows(id) : false;
+                        if (follows) shown.add(item.sourceName);
+                        else if (follows === undefined) unknown = true;
+                    }
+                }
+            };
+            for (const s of scenes) await visit(s, false, 0);
+            if (seq !== this.seq) return this.shown;
+            this.set([...shown].sort());
+            if (unknown) this.onUnknown();
+        } catch (error) {
+            if (seq !== this.seq) return this.shown;
+            this.onLog(`VTuber: couldn't read OBS's scenes (${error.message}).`);
+            this.set([]);
+        }
+        return this.shown;
+    }
+
+    set(list) {
+        if (list.length === this.shown.length && list.every((s, i) => s === this.shown[i])) return;
+        this.shown = list;
+        this.onChange();
+    }
+}
+
+/**
+ * The page's main half. `bridges()`: the OBS connections' ObsBridges; `readFollowing()`: the ids of the overlays with a following avatar (a
+ * `{ following, all }`, Sets of ids: those with a following avatar, and every one the account has; null when the API can't be read); `shortcuts`: Electron's globalShortcut; `load()`/`save(value)`: this machine's saved page settings.
+ */
+class Vtuber {
+    constructor({ bridges, readFollowing, shortcuts, load = () => ({}), save = () => {}, onStatus = () => {}, onLog = () => {},
+        now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, importShared = defaultImport }) {
+        Object.assign(this, { bridges, readFollowing, shortcuts, load, save, onStatus, onLog, now, setTimer, clearTimer, importShared });
+        this.tracking = false;
+        this.following = new Set();
+        /** Every overlay the account had at the last read; null while it couldn't be read. */
+        this.known = null;
+        this.lastRead = 0;
+        this.watches = new Map(); // bridge -> ShownWatch
+        this.inFlight = new Map(); // bridge -> frames in flight
+        this.rate = makeRate({ now });
+        this.moods = makeMoods({ now });
+        this.registered = {}; // mood -> 'ok' | 'taken' | 'off'
+        this.held = []; // the accelerators registered
+        this.scratch = {};
+        this.shared = null;
+        this.sent = 0;
+        this.rtts = [];
+    }
+
+    /** The web app's frame format and calibration check (src/shared), loaded once. */
+    async ready() {
+        if (!this.shared) this.shared = await this.importShared();
+        return this.shared;
+    }
+
+    /** The saved page settings, checked. */
+    async settings() {
+        const { readCalibration } = (await this.ready()).frame;
+        return cleanSettings(this.load(), readCalibration);
+    }
+
+    /** Save a change to the page's settings (the camera, a Calibrate, a hotkey, the smile): checked, merged, written. Answers what's saved. */
+    async update(patch) {
+        const { readCalibration } = (await this.ready()).frame;
+        const now = cleanSettings(this.load(), readCalibration);
+        const p = patch && typeof patch === 'object' ? patch : {};
+        const next = cleanSettings({
+            ...now,
+            ...(Object.prototype.hasOwnProperty.call(p, 'cameraId') ? { cameraId: p.cameraId } : {}),
+            ...(Object.prototype.hasOwnProperty.call(p, 'calibration') ? { calibration: p.calibration } : {}),
+            ...(Object.prototype.hasOwnProperty.call(p, 'smile') ? { smile: p.smile } : {}),
+            hotkeys: { ...now.hotkeys, ...(p.hotkeys && typeof p.hotkeys === 'object' ? p.hotkeys : {}) },
+        }, readCalibration);
+        this.save(next);
+        if (this.tracking && p.hotkeys) this.registerHotkeys(next.hotkeys);
+        this.publish();
+        return next;
+    }
+
+    async start() {
+        await this.ready();
+        if (this.tracking) return this.status;
+        this.tracking = true;
+        this.rate.reset();
+        this.moods.clear();
+        this.registerHotkeys((await this.settings()).hotkeys);
+        this.publish();
+        await this.refresh();
+        return this.status;
+    }
+
+    stop() {
+        if (!this.tracking) return this.status;
+        this.tracking = false;
+        this.unregisterHotkeys();
+        for (const w of this.watches.values()) w.stop();
+        this.watches.clear();
+        this.inFlight.clear();
+        this.moods.clear();
+        this.publish();
+        return this.status;
+    }
+
+    /** Read which overlays follow again (Start, Refresh, or a shown source of an overlay not in the list), then look at OBS again. */
+    async refresh() {
+        if (!this.tracking) return this.status;
+        this.lastRead = this.now();
+        const read = await Promise.resolve(this.readFollowing()).catch(() => null);
+        if (!this.tracking) return this.status;
+        const ok = !!(read && read.following instanceof Set && read.all instanceof Set);
+        this.following = ok ? read.following : new Set();
+        this.known = ok ? read.all : null;
+        this.obsChanged();
+        for (const w of this.watches.values()) w.recheck();
+        return this.status;
+    }
+
+    /** The OBS connections changed (one connected, lost, added or removed): watch each connected one while tracking. */
+    obsChanged() {
+        if (!this.tracking) return;
+        const live = new Set([...this.bridges()].filter((b) => b && b.connected));
+        for (const [bridge, w] of this.watches) {
+            if (!live.has(bridge)) { w.stop(); this.watches.delete(bridge); this.inFlight.delete(bridge); }
+        }
+        for (const bridge of live) {
+            if (this.watches.has(bridge)) continue;
+            const w = new ShownWatch({
+                bridge,
+                // (An overlay the last read didn't have, or no read: undefined, and the list is read again, at most every 30 s.)
+                follows: (id) => (this.following.has(id) ? true : this.known && this.known.has(id) ? false : undefined),
+                onChange: () => this.publish(),
+                onUnknown: () => { if (this.now() - this.lastRead > REREAD_MS) this.refresh(); },
+                onLog: this.onLog,
+                setTimer: this.setTimer,
+                clearTimer: this.clearTimer,
+            });
+            this.watches.set(bridge, w);
+            w.start();
+        }
+        this.publish();
+    }
+
+    /** A frame from the page: checked, its mood laid over, sent to each OBS showing a following source. Answers what became of it. */
+    frame(raw) {
+        if (!this.tracking || !this.shared) return 'not-tracking';
+        const { readTrack, packTrack } = this.shared.track;
+        const f = readTrack(raw, this.scratch);
+        if (!f) return 'bad';
+        const targets = [...this.watches].filter(([bridge, w]) => w.shown.length && bridge.connected).map(([bridge]) => bridge);
+        if (!targets.length) return 'none-shown';
+        if (!this.rate.take()) return 'capped';
+        const out = packTrack(this.moods.apply(f));
+        let sent = 0;
+        for (const bridge of targets) {
+            const n = this.inFlight.get(bridge) || 0;
+            if (n >= IN_FLIGHT) continue;
+            this.inFlight.set(bridge, n + 1);
+            const t0 = this.now();
+            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => this.note(t0), () => {}).finally(() => {
+                if (this.inFlight.has(bridge)) this.inFlight.set(bridge, Math.max(0, (this.inFlight.get(bridge) || 1) - 1));
+            });
+            sent += 1;
+        }
+        this.sent += sent;
+        return sent ? 'sent' : 'busy';
+    }
+
+    /** A mood's hotkey or button: toggles it (another switches to it). */
+    pressMood(mood) {
+        if (!this.tracking) return null;
+        const on = this.moods.press(mood);
+        this.publish();
+        return on;
+    }
+
+    registerHotkeys(hotkeys) {
+        this.unregisterHotkeys();
+        for (const m of MOODS) {
+            const accel = hotkeys[m];
+            if (!accel) { this.registered[m] = 'off'; continue; }
+            let ok = false;
+            try { ok = this.shortcuts.register(accel, () => this.pressMood(m)); } catch { ok = false; }
+            this.registered[m] = ok ? 'ok' : 'taken';
+            if (ok) this.held.push(accel);
+        }
+    }
+
+    unregisterHotkeys() {
+        for (const accel of this.held) { try { this.shortcuts.unregister(accel); } catch { /* gone already */ } }
+        this.held = [];
+        this.registered = {};
+    }
+
+    note(t0) {
+        this.rtts.push(this.now() - t0);
+        if (this.rtts.length > 300) this.rtts.shift();
+    }
+
+    /** The time from a frame's arrival here to OBS's answer to its emit_event, the last 300: { frames, medianMs, p95Ms }. */
+    timing() {
+        const list = [...this.rtts].sort((a, b) => a - b), k = list.length;
+        const at = (q) => (k ? list[Math.min(k - 1, Math.floor(q * k))] : 0);
+        return { frames: this.sent, medianMs: at(0.5), p95Ms: at(0.95) };
+    }
+
+    get status() {
+        const bridges = [...this.bridges()].filter(Boolean);
+        return {
+            tracking: this.tracking,
+            /** 'none' (no OBS set up), 'off' (none connected), 'on'. */
+            obs: !bridges.length ? 'none' : bridges.some((b) => b.connected) ? 'on' : 'off',
+            /** The overlays with a following avatar (null: the API couldn't be read). */
+            following: this.tracking && this.known ? this.following.size : null,
+            /** The following sources shown, by OBS: [{ obs, sources }]. */
+            shown: [...this.watches].filter(([, w]) => w.shown.length).map(([bridge, w]) => ({ obs: (bridge.name && bridge.name()) || bridge.status.host || 'OBS', sources: w.shown })),
+            mood: this.moods.on,
+            hotkeys: { ...this.registered },
+        };
+    }
+
+    publish() {
+        this.onStatus(this.status);
+    }
+}
+
+/** src/shared: the web app's trackFrame and faceFrame (ES modules: tools/sync-tracker.sh copies them). */
+async function defaultImport() {
+    const at = (f) => pathToFileURL(path.join(__dirname, '..', 'shared', f)).href;
+    const [track, frame] = await Promise.all([import(at('avatar/trackFrame.js')), import(at('tracker/faceFrame.js'))]);
+    return { track, frame };
+}
+
+module.exports = { Vtuber, ShownWatch, makeRate, makeMoods, cleanSettings, validHotkey, overlayIdOf, followingOf, MOODS, MOOD_KEY, DEFAULT_HOTKEYS, SHOWN_EVENTS, RATE_HZ, IN_FLIGHT };

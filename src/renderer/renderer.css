@@ -1507,3 +1507,103 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .plan__linkedmark--twitch { color: var(--twitch); }
 .plan__linkedmark--youtube { color: var(--youtube); }
 .plan__linkedname { min-width: 0; overflow: hidden; color: var(--ink); text-overflow: ellipsis; white-space: nowrap; }
+
+/* =====================================================================================================================
+   2026-12-06 — the VTuber page (VT-9): the camera's picture with the face drawn on it, a bar of the camera, Calibrate and
+   Start, one line of where the frames go, and the five moods with their shortcuts.
+   ===================================================================================================================== */
+.vt-view {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    border-radius: 10px;
+    background: #0b0c12;
+}
+/* Mirrored, as a mirror is: you lean left, it leans left. */
+.vt-view__pic { display: block; width: 100%; height: 100%; object-fit: contain; transform: scaleX(-1); }
+.vt-view__state { position: absolute; top: 10px; left: 10px; }
+.vt-view__state[hidden] { display: none; }
+.vt-view__empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 16px;
+    text-align: center;
+}
+.vt-view__empty[hidden] { display: none; }
+.vt-view__icon { width: 42px; height: 42px; color: var(--faint); opacity: 0.7; }
+.vt-view__why { margin: 4px 0 0; min-height: 18px; color: var(--muted); font-size: 13px; }
+.vt-view__why.is-bad { color: var(--bad); }
+.vt-view__fix { margin-top: 0; }
+
+.vt-bar { gap: 8px; margin: 12px 0 0; }
+.vt-bar select { flex: 1 1 auto; min-width: 0; height: 29px; }
+.vt-bar select[hidden] { display: none; }
+.vt-bar__cam { flex: 1 1 auto; min-width: 0; padding-left: 2px; overflow: hidden; color: var(--muted); font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
+.vt-bar__cal { margin-left: 0; }
+/* Calibrate keeps its place while there's no face to calibrate on: nothing beside it moves when one comes into view. */
+.vt-bar__cal.is-away { visibility: hidden; }
+.vt-bar__cal .vt-cal__done { display: none; }
+.vt-bar__cal.is-ok { color: var(--on); border-color: rgba(52, 211, 153, 0.6); }
+.vt-bar__cal.is-ok .vt-cal__aim { display: none; }
+.vt-bar__cal.is-ok .vt-cal__done { display: block; }
+.vt-bar__go { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 88px; height: 29px; }
+.vt-bar__go svg { width: 12px; height: 12px; }
+.vt-bar__go .vt-go__stop, .vt-bar__go.is-running .vt-go__start { display: none; }
+.vt-bar__go.is-running .vt-go__stop { display: block; }
+
+.vt-obs { display: flex; align-items: center; gap: 8px; min-height: 29px; margin-top: 8px; color: var(--muted); font-size: 13px; }
+.vt-obs.is-empty { visibility: hidden; }
+.vt-obs__text { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.vt-obs__go { margin: 0; }
+.vt-obs__refresh { flex: 0 0 auto; margin-left: auto; }
+.vt-obs__go[hidden], .vt-obs__refresh[hidden] { display: none; }
+
+.vt-moods__meta { opacity: 1; color: var(--muted); }
+.vt-moods__grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+.vt-mood { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.vt-mood__btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    padding: 10px 6px 8px;
+    border-radius: 10px;
+    color: var(--muted);
+}
+.vt-mood__btn svg { width: 24px; height: 24px; }
+.vt-mood__btn span { max-width: 100%; overflow: hidden; font-size: 12.5px; white-space: nowrap; text-overflow: ellipsis; }
+.vt-mood__btn:hover:not(:disabled) { color: var(--ink); }
+.vt-mood__btn[aria-pressed="true"],
+.vt-mood__btn[aria-pressed="true"]:hover:not(:disabled) {
+    border-color: transparent;
+    background: rgba(var(--accent-rgb), 0.2);
+    box-shadow: inset 0 0 0 1.5px rgba(var(--accent-rgb), 0.6);
+    color: var(--accent);
+}
+/* The shortcut, a key cap under its mood: click it, then press the new keys. */
+.vt-key {
+    padding: 3px 6px;
+    overflow: hidden;
+    border-color: transparent;
+    border-radius: 4px;
+    background: var(--raised);
+    color: var(--ink);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.vt-key.is-off { color: var(--faint); }
+.vt-key.is-bad { color: var(--bad); box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.55); }
+.vt-key.is-listening,
+.vt-key.is-listening:hover:not(:disabled) { color: var(--accent); box-shadow: inset 0 0 0 1.5px rgba(var(--accent-rgb), 0.7); }
+.vt-smile { margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
+/* Over the camera's picture the pill needs its own dark ground, or "Tracking" fades into a bright wall behind the face. */
+.vt-view__state.pill--on { background: linear-gradient(rgba(52, 211, 153, 0.16), rgba(52, 211, 153, 0.16)), rgba(10, 12, 18, 0.78); }
+.vt-view__state.pill--warn { background: linear-gradient(rgba(251, 191, 36, 0.16), rgba(251, 191, 36, 0.16)), rgba(10, 12, 18, 0.78); }
+.vt-view__state.pill--off { background: linear-gradient(rgba(107, 114, 128, 0.2), rgba(107, 114, 128, 0.2)), rgba(10, 12, 18, 0.78); }

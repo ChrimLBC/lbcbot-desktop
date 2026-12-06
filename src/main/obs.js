@@ -710,6 +710,19 @@ class ObsBridge {
         const result = await this.obs.call('GetSceneList').catch(() => null);
         return result ? (result.scenes || []).map((s) => s.sceneName) : [];
     }
+
+    /**
+     * Hand every browser source in this OBS a window event (obs-browser's `emit_event`): `name` with `data` as its detail. The VTuber page's
+     * frames (vtuber.js), each already checked. Rejects when not connected or OBS refuses it; nothing is retried.
+     */
+    emitEvent(name, data) {
+        if (!this.connected) return Promise.reject(new Error('OBS is not connected'));
+        return this.obs.call('CallVendorRequest', {
+            vendorName: 'obs-browser',
+            requestType: 'emit_event',
+            requestData: { event_name: name, event_data: data },
+        });
+    }
 }
 
 function round(value, places) {
