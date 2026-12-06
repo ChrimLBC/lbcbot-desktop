@@ -245,6 +245,28 @@ function standIn() {
             navigator.mediaDevices.getUserMedia = async (c) => { const s = await open(c); window.__checkCamera = s; return s; };
         });
 
+        // 0. A Stop while it's still starting (the camera open, the tracker loading) turns the camera off at once, not once the tracker is in.
+        const early = await page.evaluate(() => new Promise((resolve) => {
+            const go = document.getElementById('vt-go');
+            const end = performance.now() + 15000;
+            go.click();
+            const look = () => {
+                if (window.__checkCamera && window.vtuberStats().phase === 'starting') {
+                    const cam = window.__checkCamera;
+                    go.click();
+                    const t = performance.now();
+                    const off = () => cam.getVideoTracks().every((x) => x.readyState === 'ended');
+                    const wait = () => (off() || performance.now() - t > 5000
+                        ? resolve({ opened: true, off: off(), offMs: Math.round(performance.now() - t) }) : setTimeout(wait, 5));
+                    wait();
+                } else if (performance.now() > end) resolve({ opened: false }); else setTimeout(look, 2);
+            };
+            look();
+        }));
+        await until(async () => (await stats()).phase === 'off', 5000);
+        await page.evaluate(() => { window.__checkCamera = null; });
+        check('Stop while starting: the camera goes off at once', early.opened && early.off && early.offMs < 100, early);
+
         // 1. It tracks the camera's face; nothing goes to OBS while no following source is shown.
         const t0 = Date.now();
         await page.click('#vt-go');

@@ -37,6 +37,8 @@ const state = {
     why: '', // why it didn't start ('' none)
     blocked: false, // the system's camera switch is off
     stream: null,
+    /** A camera opened by a Start still loading its tracker: a Stop meanwhile turns it off at once, not once the tracker is in. */
+    opening: null,
     reader: null,
     tracker: null,
     contours: null,
@@ -133,6 +135,7 @@ async function start() {
         return;
     }
     if (run !== state.run) { stopStream(stream); return; }
+    state.opening = stream;
     let tracker;
     try {
         tracker = await makeTracker(state.settings && state.settings.smile ? 'smile' : 'none');
@@ -142,6 +145,7 @@ async function start() {
         return;
     }
     if (run !== state.run) { tracker.close(); stopStream(stream); return; }
+    state.opening = null;
     if (state.settings && state.settings.calibration) tracker.setCalibration(state.settings.calibration);
     state.tracker = tracker;
     state.phase = 'on';
@@ -165,8 +169,9 @@ function useStream(stream) {
 function release() {
     if (state.reader) state.reader.cancel().catch(() => {});
     stopStream(state.stream);
+    stopStream(state.opening);
     if (state.tracker) { try { state.tracker.close(); } catch { /* closed */ } }
-    Object.assign(state, { stream: null, reader: null, tracker: null, face: false });
+    Object.assign(state, { stream: null, opening: null, reader: null, tracker: null, face: false });
     const pic = $('vt-pic');
     pic.getContext('2d').clearRect(0, 0, pic.width, pic.height);
 }
