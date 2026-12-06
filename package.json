@@ -55,7 +55,7 @@
         "dmg"
       ],
       "extendInfo": {
-        "NSCameraUsageDescription": "LBCBot's VTuber page uses your camera to move your avatar in OBS. The pictures stay on this computer."
+        "NSCameraUsageDescription": "LBCBot uses your camera on its VTuber page, to move your avatar in OBS, and in a Stream Together call you join."
       },
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist"

@@ -15,6 +15,7 @@ const { Updater } = require('./updater');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
+const { DEVICE_PERMISSIONS, callMayCapture } = require('./capturePolicy');
 
 /*
  * Dev only: run from source beside an installed copy without touching it. A different Electron binary reading the
@@ -415,18 +416,35 @@ function applyPermissionPolicy() {
         const urls = [details && details.requestingUrl, contents && !contents.isDestroyed() && contents.getURL()];
         return urls.some((url) => PRESENCE_MARKER.test(String(url || '')));
     };
+    // (Only the call the streamer sees may reach a device: capturePolicy.js says why. A Mac's camera grant is the whole app's.)
+    const theCall = (contents, details, origin) => {
+        const live = contents && !contents.isDestroyed();
+        return callMayCapture({
+            type: live ? contents.getType() : '',
+            pageUrl: live ? contents.getURL() : '',
+            requestingUrl: (details && (details.requestingUrl || details.securityOrigin)) || origin || '',
+            presence: presenceOnly(contents, details),
+        });
+    };
     s.setPermissionRequestHandler((contents, permission, callback, details) => {
         if (CAPTURE_PERMISSIONS.has(permission) && presenceOnly(contents, details)) {
             log(`Denied ${permission}: presence-only call client has no devices by design`);
             callback(false);
             return;
         }
+        if (DEVICE_PERMISSIONS.has(permission) && !theCall(contents, details)) {
+            log(`Denied ${permission}: only the Stream Together call may use a camera, microphone or screen here`);
+            callback(false);
+            return;
+        }
         callback(true);
     });
     // The request handler covers prompts; this covers the synchronous checks a page makes before asking.
-    s.setPermissionCheckHandler((contents, permission, _origin, details) => !(
-        CAPTURE_PERMISSIONS.has(permission) && presenceOnly(contents, details)
-    ));
+    s.setPermissionCheckHandler((contents, permission, origin, details) => {
+        if (!CAPTURE_PERMISSIONS.has(permission)) return true;
+        if (presenceOnly(contents, details)) return false;
+        return !DEVICE_PERMISSIONS.has(permission) || theCall(contents, details, origin);
+    });
 
     s.setDisplayMediaRequestHandler(async (request, callback) => {
         const url = (request && request.frame && request.frame.url) || '';
