@@ -148,7 +148,7 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
         },
         calibrate() {
             if (!face || !matrix) return null;
-            const cal = frames.calibrate(shapes, matrix);
+            const cal = frames.calibrate(shapes, matrix, lip);
             return arms ? { ...cal, arms: arms.calibrate(poseR, aspect) } : cal;
         },
         setCalibration(saved) {

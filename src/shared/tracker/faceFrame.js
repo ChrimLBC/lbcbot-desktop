@@ -129,9 +129,9 @@ export const mouthShareOf = (gap, widest = MOUTH_WIDEST) => remap(gap, MOUTH_SHU
  * open all the way at the person's widest (LIP_WIDEST at first, learned as MOUTH_WIDEST is, never past LIP_WIDEST_MOST). MediaPipe's jawOpen
  * reads a mouth opened by the jaw; much of plain talk opens the lips with the jaw near still, and it read those as shut (the reel's second face
  * at 7.3 to 7.9 s: the lips 0.06 to 0.08 apart, jawOpen under 0.01). The mouth is as open as the more open of the two. Shut lips' inner points
- * meet whoever's they are, so it needs no Calibrate.
+ * meet, but some rest parted: a Calibrate takes the gap at rest (up to LIP_REST_MOST) and reads shut to LIP_REST_ABOVE past it.
  */
-export const LIP_SHUT = 0.02, LIP_WIDEST = 0.15, LIP_WIDEST_MOST = 0.35;
+export const LIP_SHUT = 0.02, LIP_WIDEST = 0.15, LIP_WIDEST_MOST = 0.35, LIP_REST_MOST = 0.1, LIP_REST_ABOVE = 0.01;
 /** The lips' gap from Face Landmarker's points (x, y 0..1 across the picture; `aspect` its width over its height), or null. */
 export const lipGapOf = (lm, aspect = 1) => {
     if (!lm || lm.length < 153) return null;
@@ -173,7 +173,8 @@ export const faceOf = (shapes, matrix, cal, out = {}, scratch = {}) => {
     // The mouth: how open (MOUTH_SHUT's note: `scratch.widest`, the person's widest, is makeFaceFrames'), how rounded, how wide.
     // (`scratch.lip`: the lips' gap, LIP_SHUT's note, or null where there are no points.)
     const jaw = s('jawOpen'), gap = Math.max(0, jaw - s('mouthClose')), lip = typeof scratch.lip === 'number' ? scratch.lip : null;
-    const lipShare = lip === null ? 0 : remap(lip, LIP_SHUT, Math.max(LIP_SHUT + 0.03, scratch.widestLip || LIP_WIDEST));
+    const lipShut = Math.max(LIP_SHUT, cal && cal.lip > 0 ? cal.lip + LIP_REST_ABOVE : 0);
+    const lipShare = lip === null ? 0 : remap(lip, lipShut, Math.max(lipShut + 0.03, scratch.widestLip || LIP_WIDEST));
     const share = Math.max(mouthShareOf(gap, scratch.widest || MOUTH_WIDEST), lipShare), open = Math.pow(share, MOUTH_CURVE);
     out.gap = gap; out.lip = lip === null ? 0 : lip;
     const funnel = remap(s('mouthFunnel'), 0.08, 0.45), pucker = remap(s('mouthPucker'), 0.12, 0.6), round = Math.max(funnel, pucker);
@@ -202,13 +203,17 @@ export const faceOf = (shapes, matrix, cal, out = {}, scratch = {}) => {
     return out;
 };
 
-/** A Calibrate: the face now taken as neutral (looking at the screen): its turn, its place, its gaze and each shape's rest. JSON-safe, saved per machine. */
-export const calibrationOf = (shapes, matrix) => {
+/**
+ * A Calibrate: the face now taken as neutral (looking at the screen): its turn, its place, its gaze, each shape's rest and the lips' gap at rest
+ * (`lip`, lipGapOf's, or null: none). JSON-safe, saved per machine.
+ */
+export const calibrationOf = (shapes, matrix, lip = null) => {
     const R = rotationOf(matrix);
     const raw = faceOf(shapes, matrix, null);
     const rest = {};
     for (const n of SHAPES) if (!GAZE.has(n) && shapes[n] > 0) rest[n] = Math.min(0.9, shapes[n]);
-    return { v: 1, rot: R, t: [matrix[12], matrix[13], matrix[14]], ex: raw.ex, ey: raw.ey, shapes: rest };
+    const lipRest = typeof lip === 'number' && Number.isFinite(lip) ? clampTo(lip, 0, LIP_REST_MOST) : 0;
+    return { v: 1, rot: R, t: [matrix[12], matrix[13], matrix[14]], ex: raw.ex, ey: raw.ey, shapes: rest, lip: lipRest };
 };
 /** A saved Calibrate read back, or null: numbers only, each in range. */
 export const readCalibration = (c) => {
@@ -216,7 +221,7 @@ export const readCalibration = (c) => {
     const num = (x, lo, hi) => (typeof x === 'number' && Number.isFinite(x) ? clampTo(x, lo, hi) : 0);
     const shapes = {};
     for (const n of SHAPES) if (c.shapes && typeof c.shapes[n] === 'number') shapes[n] = num(c.shapes[n], 0, 0.9);
-    return { v: 1, rot: c.rot.map((x) => num(x, -1, 1)), t: c.t.map((x) => num(x, -500, 500)), ex: num(c.ex, -1, 1), ey: num(c.ey, -1, 1), shapes };
+    return { v: 1, rot: c.rot.map((x) => num(x, -1, 1)), t: c.t.map((x) => num(x, -500, 500)), ex: num(c.ex, -1, 1), ey: num(c.ey, -1, 1), shapes, lip: num(c.lip, 0, LIP_REST_MOST) };
 };
 
 // ---- The frames ----
@@ -259,12 +264,13 @@ export const makeFaceFrames = ({ filter = true, moods = 'none' } = {}) => {
     let cal = null, mode = MOOD_MODES.includes(moods) ? moods : 'none', heldS = 0, lowS = 0, happy = false, lastT = null, was = 'low';
     const f = {}, raw = {}, scratch = { widest: MOUTH_WIDEST, widestLip: LIP_WIDEST, lip: null };
     for (const [k, [minCutoff, beta]] of Object.entries(FILTERS)) f[k] = oneEuro({ minCutoff, beta, dCutoff: 1 });
-    // (The last gaps of the jaw and the lips, for the person's widest: MOUTH_WIDEST's note. Kept through a Calibrate and a face lost: it's the
-    // same person.)
+    // (The last gaps of the jaw and the lips, for the person's widest: MOUTH_WIDEST's note. Kept through a face lost: it's the same person; a
+    // Calibrate starts them again, so a yawn learned as the widest is let go.)
     const gaps = new Float64Array(MOUTH_WIDEST_FRAMES), lips = new Float64Array(MOUTH_WIDEST_FRAMES);
     let gapAt = 0;
     // (The smile's state and the moods' filters: a mood let go is gone at once, not faded over the next frames.)
     const letGo = () => { heldS = 0; lowS = 0; happy = false; lastT = null; was = 'low'; for (const k of MOOD_KEYS) if (f[k]) f[k].reset(); };
+    const forgetWidest = () => { scratch.widest = MOUTH_WIDEST; scratch.widestLip = LIP_WIDEST; gaps.fill(0); lips.fill(0); };
     return {
         /** `lip`: the lips' gap (lipGapOf), or null. */
         frame(shapes, matrix, tSec, lip = null) {
@@ -295,8 +301,9 @@ export const makeFaceFrames = ({ filter = true, moods = 'none' } = {}) => {
             for (let i = 0; i < MOOD_KEYS.length; i += 1) if (raw[MOOD_KEYS[i]] < MOOD_FLOOR) raw[MOOD_KEYS[i]] = 0;
             return packTrack(raw);
         },
-        calibrate(shapes, matrix) { cal = calibrationOf(shapes, matrix); letGo(); return cal; },
-        setCalibration(saved) { cal = readCalibration(saved); letGo(); return !!cal; },
+        /** `lip`: the lips' gap now (lipGapOf), the last frame's by default. */
+        calibrate(shapes, matrix, lip = scratch.lip) { cal = calibrationOf(shapes, matrix, lip); letGo(); forgetWidest(); return cal; },
+        setCalibration(saved) { cal = readCalibration(saved); letGo(); forgetWidest(); return !!cal; },
         get calibrated() { return !!cal; },
         setMoods(m) { mode = MOOD_MODES.includes(m) ? m : 'none'; letGo(); return mode; },
         get moods() { return mode; },
