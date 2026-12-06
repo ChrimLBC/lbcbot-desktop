@@ -25,6 +25,7 @@ const FLASH_MS = 1400;
 const READ_FAILS = 30;
 
 const state = {
+    ready: false, // init has read the settings and stopped main
     settings: null,
     status: null,
     platform: '',
@@ -443,7 +444,8 @@ function paint() {
 /* ---- Wiring ------------------------------------------------------------------------------------------------------------------------ */
 
 function wire() {
-    $('vt-go').addEventListener('click', () => (state.phase === 'off' ? start() : stop()));
+    // (Not before init has told main to stop: a Start in that moment would be undone by it.)
+    $('vt-go').addEventListener('click', () => { if (state.ready) (state.phase === 'off' ? start() : stop()); });
     $('vt-calibrate').addEventListener('click', calibrate);
     $('vt-camera-settings').addEventListener('click', () => api.openCameraSettings());
     $('vt-obs-go').addEventListener('click', () => { if (typeof window.showPane === 'function') window.showPane('settings'); });
@@ -508,6 +510,7 @@ window.vtuberStats = () => {
     // stopped. Always, as a Start still waiting reports not tracking yet.)
     const stopped = await api.stop();
     if (stopped) state.status = stopped;
+    state.ready = true;
     paint();
     listCameras();
 })();
