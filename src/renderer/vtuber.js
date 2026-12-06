@@ -369,7 +369,10 @@ async function calibrate() {
     // (A Calibrate that reads no arms (Arms off, or no shoulders in the picture) keeps their rest saved before, not lost. One that sees the
     // chest: an arm out of the picture rests hanging.)
     const was = state.settings && state.settings.calibration;
-    if ((!c.arms || (!c.arms.l && !c.arms.r)) && was && was.arms) c.arms = was.arms;
+    if ((!c.arms || (!c.arms.l && !c.arms.r)) && was && was.arms) {
+        c.arms = was.arms;
+        state.tracker.setCalibration(c); // (the running tracker had just set its arms to none: given the kept rest back)
+    }
     flash($('vt-calibrate'));
     // (Taken at once, so a tracker still loading (Arms or Hands switched) starts with it too.)
     state.settings = { ...(state.settings || {}), calibration: c };
@@ -592,8 +595,8 @@ function wire() {
         try {
             state.settings = await api.update({ smile });
         } catch {
-            // (Not saved: back as it was, the switch and the tracker with it.)
-            state.settings = was;
+            // (Not saved: the smile back as it was, the switch and the tracker with it; anything else saved meanwhile kept.)
+            state.settings = { ...(state.settings || {}), smile: !!(was && was.smile) };
             if (state.tracker) state.tracker.setMoods(trackOptions().moods);
         }
         paint();
