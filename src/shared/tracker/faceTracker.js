@@ -30,7 +30,7 @@
  *   t.armsSeen()          { arms: { l, r }, hands: { l, r } }: which sides the last frame saw (hands: the index into t.hands, or -1)
  *   t.calibrate()         also takes the arms' rest (its `arms`); t.timing() also { pose, hands, total }, each model's time
  */
-import { makeFaceFrames } from './faceFrame.js';
+import { makeFaceFrames, lipGapOf } from './faceFrame.js';
 import { makeArmFrames } from './armFrame.js';
 import { packTrack } from '../avatar/trackFrame.js';
 
@@ -82,11 +82,11 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
     }
     const frames = makeFaceFrames({ filter, moods }), arms = poser ? makeArmFrames({ filter }) : null, armOut = {};
     const shapes = {}, faceT = timesRing(), poseT = timesRing(), handT = timesRing(), allT = timesRing();
-    let lastVideoTime = -1, lastAt = -1, matrix = null, face = false, closed = false, frameBase = 0, landmarks = null, poseR = null, handR = null, aspect = 1;
+    let lastVideoTime = -1, lastAt = -1, matrix = null, face = false, closed = false, frameBase = 0, landmarks = null, poseR = null, handR = null, aspect = 1, lip = null;
     const t = {
         get face() { return face; },
         /** The last face read, as MediaPipe gave it: { shapes (name → score), matrix (16, column-major) }, or null. */
-        get raw() { return matrix ? { shapes: { ...shapes }, matrix: matrix.slice() } : null; },
+        get raw() { return matrix ? { shapes: { ...shapes }, matrix: matrix.slice(), lip } : null; },
         get landmarks() { return face ? landmarks : null; },
         get pose() { return (poseR && poseR.landmarks && poseR.landmarks[0]) || null; },
         get hands() { return handR && handR.landmarks && handR.landmarks.length ? handR.landmarks : null; },
@@ -124,9 +124,9 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
                 const t2 = performance.now();
                 poseT.add(t2 - t1);
                 if (hander) { handR = hander.detectForVideo(video, at); handT.add(performance.now() - t2); }
-                const w = isFrame ? video.displayWidth || video.codedWidth : video.videoWidth, h = isFrame ? video.displayHeight || video.codedHeight : video.videoHeight;
-                aspect = w > 0 && h > 0 ? w / h : 1;
             }
+            const w = isFrame ? video.displayWidth || video.codedWidth : video.videoWidth, h = isFrame ? video.displayHeight || video.codedHeight : video.videoHeight;
+            aspect = w > 0 && h > 0 ? w / h : 1;
             allT.add(performance.now() - t0);
             const cats = r && r.faceBlendshapes && r.faceBlendshapes[0] && r.faceBlendshapes[0].categories;
             const m = r && r.facialTransformationMatrixes && r.facialTransformationMatrixes[0];
@@ -140,7 +140,9 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
             face = true;
             for (let i = 0; i < cats.length; i += 1) shapes[cats[i].categoryName] = cats[i].score;
             matrix = Array.from(m.data);
-            const sent = frames.frame(shapes, matrix, at / 1000);
+            // (The lips' own gap too: jawOpen reads a mouth opened by the jaw, not one opened by the lips (faceFrame's LIP_SHUT).)
+            lip = lipGapOf(landmarks, aspect);
+            const sent = frames.frame(shapes, matrix, at / 1000, lip);
             // (The arms ride on a face's frame: with no face nothing is sent, the arms with it. A side unseen is left out by packTrack.)
             return arms ? packTrack(Object.assign(sent, arms.frame(poseR, handR, at / 1000, aspect, armOut))) : sent;
         },

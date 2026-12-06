@@ -111,6 +111,35 @@ const GAZE_FULL = 0.6;
  * recorded face (tools/tracker-check.js), where each of its blinks (14 in 25 s) reads shut and nothing else does.
  */
 export const BLINK_OPEN = 0.15, BLINK_SHUT = 0.45, BLINK_DOWN = 0.1;
+/**
+ * The mouth's opening (VT-15): jawOpen less mouthClose, each from the Calibrate's rest, read as shut to MOUTH_SHUT and open all the way at
+ * the person's widest, then through MOUTH_CURVE (a power under 1, an ease-out) so the openings of plain talk show, as VTube Studio's mouth
+ * calibration reads a mouth between its owner's shut and widest. The widest is learned as they talk: MOUTH_WIDEST at first, then the widest
+ * held MOUTH_WIDEST_FRAMES frames running (a syllable's peak, not one frame's noise), never past MOUTH_WIDEST_MOST (a yawn doesn't shrink
+ * talk to nothing). Before (VT-8) it was 0.04..0.5 straight: talk (0.05 to 0.2 on most faces) read 0.02 to 0.35, its corners then read as
+ * `ih` (barely open on a VRoid), and the avatar's mouth only opened for a mouth opened wide.
+ */
+export const MOUTH_SHUT = 0.015, MOUTH_WIDEST = 0.3, MOUTH_WIDEST_MOST = 0.6, MOUTH_CURVE = 0.6, MOUTH_WIDEST_FRAMES = 3;
+/** How open the avatar's mouth is (0..1) for an opening `gap` (jawOpen less mouthClose, from rest) and the person's `widest`. */
+export const mouthOpenOf = (gap, widest = MOUTH_WIDEST) => Math.pow(mouthShareOf(gap, widest), MOUTH_CURVE);
+/** …before the curve: how far from shut to their widest it is (what the vowels' mix reads, as the person's mouth is). */
+export const mouthShareOf = (gap, widest = MOUTH_WIDEST) => remap(gap, MOUTH_SHUT, Math.max(MOUTH_SHUT + 0.05, widest));
+/**
+ * The lips' own gap (VT-15): the inner lips' middle (Face Landmarker's 13 to 14) over the face's height (10 to 152), read as shut to LIP_SHUT and
+ * open all the way at the person's widest (LIP_WIDEST at first, learned as MOUTH_WIDEST is, never past LIP_WIDEST_MOST). MediaPipe's jawOpen
+ * reads a mouth opened by the jaw; much of plain talk opens the lips with the jaw near still, and it read those as shut (the reel's second face
+ * at 7.3 to 7.9 s: the lips 0.06 to 0.08 apart, jawOpen under 0.01). The mouth is as open as the more open of the two. Shut lips' inner points
+ * meet whoever's they are, so it needs no Calibrate.
+ */
+export const LIP_SHUT = 0.02, LIP_WIDEST = 0.15, LIP_WIDEST_MOST = 0.35;
+/** The lips' gap from Face Landmarker's points (x, y 0..1 across the picture; `aspect` its width over its height), or null. */
+export const lipGapOf = (lm, aspect = 1) => {
+    if (!lm || lm.length < 153) return null;
+    const d = (a, b) => Math.hypot((lm[a].x - lm[b].x) * aspect, lm[a].y - lm[b].y), h = d(10, 152);
+    return h > 1e-6 && Number.isFinite(h) ? d(13, 14) / h : null;
+};
+/** How far each vowel's shape opens a mouth: util/avatar/speak3d's OPENNESS (the overlay's own; tools/tracker-unit.js keeps them the same). */
+export const VOWEL_OPEN = { aa: 1, ih: 0.45, ou: 0.5, ee: 0.55, oh: 0.8 };
 /** A shape relative to its neutral one: what's left of its range above where it rests, 0..1. */
 const fromRest = (v, rest) => (rest > 0 && rest < 0.95 ? clamp01((v - rest) / (1 - rest)) : clamp01(v));
 const avg = (a, b) => (a + b) / 2;
@@ -141,19 +170,28 @@ export const faceOf = (shapes, matrix, cal, out = {}, scratch = {}) => {
     const down = Math.max(0, -out.ey);
     out.bl = remap(s('eyeBlinkLeft') - BLINK_DOWN * down, BLINK_OPEN, BLINK_SHUT);
     out.br = remap(s('eyeBlinkRight') - BLINK_DOWN * down, BLINK_OPEN, BLINK_SHUT);
-    // The mouth: how open, how rounded, how wide.
-    const jaw = s('jawOpen'), open = remap(jaw - s('mouthClose'), 0.04, 0.5);
+    // The mouth: how open (MOUTH_SHUT's note: `scratch.widest`, the person's widest, is makeFaceFrames'), how rounded, how wide.
+    // (`scratch.lip`: the lips' gap, LIP_SHUT's note, or null where there are no points.)
+    const jaw = s('jawOpen'), gap = Math.max(0, jaw - s('mouthClose')), lip = typeof scratch.lip === 'number' ? scratch.lip : null;
+    const lipShare = lip === null ? 0 : remap(lip, LIP_SHUT, Math.max(LIP_SHUT + 0.03, scratch.widestLip || LIP_WIDEST));
+    const share = Math.max(mouthShareOf(gap, scratch.widest || MOUTH_WIDEST), lipShare), open = Math.pow(share, MOUTH_CURVE);
+    out.gap = gap; out.lip = lip === null ? 0 : lip;
     const funnel = remap(s('mouthFunnel'), 0.08, 0.45), pucker = remap(s('mouthPucker'), 0.12, 0.6), round = Math.max(funnel, pucker);
     const smile = avg(s('mouthSmileLeft'), s('mouthSmileRight')), stretch = avg(s('mouthStretchLeft'), s('mouthStretchRight'));
     const wide = remap(Math.max(stretch, smile * 0.7), 0.08, 0.45) * (1 - round);
     out.mo = open;
-    let aa = open * (1 - round) * (1 - 0.6 * wide), oh = funnel * clamp01(0.3 + open), ou = pucker * (1 - 0.5 * funnel) * (1 - 0.5 * open);
-    let ih = wide * clamp01(jaw / 0.12) * (1 - open), ee = wide * open;
+    // (Which shape, from the mouth as it is (`share`, no curve): wide with a little jaw is I, wide and open E.)
+    let aa = share * (1 - round) * (1 - 0.6 * wide), oh = funnel * clamp01(0.3 + share), ou = pucker * (1 - 0.5 * funnel) * (1 - 0.5 * share);
+    let ih = wide * clamp01(jaw / 0.12) * (1 - share), ee = wide * share;
     // (The strongest kept, the rest by how near they come to it: two at once at most, as a mouth makes one sound at a time.)
-    let most = Math.max(aa, ih, ou, ee, oh);
+    const most = Math.max(aa, ih, ou, ee, oh);
     if (most > 0) { aa *= aa / most; ih *= ih / most; ou *= ou / most; ee *= ee / most; oh *= oh / most; }
     const total = aa + ih + ou + ee + oh;
     if (total > 1) { aa /= total; ih /= total; ou /= total; ee /= total; oh /= total; }
+    // (Then as open as the person's: the shapes' own opening (VOWEL_OPEN's) brought to `open`, together still no more than 1. A VRM's mouth is
+    // only its vowels: without this, a mouth a little open and wide at the corners was a faint `ih`, and the avatar's barely moved.)
+    const shown = aa * VOWEL_OPEN.aa + ih * VOWEL_OPEN.ih + ou * VOWEL_OPEN.ou + ee * VOWEL_OPEN.ee + oh * VOWEL_OPEN.oh, sum = aa + ih + ou + ee + oh;
+    if (shown > 1e-6) { const k = Math.min(open / shown, 1 / sum); aa *= k; ih *= k; ou *= k; ee *= k; oh *= k; }
     out.aa = aa; out.ih = ih; out.ou = ou; out.ee = ee; out.oh = oh;
     // The brows.
     const up = avg(s('browInnerUp'), avg(s('browOuterUpLeft'), s('browOuterUpRight'))), down2 = avg(s('browDownLeft'), s('browDownRight'));
@@ -219,13 +257,24 @@ const MOOD_KEYS = ['ha', 'an', 'sa', 're', 'su'];
  */
 export const makeFaceFrames = ({ filter = true, moods = 'none' } = {}) => {
     let cal = null, mode = MOOD_MODES.includes(moods) ? moods : 'none', heldS = 0, lowS = 0, happy = false, lastT = null, was = 'low';
-    const f = {}, raw = {}, scratch = {};
+    const f = {}, raw = {}, scratch = { widest: MOUTH_WIDEST, widestLip: LIP_WIDEST, lip: null };
     for (const [k, [minCutoff, beta]] of Object.entries(FILTERS)) f[k] = oneEuro({ minCutoff, beta, dCutoff: 1 });
+    // (The last gaps of the jaw and the lips, for the person's widest: MOUTH_WIDEST's note. Kept through a Calibrate and a face lost: it's the
+    // same person.)
+    const gaps = new Float64Array(MOUTH_WIDEST_FRAMES), lips = new Float64Array(MOUTH_WIDEST_FRAMES);
+    let gapAt = 0;
     // (The smile's state and the moods' filters: a mood let go is gone at once, not faded over the next frames.)
     const letGo = () => { heldS = 0; lowS = 0; happy = false; lastT = null; was = 'low'; for (const k of MOOD_KEYS) if (f[k]) f[k].reset(); };
     return {
-        frame(shapes, matrix, tSec) {
+        /** `lip`: the lips' gap (lipGapOf), or null. */
+        frame(shapes, matrix, tSec, lip = null) {
+            scratch.lip = typeof lip === 'number' && Number.isFinite(lip) ? lip : null;
             faceOf(shapes, matrix, cal, raw, scratch);
+            gaps[gapAt] = raw.gap; lips[gapAt] = raw.lip; gapAt = (gapAt + 1) % MOUTH_WIDEST_FRAMES;
+            let held = Infinity, heldLip = Infinity;
+            for (let i = 0; i < MOUTH_WIDEST_FRAMES; i += 1) { held = Math.min(held, gaps[i]); heldLip = Math.min(heldLip, lips[i]); }
+            if (held > scratch.widest) scratch.widest = Math.min(MOUTH_WIDEST_MOST, held);
+            if (heldLip > scratch.widestLip) scratch.widestLip = Math.min(LIP_WIDEST_MOST, heldLip);
             if (mode === 'smile') {
                 // (Held: the time from the first frame past SMILE_ON, each frame's gap counted up to 0.2 s. A frame dipping under it, still past
                 // SMILE_OFF, takes its gap back rather than starting again: one frame of a camera's noise doesn't. Let go likewise: under SMILE_OFF
@@ -252,5 +301,8 @@ export const makeFaceFrames = ({ filter = true, moods = 'none' } = {}) => {
         setMoods(m) { mode = MOOD_MODES.includes(m) ? m : 'none'; letGo(); return mode; },
         get moods() { return mode; },
         lost() { for (const k of Object.keys(f)) f[k].reset(); letGo(); },
+        /** The person's widest opening as learned so far (MOUTH_WIDEST's note): for checks. */
+        get widest() { return scratch.widest; },
+        get widestLip() { return scratch.widestLip; },
     };
 };

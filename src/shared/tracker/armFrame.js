@@ -16,7 +16,10 @@
  * of the chest) is what an arm's weight and its Calibrate rest are read in, so a resting arm is at rest however the person stands.
  *
  * <p>An arm is seen when its elbow and wrist are both visible and inside the picture (a webcam's usual view ends at the elbows: a hand in
- * front of the face is still a hand). Its `a` fades from 1 to ARM_SEEN as it comes within REST_AWAY_DEG of where a Calibrate found it resting
+ * front of the face is still a hand), as Pose is sure of them: its `visibility` and, where the model gives it, its `presence` past ARM_ON for
+ * ARM_ON_FRAMES frames running to be seen, past the lower ARM_KEEP to stay seen (VT-15: Pose places an arm out of the picture all the same, a
+ * guess at the picture's bottom edge whose `visibility` passed the old 0.5 in one frame of twelve on a head-and-shoulders reel; its `presence`,
+ * 0.28 at the middle, against 0.93 for an arm really there, is what tells them apart). Its `a` fades from 1 to ARM_SEEN as it comes within REST_AWAY_DEG of where a Calibrate found it resting
  * (hanging straight down until then), so a resting arm is the avatar's own; read from its filtered directions, so the tracker's noise near its
  * rest doesn't flicker it. Pure and allocation-free per frame: tools/tracker-unit.js drives
  * it in Node, faceTracker.js on a camera.
@@ -26,8 +29,23 @@ import { ARM_SEEN, ARM_SIDES, armKeysOf } from '../avatar/trackFrame.js';
 
 /** Pose's points per side (the person's own: 11 is their left shoulder). */
 const POSE = { l: { shoulder: 11, elbow: 13, wrist: 15, hip: 23 }, r: { shoulder: 12, elbow: 14, wrist: 16, hip: 24 } };
-/** A point counts as visible from this (Pose's `visibility`, 0..1). */
+/** A point counts as visible from this (Pose's `visibility`, 0..1): the shoulders. */
 export const SEEN_VIS = 0.5;
+/**
+ * An arm's elbow and wrist: Pose's `visibility` and `presence` (0..1; a model without `presence` is read on `visibility` alone) past ARM_ON for
+ * ARM_ON_FRAMES camera frames running before it's seen, and while seen, kept till either falls under ARM_KEEP (hysteresis: an arm at the edge of
+ * Pose's sureness doesn't flicker between seen and held).
+ */
+export const ARM_ON = Object.freeze({ vis: 0.65, pres: 0.5 }), ARM_KEEP = Object.freeze({ vis: 0.45, pres: 0.25 }), ARM_ON_FRAMES = 3;
+/** …and ARM_EDGE (a share of the picture) clear of its edges to be seen; anywhere in it to stay seen (the guesses sit on the bottom edge). */
+export const ARM_EDGE = 0.03;
+/**
+ * The most a sent upper arm or forearm turns in a second (degrees), as VSeeFace's and Warudo's arm tracking cap theirs: a fast wave's forearm
+ * (±30° three times a second) turns 570°/s at most; Pose's one-frame misreads (an arm flipped 40-70° for a frame) are cut to a quarter.
+ */
+export const ARM_MOST_DEG_S = 720;
+/** …over the time since the last camera frame, at most this (seconds): a camera that stalls doesn't let an arm jump. */
+export const ARM_STEP_MOST_S = 0.1;
 /** An arm within REST_NEAR_DEG of its rest (its upper arm and forearm each) is at rest, `a` 0; past REST_AWAY_DEG, 1; eased between. */
 export const REST_NEAR_DEG = 12, REST_AWAY_DEG = 30;
 /** A hand is an arm's when its wrist is within this of the pose's wrist in the picture: this share of the forearm's length there, at least HAND_MIN. */
@@ -55,8 +73,8 @@ export const LONE_HOLD = 0.45;
 export const TURN_NEAR_DEG = 15, TURN_AWAY_DEG = 30;
 /** Hand Landmarker's chains, thumb to little finger: [base, knuckle, middle joint, last joint, tip]; 0 is the wrist. */
 const FINGERS = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [0, 9, 10, 11, 12], [0, 13, 14, 15, 16], [0, 17, 18, 19, 20]];
-/** The arm keys' filters, One Euro [minCutoff Hz, beta]: the directions as the face's lean, the fingers quicker. */
-export const ARM_FILTERS = { dir: [1.5, 1.0], curl: [2.5, 1.5] };
+/** The arm keys' filters, One Euro [minCutoff Hz, beta]: the directions steadier than the face's lean (VT-15: 1.5, 1.0 had the drawn wrist shaking 0.84% of the height at p95 holding still; 1.0, 0.5 has 0.64%, and a wave keeps 95% of its swing), the fingers quicker. */
+export const ARM_FILTERS = { dir: [1.0, 0.5], curl: [2.5, 1.5] };
 
 // Each side's keys, in armKeysOf's order: a, u xyz, f xyz, n, h xyz, p xyz, c0..c4 (built once: no string made per frame).
 const K = {};
@@ -75,7 +93,9 @@ const cross = (a, b, o) => { const x = a[1] * b[2] - a[2] * b[1], y = a[2] * b[0
 const between = (a, b, o) => { o[0] = b.x - a.x; o[1] = -(b.y - a.y); o[2] = -(b.z - a.z); return o; };
 const angleDeg = (a, b) => Math.acos(Math.max(-1, Math.min(1, dot(a, b)))) * (180 / Math.PI);
 const visible = (p) => !!p && (p.visibility === undefined || p.visibility >= SEEN_VIS);
-const inside = (p) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1;
+/** Whether Pose is sure of a point past `th` ({ vis, pres }): a point without the one or the other is read on what it has. */
+const sure = (p, th) => !!p && (p.visibility === undefined || p.visibility >= th.vis) && (p.presence === undefined || p.presence >= th.pres);
+const inside = (p, m = 0) => p.x >= m && p.x <= 1 - m && p.y >= m && p.y <= 1 - m;
 const smooth = (x) => x * x * (3 - 2 * x);
 /** A seen arm's `a` from its upper arm `u` and forearm `f` (units, the chest's terms) and its rest (a Calibrate's side, or null: hanging). */
 const weightOf = (u, f, rest, s) => {
@@ -91,7 +111,9 @@ export const makeArmScratch = () => ({
     // a tracker gives one (makeArmFrames), else as read.)
     hx: vec(), hy: vec(), hz: vec(), turn: 0, t: null, turnF: oneEuro({ minCutoff: ARM_FILTERS.dir[0], beta: ARM_FILTERS.dir[1], dCutoff: 1 }),
     // (Per side: the arm's upper arm and forearm in the chest's terms, for its weight and a Calibrate.)
-    side: { l: { seen: false, hand: -1, lone: -1, u: vec(), f: vec() }, r: { seen: false, hand: -1, lone: -1, u: vec(), f: vec() } },
+    side: { l: { seen: false, run: 0, hand: -1, lone: -1, u: vec(), f: vec() }, r: { seen: false, run: 0, hand: -1, lone: -1, u: vec(), f: vec() } },
+    // (How many frames running an arm passes ARM_ON before it's seen: a tracker's ARM_ON_FRAMES (makeArmFrames); one for a Calibrate's one frame.)
+    onFrames: 1,
 });
 
 /** A direction (camera terms, in `v`) into the chest's (s.x, s.y, s.z), unit, into `o` (`v` itself is fine). */
@@ -189,6 +211,19 @@ const bendOf = (w, chain, s) => {
 };
 
 const put = (out, keys, v) => { out[keys[0]] = v[0]; out[keys[1]] = v[1]; out[keys[2]] = v[2]; };
+/** `v` (a unit) turned back toward the unit at `from`'s `keys` so it's no more than `most` radians from it, in their plane. In place; `t` scratch. */
+const limitTurn = (from, keys, v, most, t) => {
+    t[0] = from[keys[0]]; t[1] = from[keys[1]]; t[2] = from[keys[2]];
+    const c = Math.max(-1, Math.min(1, dot(t, v))), angle = Math.acos(c);
+    if (!(angle > most)) return v;
+    // (Along the great circle from t to v: t cos(most) + w sin(most), w the unit square to t toward v; opposite, any square way.)
+    for (let j = 0; j < 3; j += 1) v[j] -= c * t[j];
+    if (!unit(v)) { v[0] = -t[1]; v[1] = t[0]; v[2] = 0; if (!unit(v)) { v[0] = 0; v[1] = -t[2]; v[2] = t[1]; unit(v); } }
+    const cm = Math.cos(most), sm = Math.sin(most);
+    for (let j = 0; j < 3; j += 1) v[j] = t[j] * cm + v[j] * sm;
+    unit(v);
+    return v;
+};
 
 /**
  * One frame's arms and hands, unfiltered, into `out` (every arm key written; an unseen side's directions left as they were, its flags 0).
@@ -202,8 +237,10 @@ export const armsOf = (img, world, hands, handsWorld, cal, aspect, out, s) => {
     else { s.side.l.hand = -1; s.side.r.hand = -1; }
     for (let i = 0; i < ARM_SIDES.length; i += 1) {
         const side = ARM_SIDES[i], P = POSE[side], k = K[side], st = s.side[side];
-        // The arm: seen when its elbow and wrist are visible and inside the picture.
-        st.seen = chest && visible(img[P.elbow]) && visible(img[P.wrist]) && inside(img[P.elbow]) && inside(img[P.wrist]);
+        // The arm: seen when its elbow and wrist are inside the picture and Pose is sure of them (ARM_ON's note).
+        const there = chest && inside(img[P.elbow]) && inside(img[P.wrist]);
+        st.run = there && inside(img[P.elbow], ARM_EDGE) && inside(img[P.wrist], ARM_EDGE) && sure(img[P.elbow], ARM_ON) && sure(img[P.wrist], ARM_ON) ? st.run + 1 : 0;
+        st.seen = st.seen ? there && sure(img[P.elbow], ARM_KEEP) && sure(img[P.wrist], ARM_KEEP) : st.run >= s.onFrames;
         if (st.seen) {
             // (Sent as the camera sees them, leant as the chest is; weighed against the rest in the chest's own terms.)
             between(world[P.shoulder], world[P.elbow], s.c); between(world[P.elbow], world[P.wrist], s.d);
@@ -262,10 +299,16 @@ export const readArmCalibration = (c) => {
 /**
  * The tracker's arms: each frame's Pose and Hand Landmarker results made into the arm keys of `out` (the face's frame before it's packed),
  * calibrated by the last Calibrate and filtered. `frame(pose, hands, tSec, aspect, out)`: pose is PoseLandmarkerResult-shaped ({ landmarks,
- * worldLandmarks }, the first person's) or null, hands HandLandmarkerResult-shaped or null. A side unseen starts its filters again.
+ * worldLandmarks }, the first person's) or null, hands HandLandmarkerResult-shaped or null. A side unseen keeps its filters (a One Euro starts
+ * again by itself after half a second unfed: an arm lost for a frame or two comes back from where it was, not in one jump to the raw read), and
+ * what it sends turns no faster than ARM_MOST_DEG_S.
  */
 export const makeArmFrames = ({ filter = true } = {}) => {
     const s = makeArmScratch(), raw = {};
+    s.onFrames = ARM_ON_FRAMES;
+    // (The last frame's time, seconds: what's sent turns at most ARM_MOST_DEG_S over the time since, at most ARM_STEP_MOST_S of it; an arm
+    // back after a frame or two lost was held where it was on the overlay meanwhile, so it turns from there no faster than a frame's worth.)
+    let lastT = null;
     let cal = null;
     const f = {};
     // (Each arm's upper arm and forearm in the chest's own terms, filtered, for its weight against its rest alone.)
@@ -280,9 +323,11 @@ export const makeArmFrames = ({ filter = true } = {}) => {
         raw[k.a] = 0; raw[k.n] = 0;
     }
     const held = { ...raw }; // (what an unseen side keeps sending: its last, filtered)
-    const filterVec = (keys, t) => {
+    // (`most`: the most it may turn from what was last sent, radians, or none.)
+    const filterVec = (keys, t, most) => {
         for (let j = 0; j < 3; j += 1) s.a[j] = f[keys[j]](raw[keys[j]], t);
         unit(s.a);
+        if (most > 0) limitTurn(held, keys, s.a, most, s.b);
         for (let j = 0; j < 3; j += 1) held[keys[j]] = s.a[j];
     };
     const resetKeys = (keys) => { for (let j = 0; j < keys.length; j += 1) if (f[keys[j]]) f[keys[j]].reset(); };
@@ -296,7 +341,8 @@ export const makeArmFrames = ({ filter = true } = {}) => {
                 const k = K[ARM_SIDES[i]];
                 if (s.side[ARM_SIDES[i]].seen) {
                     if (filter) {
-                        filterVec(k.u, tSec); filterVec(k.f, tSec);
+                        const dt = lastT === null ? 0 : tSec - lastT, most = dt > 0 ? ((ARM_MOST_DEG_S * Math.PI) / 180) * Math.min(dt, ARM_STEP_MOST_S) : 0;
+                        filterVec(k.u, tSec, most); filterVec(k.f, tSec, most);
                         // (Its `a` from the arm filtered, not the raw points: noise of a few degrees near its rest moves a raw one a lot; in the
                         // chest's own terms, as its rest is, filtered there (VT-11: a chest's turn into what's sent isn't taken for a move).)
                         const st = s.side[ARM_SIDES[i]], w = fw[ARM_SIDES[i]];
@@ -304,7 +350,7 @@ export const makeArmFrames = ({ filter = true } = {}) => {
                         unit(s.c); unit(s.d);
                         raw[k.a] = weightOf(s.c, s.d, cal && cal[ARM_SIDES[i]], s);
                     } else copy(k.arm);
-                } else { resetKeys(k.arm); for (const g of fw[ARM_SIDES[i]]) g.reset(); }
+                }
                 if (raw[k.n] > 0) {
                     if (filter) {
                         filterVec(k.h, tSec); filterVec(k.p, tSec);
@@ -314,6 +360,7 @@ export const makeArmFrames = ({ filter = true } = {}) => {
                 held[k.a] = raw[k.a]; held[k.n] = raw[k.n];
                 for (let j = 0; j < k.all.length; j += 1) out[k.all[j]] = held[k.all[j]];
             }
+            lastT = filter ? tSec : null;
             return out;
         },
         /** The arms now taken as resting (returned to save), from a Pose result. */
@@ -326,7 +373,12 @@ export const makeArmFrames = ({ filter = true } = {}) => {
         get calibrated() { return !!(cal && (cal.l || cal.r)); },
         /** Which sides were seen in the last frame: { l, r } arms and { l, r } hands (for a preview). */
         seen() { return { arms: { l: s.side.l.seen, r: s.side.r.seen }, hands: { l: s.side.l.hand, r: s.side.r.hand } }; },
-        lost() { for (const q of Object.keys(f)) f[q].reset(); for (const side of ARM_SIDES) for (const g of fw[side]) g.reset(); s.turnF.reset(); },
+        lost() {
+            for (const q of Object.keys(f)) f[q].reset();
+            for (const side of ARM_SIDES) { for (const g of fw[side]) g.reset(); s.side[side].seen = false; s.side[side].run = 0; }
+            lastT = null;
+            s.turnF.reset();
+        },
     };
     return arms;
 };
