@@ -87,3 +87,32 @@ test("the call's channel is named only from a real login on the call's page", ()
         assert.equal(callMayCapture({ type: 'webview', pageUrl: no }), false, no);
     }
 });
+
+test('a frame launches no other app: only an email link on our own top frame', () => {
+    const { otherMayUse } = require('../src/main/capturePolicy');
+    const mail = { mainFrame: true, ours: true, externalURL: 'mailto:someone@example.com' };
+    assert.equal(otherMayUse('openExternal', mail), true);
+    assert.equal(otherMayUse('openExternal', { ...mail, mainFrame: false }), false, 'a frame inside the page (an ad)');
+    assert.equal(otherMayUse('openExternal', { ...mail, ours: false }), false, 'a Twitch page');
+    for (const url of ['ms-msdt:/id', 'search-ms:query=x', 'steam://run/1', 'file:///etc/passwd', 'https://example.com', '', undefined]) {
+        assert.equal(otherMayUse('openExternal', { ...mail, externalURL: url }), false, String(url));
+    }
+    assert.equal(otherMayUse('openExternal'), false, 'asked with nothing known');
+});
+
+test('no frame reads the clipboard, the location or raw MIDI; what pages use day to day stays yes', () => {
+    const { otherMayUse } = require('../src/main/capturePolicy');
+    for (const p of ['clipboard-read', 'geolocation', 'midiSysex']) assert.equal(otherMayUse(p), false, p);
+    for (const p of ['fullscreen', 'notifications', 'clipboard-sanitized-write', 'pointerLock', 'mediaKeySystem', 'speaker-selection']) {
+        assert.equal(otherMayUse(p), true, p);
+    }
+});
+
+test('a webview goes on only to https or blank', () => {
+    const { guestMayLoad } = require('../src/main/capturePolicy');
+    for (const yes of ['https://www.twitch.tv/somebody', 'https://help.twitch.tv/', 'about:blank']) assert.equal(guestMayLoad(yes), true, yes);
+    for (const no of ['chrome://media-internals', 'chrome://indexeddb-internals/', 'file:///etc/passwd', 'view-source:https://www.twitch.tv/',
+        'http://www.twitch.tv/', 'about:srcdoc', 'data:text/html,x', 'javascript:alert(1)', 'devtools://devtools/bundled/inspector.html', '', 'nonsense']) {
+        assert.equal(guestMayLoad(no), false, no);
+    }
+});

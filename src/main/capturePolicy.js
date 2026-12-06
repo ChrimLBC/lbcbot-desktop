@@ -69,6 +69,30 @@ function webviewMayLoad(src) {
 }
 
 /**
+ * Where a webview may be sent once it exists (index.js wraps each guest's `loadURL`, which a page's `src =` goes through too): any https
+ * page, as Twitch's own links go, or blank; never file://, chrome:// or view-source:, whose pages a host could read back.
+ */
+function guestMayLoad(url) {
+    const u = parse(url);
+    return !!u && (u.protocol === 'https:' || u.href === 'about:blank');
+}
+
+/** Permissions no dashboard needs that any frame would get with nothing asked: the clipboard's contents, this computer's location, raw MIDI. */
+const REFUSED_PERMISSIONS = new Set(['clipboard-read', 'geolocation', 'midiSysex']);
+
+/**
+ * Whether a permission that isn't a device's may be granted. `openExternal` (an address in a scheme the system hands to whichever app
+ * claims it) only for an email link in our own page's top frame: otherwise a frame inside a Twitch page, an ad say, could start any
+ * handler on this computer with no click and no prompt, where Chrome itself asks.
+ * @param {{mainFrame?: boolean, ours?: boolean, externalURL?: string}} asked  whether the request came from a top frame, whether that frame
+ *   is our site (index.js's onOurSite), and the address to hand over
+ */
+function otherMayUse(permission, { mainFrame, ours, externalURL } = {}) {
+    if (permission === 'openExternal') return !!mainFrame && !!ours && /^mailto:/i.test(String(externalURL || ''));
+    return !REFUSED_PERMISSIONS.has(permission);
+}
+
+/**
  * Makes a webview about to attach safe, in place, before it exists (index.js calls it from `will-attach-webview`): the dashboard partition
  * whatever the page asked for, no preload, no Node, isolated, sandboxed, web security on, no webviews of its own and no extra Blink
  * features. Everything else the page set (`allowpopups`, `backgroundThrottling`) is kept.
@@ -95,4 +119,7 @@ function guardWebview(webPreferences, params, partition) {
     return webviewMayLoad(params && params.src);
 }
 
-module.exports = { CALL_ORIGIN, DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview, isCallPage, originOf, webviewMayLoad };
+module.exports = {
+    CALL_ORIGIN, DEVICE_PERMISSIONS, PRESENCE_MARKER, REFUSED_PERMISSIONS,
+    callLogin, callMayCapture, guardWebview, guestMayLoad, isCallPage, originOf, otherMayUse, webviewMayLoad,
+};

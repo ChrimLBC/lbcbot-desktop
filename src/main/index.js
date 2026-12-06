@@ -15,7 +15,9 @@ const { Updater } = require('./updater');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
-const { DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview } = require('./capturePolicy');
+const {
+    DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview, guestMayLoad, otherMayUse,
+} = require('./capturePolicy');
 
 /*
  * Dev only: run from source beside an installed copy without touching it. A different Electron binary reading the
@@ -47,13 +49,13 @@ if (TEST.camera) {
 }
 
 /**
- * A session nothing has given rules to refuses every device (Electron's own default is yes). The default session and the dashboard
+ * A session nothing has given rules to refuses every device and what otherMayUse refuses (Electron's own default is yes). The default session and the dashboard
  * partition get theirs on 'ready' (applyMainWindowCameraPolicy, applyPermissionPolicy), which replace these. No other session should
  * exist (every webview is pinned to the partition, popups get it too), so this is the floor if one ever does.
  */
 app.on('session-created', (s) => {
-    s.setPermissionRequestHandler((_contents, permission, callback) => callback(!DEVICE_PERMISSIONS.has(permission)));
-    s.setPermissionCheckHandler((_contents, permission) => !DEVICE_PERMISSIONS.has(permission));
+    s.setPermissionRequestHandler((_contents, permission, callback) => callback(!DEVICE_PERMISSIONS.has(permission) && otherMayUse(permission)));
+    s.setPermissionCheckHandler((_contents, permission) => !DEVICE_PERMISSIONS.has(permission) && otherMayUse(permission));
     s.setDisplayMediaRequestHandler((_request, callback) => callback());
 });
 
@@ -312,15 +314,21 @@ let pickerWindow = null;
 let pickerSources = [];
 let pickerResolve = null;
 
-function chooseShareSource(sources) {
+function chooseShareSource(sources, login) {
+    // One picker in the app at a time: a second call asking (two dashboards with a Stream Together card) answers the first with nothing
+    // and closes its picker, so no request waits forever on a picker that's gone.
+    if (pickerResolve) {
+        const earlier = pickerResolve;
+        pickerResolve = null;
+        earlier(null);
+    }
+    if (pickerWindow && !pickerWindow.isDestroyed()) pickerWindow.close();
     return new Promise((resolve) => {
-        pickerSources = sources;
-        pickerResolve = resolve;
-        pickerWindow = new BrowserWindow({
+        const win = new BrowserWindow({
             icon: APP_ICON,
             width: 780,
             height: 540,
-            title: 'Share your screen',
+            title: login ? `Share your screen with ${login}'s Stream Together call` : 'Share your screen',
             backgroundColor: '#15161a',
             autoHideMenuBar: true,
             webPreferences: {
@@ -329,13 +337,18 @@ function chooseShareSource(sources) {
                 nodeIntegration: false,
             },
         });
-        pickerWindow.loadFile(path.join(__dirname, '..', 'renderer', 'picker.html'));
-        pickerWindow.on('closed', () => {
-            pickerWindow = null;
+        pickerSources = sources;
+        pickerResolve = resolve;
+        pickerWindow = win;
+        // (The page's own <title> would replace the channel's name.)
+        win.on('page-title-updated', (event) => event.preventDefault());
+        win.loadFile(path.join(__dirname, '..', 'renderer', 'picker.html'));
+        win.on('closed', () => {
+            if (pickerWindow === win) pickerWindow = null;
             // Dismissed without choosing: resolve to nothing so the caller denies rather than hangs.
-            if (pickerResolve) {
-                pickerResolve(null);
+            if (pickerResolve === resolve) {
                 pickerResolve = null;
+                resolve(null);
             }
         });
     });
@@ -459,7 +472,7 @@ function askAboutTheCall(guest) {
             cancelId: 1,
             noLink: true,
             message: `Let the Stream Together call on ${login}'s channel use your camera and microphone?`,
-            detail: 'Your dashboard\'s Stream Together card is asking. LBCBot asks again for each new call, and nothing else on a dashboard can use them.',
+            detail: 'A Stream Together call on this channel is asking. LBCBot asks again for each new call, and nothing else on a dashboard can use them.',
         };
         const { response } = owner ? await dialog.showMessageBox(owner, box) : await dialog.showMessageBox(box);
         return response === 0;
@@ -478,10 +491,13 @@ const sharePicks = new WeakMap();
 const sharePicking = new WeakMap();
 
 /**
- * The person picks what a call may share, every time it asks: the macOS Screen Recording check, then the picker. Run from the permission
- * request, where both getDisplayMedia and the old desktop getUserMedia (`chromeMediaSource: 'desktop'`, which never reaches the
- * screen-share handler) arrive, so neither shares anything without the picker. Test mode never opens it: the check answers through
- * `global.__lbcbotTestSharePick(url)`, and without it nothing is picked.
+ * The person picks a screen for a call, every time it asks: the macOS Screen Recording check, then the picker. Run from the permission
+ * request, where both getDisplayMedia and the old desktop getUserMedia (`chromeMediaSource: 'desktop'`) arrive, so neither shares
+ * anything without a pick. getDisplayMedia shares what was picked (the screen-share handler below). The old API never reaches that
+ * handler and captures the source id the page named once the request is answered yes, and Electron 45 gives main nothing that tells the
+ * two requests apart: so a script in the call that the person has just let share one window could share another screen instead. A known
+ * limit, not closed here. Test mode never opens the picker: the check answers through `global.__lbcbotTestSharePick(url)`, and without it
+ * nothing is picked.
  */
 function pickScreenFor(guest) {
     if (sharePicking.has(guest)) return sharePicking.get(guest);
@@ -523,7 +539,7 @@ function pickScreenFor(guest) {
             await offerScreenRecordingAccess();
             return null;
         }
-        const chosen = await chooseShareSource(sources);
+        const chosen = await chooseShareSource(sources, callLogin(guest.getURL()));
         if (!chosen) log('Screen share cancelled.');
         return chosen;
     })().catch((error) => {
@@ -568,7 +584,13 @@ function applyPermissionPolicy() {
             return;
         }
         if (!DEVICE_PERMISSIONS.has(permission)) {
-            callback(true);
+            const ok = otherMayUse(permission, {
+                mainFrame: !!(details && details.isMainFrame),
+                ours: onOurSite(details && details.requestingUrl),
+                externalURL: details && details.externalURL,
+            });
+            if (!ok) log(`Denied ${permission}${permission === 'openExternal' ? ` (${schemeOf(details && details.externalURL)})` : ''}`);
+            callback(ok);
             return;
         }
         if (!theCall(contents, details)) {
@@ -587,7 +609,7 @@ function applyPermissionPolicy() {
     // allowed, so it goes on to ask (a "no" here would read as blocked and Twitch would never ask); the cost is that it can list the
     // devices' names first. One the person refused reads as refused until it loads another page.
     s.setPermissionCheckHandler((contents, permission, origin, details) => {
-        if (!CAPTURE_PERMISSIONS.has(permission)) return true;
+        if (!CAPTURE_PERMISSIONS.has(permission)) return otherMayUse(permission);
         if (presenceOnly(contents, details)) return false;
         if (!DEVICE_PERMISSIONS.has(permission)) return true;
         if (!theCall(contents, details, origin)) return false;
@@ -634,6 +656,11 @@ const hostOf = (target) => {
     } catch {
         return null;
     }
+};
+/** An address's scheme alone, for a log line (the rest of it can carry anything). */
+const schemeOf = (target) => {
+    const m = /^([a-z][a-z0-9+.-]*):/i.exec(String(target || ''));
+    return m ? m[1].toLowerCase() : 'unnamed';
 };
 const pathOf = (target) => {
     try {
@@ -704,16 +731,7 @@ const windowOpenPolicy = ({ url: target }) => {
                 ...(ours
                     ? { width: 1200, height: 860, title: 'LBCBot' }
                     : { width: 520, height: 760, title: 'Sign in' }),
-                backgroundColor: '#0e0e10',
-                autoHideMenuBar: true,
-                // (Set here, they win over window.open's features: a page asking for `webviewTag=yes` or `show=no` gets neither.)
-                show: !TEST.hidden,
-                webPreferences: {
-                    partition: DASHBOARD_PARTITION,
-                    contextIsolation: true,
-                    nodeIntegration: false,
-                    webviewTag: false,
-                },
+                ...popupBase(),
             },
         };
     }
@@ -747,16 +765,7 @@ const windowOpenPolicy = ({ url: target }) => {
             overrideBrowserWindowOptions: {
                 width: 1100,
                 height: 820,
-                backgroundColor: '#0e0e10',
-                autoHideMenuBar: true,
-                // (Set here, they win over window.open's features: a page asking for `webviewTag=yes` or `show=no` gets neither.)
-                show: !TEST.hidden,
-                webPreferences: {
-                    partition: DASHBOARD_PARTITION,
-                    contextIsolation: true,
-                    nodeIntegration: false,
-                    webviewTag: false,
-                },
+                ...popupBase(),
             },
         };
     }
@@ -765,6 +774,24 @@ const windowOpenPolicy = ({ url: target }) => {
     log(`Blocked window open: ${target}`);
     return { action: 'deny' };
 };
+
+/**
+ * What every popup the policy allows is made with. Set as the override, these win over window.open's features: a page asking for
+ * `webviewTag=yes` or `show=no` gets neither.
+ */
+function popupBase() {
+    return {
+        backgroundColor: '#0e0e10',
+        autoHideMenuBar: true,
+        show: !TEST.hidden,
+        webPreferences: {
+            partition: DASHBOARD_PARTITION,
+            contextIsolation: true,
+            nodeIntegration: false,
+            webviewTag: false,
+        },
+    };
+}
 
 /**
  * Carry the policy and the UA onto a window Electron created for us.
@@ -783,7 +810,7 @@ function adoptChildWindow(contents) {
     contents.setWindowOpenHandler(windowOpenPolicy);
 }
 
-/** The dashboard pages: the only WebContents that may host a webview (every other one's attach is refused: guardEveryWebview). */
+/** The dashboard windows: the only WebContents that may host a webview, while they show our site (guardEveryWebview refuses the rest). */
 const webviewHosts = new WeakSet();
 
 /**
@@ -796,6 +823,13 @@ function hostDashboard(contents) {
     contents.setWindowOpenHandler(windowOpenPolicy);
     contents.on('did-create-window', (child) => adoptChildWindow(child.webContents));
     contents.on('did-attach-webview', (_event, guest) => {
+        // (A page's `src =` and `webview.loadURL` both arrive here: no chrome://, file:// or view-source: page for the host to read back.)
+        const load = guest.loadURL.bind(guest);
+        guest.loadURL = (url, options) => {
+            if (guestMayLoad(url)) return load(url, options);
+            log(`Blocked a webview going to a ${schemeOf(url)} page`);
+            return Promise.reject(new Error('Not available here'));
+        };
         watchPresence(guest);
         watchCall(guest);
         adoptChildWindow(guest);
@@ -812,7 +846,7 @@ if (TEST.hidden) global.__lbcbotDashboardHost = hostDashboard;
  */
 function guardEveryWebview(contents) {
     contents.on('will-attach-webview', (event, webPreferences, params) => {
-        if (!webviewHosts.has(contents)) {
+        if (!webviewHosts.has(contents) || !onOurSite(contents.getURL())) {
             log('Blocked a webview outside a dashboard page');
             event.preventDefault();
             return;
@@ -968,7 +1002,6 @@ async function openDashboardWindow(dashboardId) {
 
     /*
      * The window-open policy, on the page and INSIDE the Twitch Backstage webview, and the webview guard (hostDashboard).
-     *
      *
      * A <webview> is its own webContents, so the host's handler above does not cover it — and the widget sets
      * `allowpopups`, which it needs because parts of Twitch's backstage (sign-in, some pickers) open a window.

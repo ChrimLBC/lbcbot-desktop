@@ -17,8 +17,9 @@
  *
  * Then what a script on the dashboard could try next: the call shares a screen only through the picker, every time (test mode's
  * `__lbcbotTestSharePick`: a fake screen for getDisplayMedia, nothing for the old desktop getUserMedia that skips the screen-share
- * handler); a webview pointed at file:// reads nothing; a popup asking for `webviewTag=yes` gets no webviews; any other page with webviews
- * on gets none attached. The host page gets the app's own dashboard wiring (test mode's `__lbcbotDashboardHost`). On code from before a
+ * handler; once a pick is made that old API captures the source it names, a known limit this doesn't check); a webview pointed at file://
+ * or chrome:// stays where it was, and the partition answers file:// with a refusal; a popup asking for `webviewTag=yes` gets no webviews;
+ * any other page with webviews on gets none attached. The host page gets the app's own dashboard wiring (test mode's `__lbcbotDashboardHost`). On code from before a
  * fix, the screen cases that would open the real picker are skipped (and fail).
  */
 
@@ -26,7 +27,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const CAMERA = process.argv[2];
+const CAMERA = process.argv[2] && path.resolve(process.argv[2]); // (Chromium reads it from the app's own directory)
 const ROOT = path.join(__dirname, '..');
 const APP = process.env.CAPTURE_APP || ROOT; // (another checkout of the app, to see the check fail on code before the fix)
 
@@ -163,6 +164,22 @@ const check = (name, ok, extra) => {
                 return w.executeJavaScript('document.body ? document.body.innerText : ""').catch((e) => 'error:' + e.message);
             })()`).catch((e) => `error:${e.message}`);
 
+            // ... or at Chromium's own pages, which a host can read back too (devices, frame addresses, the profile's path).
+            out.chromeRead = await host.webContents.executeJavaScript(`(async () => {
+                const w = [...document.querySelectorAll('webview')].find((x) => x.getURL().includes('/popout/xss/'));
+                if (!w) return 'no webview';
+                try {
+                    const loaded = await w.loadURL('chrome://media-internals').then(() => 'loaded', () => 'refused');
+                    w.src = 'chrome://indexeddb-internals';
+                    return loaded;
+                } catch (e) { return 'threw:' + e.message; }
+            })()`).catch((e) => `error:${e.message}`);
+            const xss = guests.find((g) => /popout\/xss\//.test(g.getURL()));
+            await until(() => !xss || /^chrome:/.test(xss.getURL()), 1500);
+            out.chromeAt = xss ? xss.getURL() : 'no webview';
+            // The partition's own answer for file://, under whatever a page might find past the webview's rule.
+            out.partitionFile = await s.fetch(`file://${secretFile}`).then(async (r) => `${r.status}:${await r.text()}`, (e) => `error:${e.message}`);
+
             // A script on the dashboard opens a hidden popup asking for webviews, and puts one in it.
             const popupMade = new Promise((resolve) => host.webContents.once('did-create-window', (w) => resolve(w)));
             out.popupOpened = await host.webContents.executeJavaScript(`(() => {
@@ -173,7 +190,6 @@ const check = (name, ok, extra) => {
             })()`).catch((e) => `error:${e.message}`);
             const popup = out.popupOpened === true ? await Promise.race([popupMade, new Promise((r) => setTimeout(() => r(null), 5000))]) : null;
             out.popupWebviewTag = popup ? popup.webContents.getLastWebPreferences().webviewTag : 'no popup';
-            out.popupShown = popup ? popup.isVisible() : 'no popup';
 
             // Any other page with webviews on (here, one the check makes) gets none attached.
             const other = new BrowserWindow({ show: false, webPreferences: { partition: 'persist:lbcbot-dashboard', webviewTag: true } });
@@ -202,8 +218,12 @@ const check = (name, ok, extra) => {
         check('the call shares the screen the person picks', part('call', 'share') === 'granted', part('call', 'share'));
         check('the old desktop getUserMedia shares nothing without a pick, even after the camera yes', /^refused/.test(part('call', 'legacy')), part('call', 'legacy'));
         check('the picker is asked once per share, only for the call', JSON.stringify(got.picks) === JSON.stringify(['/popout/real/guest-star', '/popout/real/guest-star']), got.picks);
-        check('a webview pointed at file:// reads nothing', typeof got.fileRead === 'string' && !got.fileRead.includes('capture-check-secret'), String(got.fileRead).slice(0, 80));
-        check('a popup asking for webviews gets none', got.popupWebviewTag === false && got.liveWebviews === 0, [got.popupWebviewTag, got.popupShown, got.liveWebviews]);
+        check('a webview pointed at file:// reads nothing', typeof got.fileRead === 'string' && got.fileRead !== 'no webview'
+            && !got.fileRead.startsWith('error:') && !got.fileRead.includes('capture-check-secret'), String(got.fileRead).slice(0, 80));
+        check('a webview pointed at chrome:// stays on its page', got.chromeRead === 'refused' && /^https:\/\/www\.twitch\.tv\/popout\/xss\//.test(got.chromeAt || ''),
+            [got.chromeRead, got.chromeAt]);
+        check('the partition answers file:// with a refusal', got.partitionFile === '403:Not available here', String(got.partitionFile).slice(0, 80));
+        check('a popup asking for webviews gets none', got.popupWebviewTag === false && got.liveWebviews === 0, [got.popupWebviewTag, got.liveWebviews]);
         check('a page outside a dashboard gets no webview attached', got.otherPage === 'blocked', got.otherPage);
     } finally {
         await app.close().catch(() => {});
