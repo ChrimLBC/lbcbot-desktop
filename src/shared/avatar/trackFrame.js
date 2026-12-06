@@ -11,9 +11,11 @@
  *   mo          the mouth open, 0..1; aa ih ou ee oh  the five VRM vowels, 0..1
  *   bu bd       the brows raised, lowered, 0..1
  *   ha an sa re su   the five VRM moods (happy angry sad relaxed surprised), 0..1
- * Version 2 (HANDOFF-vtuber step 5, VT-10) adds the arms and hands, per side `s` (l, r: the person's own left and right), in their chest's
- * terms (x to their left, y up, z toward the camera; turned with their shoulders and hips, so a turn of the whole body isn't an arm's):
- *   as          the arm seen and away from its calibrated rest, 0..1 (0: the avatar's own arm)
+ * Version 2 (HANDOFF-vtuber step 5, VT-10) adds the arms and hands, per side `s` (l, r: the person's own left and right), as the camera sees
+ * them leant as their chest is (x the picture's right, their left as they face it, y up along a leant chest, z toward the camera; VT-11: the
+ * avatar faces the viewer and doesn't turn its body, so a person turned side-on has their arm drawn as the picture has it, while a turn under
+ * 15-30° is taken off, as in their chest's terms; util/tracker/armFrame):
+ *   as          the arm seen and away from its calibrated rest (read in their chest's terms), 0..1 (0: the avatar's own arm)
  *   usx usy usz the upper arm's direction, shoulder to elbow; fsx fsy fsz the forearm's, elbow to wrist (unit)
  *   ns          the hand seen, 0..1 (0: the avatar's own hand)
  *   hsx hsy hsz the hand's direction, wrist to the middle finger's knuckle; psx psy psz the palm's facing, out of the palm (unit)
@@ -218,7 +220,7 @@ const sideOut = () => ({ upper: { x: 0, y: 0, z: 0 }, fore: { x: 0, y: 0, z: 0 }
 /**
  * A frame's arms and hands in the avatar's own terms, into `out` ({ l, r }: its own left and right, filled again each frame), mirrored as
  * toAvatar mirrors the face: unless its drawing is already flipped, the person's left arm is its right, each direction's x turned over (x + to
- * its left, y up, z its forward, toward the viewer: its chest's terms). Each side: { upper, fore, hand, palm } unit directions and
+ * its left, y up, z toward the viewer: put on in its chest's terms, which face the viewer). Each side: { upper, fore, hand, palm } unit directions and
  * curl [thumb .. little finger]; how much of each to use (the arm's and the hand's weights) is the caller's, from when each was last seen.
  */
 export const toAvatarArms = (f, flipped, out) => {

@@ -90,6 +90,9 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
         get landmarks() { return face ? landmarks : null; },
         get pose() { return (poseR && poseR.landmarks && poseR.landmarks[0]) || null; },
         get hands() { return handR && handR.landmarks && handR.landmarks.length ? handR.landmarks : null; },
+        /** The same in metres, the camera's axes (MediaPipe's world points: what armFrame reads), or null: for checks. */
+        get poseWorld() { return (poseR && poseR.worldLandmarks && poseR.worldLandmarks[0]) || null; },
+        get handsWorld() { return handR && handR.worldLandmarks && handR.worldLandmarks.length ? handR.worldLandmarks : null; },
         armsSeen() { return arms ? arms.seen() : { arms: { l: false, r: false }, hands: { l: -1, r: -1 } }; },
         read(video, nowMs) {
             // (A VideoFrame has its own capture time, in µs, and is always whole: it's the clock too, so frames read in a burst are as far apart
