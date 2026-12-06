@@ -174,7 +174,7 @@ async function start() {
         fail(run, { why: "The face reader didn't start." });
         return;
     }
-    if (run !== state.run) { tracker.close(); stopStream(stream); return; }
+    if (run !== state.run) { try { tracker.close(); } catch { /* closed */ } stopStream(stream); return; }
     state.opening = null;
     if (state.settings && state.settings.calibration) tracker.setCalibration(state.settings.calibration);
     state.tracker = tracker;
@@ -355,7 +355,7 @@ async function retrack() {
     } catch {
         return; // (the one running carries on)
     }
-    if (run !== state.run || swap !== state.swap || state.phase !== 'on') { t.close(); return; }
+    if (run !== state.run || swap !== state.swap || state.phase !== 'on') { try { t.close(); } catch { /* closed */ } return; }
     if (state.settings && state.settings.calibration) t.setCalibration(state.settings.calibration);
     t.setMoods(trackOptions().moods); // (the smile as it is now: switched while this one loaded, it's this one's too)
     const old = state.tracker;
@@ -366,11 +366,18 @@ async function retrack() {
 async function calibrate() {
     const c = state.tracker && state.tracker.calibrate();
     if (!c) return;
-    // (A Calibrate with Arms off reads no arms: their rest saved before is kept, not lost. With Arms on, an arm out of the picture rests hanging.)
+    // (A Calibrate that reads no arms (Arms off, or no shoulders in the picture) keeps their rest saved before, not lost. One that sees the
+    // chest: an arm out of the picture rests hanging.)
     const was = state.settings && state.settings.calibration;
-    if (!c.arms && was && was.arms) c.arms = was.arms;
+    if ((!c.arms || (!c.arms.l && !c.arms.r)) && was && was.arms) c.arms = was.arms;
     flash($('vt-calibrate'));
-    state.settings = await api.update({ calibration: c });
+    // (Taken at once, so a tracker still loading (Arms or Hands switched) starts with it too.)
+    state.settings = { ...(state.settings || {}), calibration: c };
+    try {
+        state.settings = await api.update({ calibration: c });
+    } catch {
+        /* not saved: the running tracker has it till the next Start */
+    }
 }
 
 const MAC = () => state.platform === 'darwin';
@@ -579,9 +586,16 @@ function wire() {
     $('vt-smile').addEventListener('change', async (e) => {
         const smile = e.target.checked;
         // (Taken at once, so a tracker still loading (Arms or Hands switched) starts with it too.)
+        const was = state.settings;
         state.settings = { ...(state.settings || {}), smile };
         if (state.tracker) state.tracker.setMoods(smile ? 'smile' : 'none');
-        state.settings = await api.update({ smile });
+        try {
+            state.settings = await api.update({ smile });
+        } catch {
+            // (Not saved: back as it was, the switch and the tracker with it.)
+            state.settings = was;
+            if (state.tracker) state.tracker.setMoods(trackOptions().moods);
+        }
         paint();
     });
     document.querySelectorAll('.vt-mood').forEach((node) => {

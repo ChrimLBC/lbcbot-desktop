@@ -154,7 +154,8 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
         timing() {
             return { ...faceT.stats(), ...(poser ? { pose: poseT.stats(), total: allT.stats() } : {}), ...(hander ? { hands: handT.stats() } : {}) };
         },
-        close() { closed = true; landmarker.close(); if (poser) poser.close(); if (hander) hander.close(); },
+        // (Each model its own close: one that throws leaves none of the others' graphs open.)
+        close() { closed = true; for (const m of [landmarker, poser, hander]) { try { if (m) m.close(); } catch { /* closed */ } } },
     };
     return t;
 };

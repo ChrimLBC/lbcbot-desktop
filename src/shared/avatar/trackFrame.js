@@ -31,6 +31,11 @@ export const TRACK_EVENT = 'lbcbot-avatar-track';
 /** The frame's version with arms and hands (one with neither is sent as 1, a face's alone): a frame of any other is ignored. */
 export const TRACK_V = 2;
 const VERSIONS = [1, 2];
+/**
+ * The least `a` a seen arm is sent with (one step of its decimals): an arm at its rest is still seen, so it's the avatar's own at once, never held
+ * where it was last raised as a lost one is. The avatar takes an `a` this small as none.
+ */
+export const ARM_SEEN = 0.01;
 /** The arm and hand keys of one side (`s`: 'l' or 'r', the person's own), and the sides. */
 export const ARM_SIDES = Object.freeze(['l', 'r']);
 const VEC = (k) => [`${k}x`, `${k}y`, `${k}z`];

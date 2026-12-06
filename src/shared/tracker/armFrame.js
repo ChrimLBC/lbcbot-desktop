@@ -10,12 +10,13 @@
  * z out of the chest, so a turn of the whole body isn't an arm's.
  *
  * <p>An arm is seen when its elbow and wrist are both visible and inside the picture (a webcam's usual view ends at the elbows: a hand in
- * front of the face is still a hand). Its `a` fades from 1 to 0 as it comes within REST_AWAY_DEG of where a Calibrate found it resting
- * (hanging straight down until then), so a resting arm is the avatar's own. Pure and allocation-free per frame: tools/tracker-unit.js drives
+ * front of the face is still a hand). Its `a` fades from 1 to ARM_SEEN as it comes within REST_AWAY_DEG of where a Calibrate found it resting
+ * (hanging straight down until then), so a resting arm is the avatar's own; read from its filtered directions, so the tracker's noise near its
+ * rest doesn't flicker it. Pure and allocation-free per frame: tools/tracker-unit.js drives
  * it in Node, faceTracker.js on a camera.
  */
 import { oneEuro, remap } from './faceFrame.js';
-import { ARM_SIDES, armKeysOf } from '../avatar/trackFrame.js';
+import { ARM_SEEN, ARM_SIDES, armKeysOf } from '../avatar/trackFrame.js';
 
 /** Pose's points per side (the person's own: 11 is their left shoulder). */
 const POSE = { l: { shoulder: 11, elbow: 13, wrist: 15, hip: 23 }, r: { shoulder: 12, elbow: 14, wrist: 16, hip: 24 } };
@@ -46,7 +47,7 @@ const HANG = { u: [0, -1, 0], f: [0, -1, 0], h: [0, -1, 0], p: { l: [-1, 0, 0], 
 
 const vec = () => new Float64Array(3);
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const unit = (a) => { const l = Math.sqrt(dot(a, a)); if (!(l > 1e-9)) return false; a[0] /= l; a[1] /= l; a[2] /= l; return true; };
+const unit = (a) => { const l = Math.sqrt(dot(a, a)); if (!(l > 1e-9) || !Number.isFinite(l)) return false; a[0] /= l; a[1] /= l; a[2] /= l; return true; };
 const cross = (a, b, o) => { const x = a[1] * b[2] - a[2] * b[1], y = a[2] * b[0] - a[0] * b[2], z = a[0] * b[1] - a[1] * b[0]; o[0] = x; o[1] = y; o[2] = z; return o; };
 /** b - a, both MediaPipe world points (x right, y down, z away), in the camera's terms here (x right, y up, z toward the camera). */
 const between = (a, b, o) => { o[0] = b.x - a.x; o[1] = -(b.y - a.y); o[2] = -(b.z - a.z); return o; };
@@ -54,6 +55,12 @@ const angleDeg = (a, b) => Math.acos(Math.max(-1, Math.min(1, dot(a, b)))) * (18
 const visible = (p) => !!p && (p.visibility === undefined || p.visibility >= SEEN_VIS);
 const inside = (p) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1;
 const smooth = (x) => x * x * (3 - 2 * x);
+/** A seen arm's `a` from its upper arm `u` and forearm `f` (units, the chest's terms) and its rest (a Calibrate's side, or null: hanging). */
+const weightOf = (u, f, rest, s) => {
+    s.a[0] = rest ? rest.u[0] : 0; s.a[1] = rest ? rest.u[1] : -1; s.a[2] = rest ? rest.u[2] : 0;
+    s.b[0] = rest ? rest.f[0] : 0; s.b[1] = rest ? rest.f[1] : -1; s.b[2] = rest ? rest.f[2] : 0;
+    return Math.max(ARM_SEEN, smooth(remap(Math.max(angleDeg(u, s.a), angleDeg(f, s.b)), REST_NEAR_DEG, REST_AWAY_DEG)));
+};
 
 /** The scratch armsOf works in: made once per tracker. */
 export const makeArmScratch = () => ({
@@ -141,11 +148,7 @@ export const armsOf = (img, world, hands, handsWorld, cal, aspect, out, s) => {
             toChest(s, between(world[P.shoulder], world[P.elbow], s.c), s.c);
             toChest(s, between(world[P.elbow], world[P.wrist], s.d), s.d);
             put(out, k.u, s.c); put(out, k.f, s.d);
-            const rest = cal && cal[side];
-            s.a[0] = rest ? rest.u[0] : 0; s.a[1] = rest ? rest.u[1] : -1; s.a[2] = rest ? rest.u[2] : 0;
-            s.b[0] = rest ? rest.f[0] : 0; s.b[1] = rest ? rest.f[1] : -1; s.b[2] = rest ? rest.f[2] : 0;
-            const off = Math.max(angleDeg(s.c, s.a), angleDeg(s.d, s.b));
-            out[k.a] = smooth(remap(off, REST_NEAR_DEG, REST_AWAY_DEG));
+            out[k.a] = weightOf(s.c, s.d, cal && cal[side], s);
         } else out[k.a] = 0;
         // The hand: its direction (wrist to the middle finger's knuckle), its palm's facing and each finger's curl, from its world points.
         const h = chest && st.hand >= 0 ? handsWorld && handsWorld[st.hand] : null;
@@ -214,7 +217,12 @@ export const makeArmFrames = ({ filter = true } = {}) => {
             for (let i = 0; i < ARM_SIDES.length; i += 1) {
                 const k = K[ARM_SIDES[i]];
                 if (s.side[ARM_SIDES[i]].seen) {
-                    if (filter) { filterVec(k.u, tSec); filterVec(k.f, tSec); } else copy(k.arm);
+                    if (filter) {
+                        filterVec(k.u, tSec); filterVec(k.f, tSec);
+                        // (Its `a` from where it's drawn, not the raw points: noise of a few degrees near its rest moves a raw one a lot.)
+                        for (let j = 0; j < 3; j += 1) { s.c[j] = held[k.u[j]]; s.d[j] = held[k.f[j]]; }
+                        raw[k.a] = weightOf(s.c, s.d, cal && cal[ARM_SIDES[i]], s);
+                    } else copy(k.arm);
                 } else resetKeys(k.arm);
                 if (raw[k.n] > 0) {
                     if (filter) {
