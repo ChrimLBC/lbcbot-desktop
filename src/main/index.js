@@ -355,12 +355,15 @@ function chooseShareSource(sources, login) {
 }
 
 function registerPickerIpc() {
-    ipcMain.handle('picker-sources', () => pickerSources.map((source) => ({
+    // (Only the open picker answers: a click landing in one that's closing doesn't choose for the next.)
+    const fromPicker = (event) => !!pickerWindow && !pickerWindow.isDestroyed() && event.sender === pickerWindow.webContents;
+    ipcMain.handle('picker-sources', (event) => (fromPicker(event) ? pickerSources : []).map((source) => ({
         id: source.id,
         name: source.name,
         thumb: source.thumbnail.toDataURL(),
     })));
-    ipcMain.handle('picker-choose', (_event, id) => {
+    ipcMain.handle('picker-choose', (event, id) => {
+        if (!fromPicker(event)) return false;
         const chosen = pickerSources.find((source) => source.id === id) || null;
         if (pickerResolve) {
             pickerResolve(chosen);
@@ -600,6 +603,8 @@ function applyPermissionPolicy() {
         }
         // (Each is asked again after the answer: the page may have moved on while the box or the picker was open.)
         if (permission === 'display-capture') {
+            // (Only ever video is shared; a call asking for sound too is noted, to learn what Twitch's share asks for.)
+            if (details && Array.isArray(details.mediaTypes) && details.mediaTypes.includes('audio')) log('A screen share asked for sound too; only video is shared.');
             pickScreenFor(contents).then((source) => callback(!!source && theCall(contents, details)));
             return;
         }
@@ -825,9 +830,13 @@ function hostDashboard(contents) {
     contents.on('did-attach-webview', (_event, guest) => {
         // (A page's `src =` and `webview.loadURL` both arrive here: no chrome://, file:// or view-source: page for the host to read back.)
         const load = guest.loadURL.bind(guest);
+        // (Nor a body to send: `postData` names files the network service reads and uploads itself. Only these go on with an address.)
         guest.loadURL = (url, options) => {
-            if (guestMayLoad(url)) return load(url, options);
-            log(`Blocked a webview going to a ${schemeOf(url)} page`);
+            if (guestMayLoad(url) && !(options && options.postData)) {
+                const { httpReferrer, userAgent, extraHeaders } = options || {};
+                return load(url, { httpReferrer, userAgent, extraHeaders });
+            }
+            log(`Blocked a webview going to a ${schemeOf(url)} page${options && options.postData ? ' with a body' : ''}`);
             return Promise.reject(new Error('Not available here'));
         };
         watchPresence(guest);
