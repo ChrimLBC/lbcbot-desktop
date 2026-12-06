@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { callMayCapture, guardWebview, webviewMayLoad, DEVICE_PERMISSIONS } = require('../src/main/capturePolicy');
+const { callLogin, callMayCapture, guardWebview, webviewMayLoad, DEVICE_PERMISSIONS } = require('../src/main/capturePolicy');
 
 const CALL = 'https://www.twitch.tv/popout/somebody/guest-star';
 
@@ -38,7 +38,6 @@ test('a dashboard webview is pinned to the partition and stripped before it exis
     const prefs = {
         partition: 'persist:anything', preload: '/tmp/evil.js', preloadURL: 'file:///tmp/evil.js', nodeIntegration: true,
         contextIsolation: false, sandbox: false, webSecurity: false, webviewTag: true, enableBlinkFeatures: 'X', backgroundThrottling: false,
-        disablePopups: false,
     };
     const params = { src: CALL, partition: 'persist:anything', preload: 'file:///tmp/evil.js', allowpopups: 'true' };
     assert.equal(guardWebview(prefs, params, 'persist:lbcbot-dashboard'), true);
@@ -48,7 +47,6 @@ test('a dashboard webview is pinned to the partition and stripped before it exis
     assert.equal('preload' in params, false);
     assert.deepEqual([prefs.nodeIntegration, prefs.contextIsolation, prefs.sandbox, prefs.webSecurity, prefs.webviewTag], [false, true, true, true, false]);
     assert.equal(prefs.backgroundThrottling, false, "the raid relay's own setting is kept");
-    assert.equal(prefs.disablePopups, false, 'allowpopups is kept');
 });
 
 test('a dashboard webview starts only on a Twitch page the web app embeds', () => {
@@ -76,5 +74,16 @@ test('the presence marker is read with a fragment after it, and not from a longe
     }
     for (const no of ['https://www.twitch.tv/x?lbcbot=presencex', 'https://www.twitch.tv/x?xlbcbot=presence', 'https://www.twitch.tv/x']) {
         assert.equal(PRESENCE_MARKER.test(no), false, no);
+    }
+});
+
+test("the call's channel is named only from a real login on the call's page", () => {
+    assert.equal(callLogin(CALL), 'somebody');
+    assert.equal(callLogin('https://www.twitch.tv/popout/Some_Body/guest-star/'), 'some_body', 'case folded, trailing slash');
+    for (const no of ['https://www.twitch.tv/popout/a%2Fb/guest-star', 'https://www.twitch.tv/popout/%3Cb%3E/guest-star',
+        'https://www.twitch.tv/popout/abcdefghijklmnopqrstuvwxyz/guest-star', `${CALL}?lbcbot=presence`, 'https://dashboard.twitch.tv/popout/x/guest-star',
+        'https://www.twitch.tv/popout/x/chat', '', 'nonsense']) {
+        assert.equal(callLogin(no), '', no);
+        assert.equal(callMayCapture({ type: 'webview', pageUrl: no }), false, no);
     }
 });

@@ -17,16 +17,17 @@
  *       could otherwise make one in a partition with no rules at all. {@link guardWebview} pins every one to the dashboard partition, takes
  *       away anything that would give it more than a page has, and lets it start only on Twitch.</li>
  *   <li><b>The person says yes.</b> The page hosting the call can script it (an embedder always can), so the first two can't tell the
- *       card's call from one a script on lbcbot.com made. index.js asks in a window of its own the first time each call wants a device,
- *       and keeps the answer for that call.</li>
+ *       card's call from one a script on lbcbot.com made. index.js asks in a box of its own, naming the channel, the first time each
+ *       call wants its camera or microphone, and keeps the answer until that webview loads another page or channel. A screen is shared
+ *       only from the picker, every time.</li>
  * </ul>
  *
  * <p>Pure: index.js hands in what it read off the WebContents and the request.
  */
 const CALL_ORIGIN = 'https://www.twitch.tv';
 
-/** The call's own page (the web app's guestStarBridge `popoutUrl`). */
-const CALL_PATH = /^\/popout\/[^/]+\/guest-star\/?$/;
+/** The call's own page (the web app's guestStarBridge `popoutUrl`), for a channel whose login is a real Twitch login. */
+const CALL_PATH = /^\/popout\/([A-Za-z0-9_]{1,25})\/guest-star\/?$/;
 
 /** Marks a presence-only call client (the web app's guestStarBridge `PRESENCE_MARKER`). */
 const PRESENCE_MARKER = /[?&]lbcbot=presence(?:[&#]|$)/;
@@ -42,11 +43,13 @@ const parse = (url) => {
 };
 const originOf = (url) => { const u = parse(url); return u ? u.origin : ''; };
 
-/** Whether this address is the call's page: www.twitch.tv's guest-star popout, unmarked. */
-function isCallPage(url) {
+/** The channel whose call this address is (www.twitch.tv's guest-star popout, unmarked), or '' when it isn't the call's page. */
+function callLogin(url) {
     const u = parse(url);
-    return !!u && u.origin === CALL_ORIGIN && CALL_PATH.test(u.pathname) && !PRESENCE_MARKER.test(u.search);
+    const m = u && u.origin === CALL_ORIGIN && !PRESENCE_MARKER.test(u.search) ? CALL_PATH.exec(u.pathname) : null;
+    return m ? m[1].toLowerCase() : '';
 }
+const isCallPage = (url) => callLogin(url) !== '';
 
 /**
  * Whether this request may go on to ask the person (it reaches a device only once they say yes).
@@ -92,4 +95,4 @@ function guardWebview(webPreferences, params, partition) {
     return webviewMayLoad(params && params.src);
 }
 
-module.exports = { CALL_ORIGIN, DEVICE_PERMISSIONS, PRESENCE_MARKER, callMayCapture, guardWebview, isCallPage, originOf, webviewMayLoad };
+module.exports = { CALL_ORIGIN, DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview, isCallPage, originOf, webviewMayLoad };

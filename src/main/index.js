@@ -15,7 +15,7 @@ const { Updater } = require('./updater');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
-const { DEVICE_PERMISSIONS, PRESENCE_MARKER, callMayCapture, guardWebview } = require('./capturePolicy');
+const { DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview } = require('./capturePolicy');
 
 /*
  * Dev only: run from source beside an installed copy without touching it. A different Electron binary reading the
@@ -48,8 +48,8 @@ if (TEST.camera) {
 
 /**
  * A session nothing has given rules to refuses every device (Electron's own default is yes). The default session and the dashboard
- * partition get theirs on 'ready' (applyMainWindowCameraPolicy, applyPermissionPolicy), which replaces these; no other session should
- * exist (dashboard webviews are pinned to the partition), so this is the floor if one ever does.
+ * partition get theirs on 'ready' (applyMainWindowCameraPolicy, applyPermissionPolicy), which replace these. No other session should
+ * exist (every webview is pinned to the partition, popups get it too), so this is the floor if one ever does.
  */
 app.on('session-created', (s) => {
     s.setPermissionRequestHandler((_contents, permission, callback) => callback(!DEVICE_PERMISSIONS.has(permission)));
@@ -418,21 +418,34 @@ const CAMERA_SETTINGS = {
 };
 
 /**
- * The person's answer for each call that has asked for a device (its WebContents → a promise of yes or no), kept for that call's life: one
- * question per call, not per request (a call asks for the camera and the microphone separately, and again when it rejoins).
+ * The person's answer about each call's camera and microphone (its WebContents → { login, answer: a promise of yes or no }): one question
+ * per call, not per request (a call asks for the camera and the microphone separately, and again when it rejoins). Forgotten when the
+ * webview loads another page (watchCall), and never carried to another channel's call in the same webview.
  */
 const callAnswers = new WeakMap();
-/** The same answers once given, for the synchronous check. */
+/** The same answers once given ({ login, ok }), for the synchronous check. */
 const callAllowed = new WeakMap();
+
+/** The call's answers end when its webview loads another page: a reload, or the card pointing it somewhere new, asks again. */
+function watchCall(guest) {
+    guest.on('did-navigate', () => {
+        callAnswers.delete(guest);
+        callAllowed.delete(guest);
+    });
+}
 
 /**
  * Asks the person, in a box main owns, whether the Stream Together call may use their camera and microphone. capturePolicy.js says why the
- * rules alone can't decide: the page hosting the call can script it, so only the person can tell the card's call from one a script made.
- * Test mode shows nothing: the check answers through `global.__lbcbotTestCallAnswer(url)`, and without it the answer is no.
+ * rules alone can't decide: the page hosting the call can script it, so only the person can tell the card's call from one a script made,
+ * and the box names the channel so a call they didn't start reads as one. Test mode shows nothing: the check answers through
+ * `global.__lbcbotTestCallAnswer(url)`, and without it the answer is no.
  */
 function askAboutTheCall(guest) {
-    if (callAnswers.has(guest)) return callAnswers.get(guest);
-    const answer = (async () => {
+    const login = callLogin(guest.getURL());
+    const kept = callAnswers.get(guest);
+    if (kept && kept.login === login) return kept.answer;
+    const entry = { login, answer: null };
+    entry.answer = (async () => {
         if (TEST.hidden) {
             const hook = global.__lbcbotTestCallAnswer;
             return typeof hook === 'function' ? !!(await hook(guest.getURL())) : false;
@@ -445,22 +458,94 @@ function askAboutTheCall(guest) {
             defaultId: 1,
             cancelId: 1,
             noLink: true,
-            message: 'Let the Stream Together call use your camera and microphone?',
-            detail: 'The call on your dashboard is asking. LBCBot asks once for each call, and nothing else on a dashboard can use them.',
+            message: `Let the Stream Together call on ${login}'s channel use your camera and microphone?`,
+            detail: 'Your dashboard\'s Stream Together card is asking. LBCBot asks again for each new call, and nothing else on a dashboard can use them.',
         };
         const { response } = owner ? await dialog.showMessageBox(owner, box) : await dialog.showMessageBox(box);
         return response === 0;
     })().catch(() => false).then((ok) => {
-        callAllowed.set(guest, ok);
-        log(`The Stream Together call was ${ok ? 'allowed' : 'refused'} the camera and microphone.`);
+        if (callAnswers.get(guest) === entry) callAllowed.set(guest, { login, ok });
+        log(`The Stream Together call on ${login}'s channel was ${ok ? 'allowed' : 'refused'} the camera and microphone.`);
         return ok;
     });
-    callAnswers.set(guest, answer);
-    return answer;
+    callAnswers.set(guest, entry);
+    return entry.answer;
 }
+
+/** A screen the person just picked for a call (its WebContents → { source, at }), for the screen-share handler that follows the request. */
+const sharePicks = new WeakMap();
+/** A pick in progress for a call, so two requests show one picker. */
+const sharePicking = new WeakMap();
+
+/**
+ * The person picks what a call may share, every time it asks: the macOS Screen Recording check, then the picker. Run from the permission
+ * request, where both getDisplayMedia and the old desktop getUserMedia (`chromeMediaSource: 'desktop'`, which never reaches the
+ * screen-share handler) arrive, so neither shares anything without the picker. Test mode never opens it: the check answers through
+ * `global.__lbcbotTestSharePick(url)`, and without it nothing is picked.
+ */
+function pickScreenFor(guest) {
+    if (sharePicking.has(guest)) return sharePicking.get(guest);
+    const picking = (async () => {
+        if (TEST.hidden) {
+            const hook = global.__lbcbotTestSharePick;
+            return typeof hook === 'function' ? (await hook(guest.getURL())) || null : null;
+        }
+        /*
+         * macOS gates screen capture behind a SYSTEM permission that nothing in this app can grant,
+         * and — unlike camera and microphone — nothing in this app can even ASK for.
+         *
+         * `getMediaAccessStatus('screen')` is backed by `CGPreflightScreenCaptureAccess()`, a bool, so
+         * on macOS it only ever answers 'granted' or 'denied': there is no 'not-determined' to fall
+         * through on, and `askForMediaAccess` covers camera/microphone only. Verified on macOS 12.7.4 /
+         * Electron 43: with status 'denied', `getSources` does NOT raise the system prompt, it throws
+         * "Failed to get sources." So there is no programmatic path to the grant at all — the user has
+         * to add the app in System Settings by hand. Short-circuit and say so precisely.
+         */
+        const screenAccess = process.platform === 'darwin'
+            ? systemPreferences.getMediaAccessStatus('screen')
+            : 'granted';
+        if (screenAccess !== 'granted') {
+            log(`Screen share is blocked (screen access is "${screenAccess}").`);
+            await offerScreenRecordingAccess();
+            return null;
+        }
+        const sources = await desktopCapturer.getSources({
+            types: ['screen', 'window'],
+            thumbnailSize: { width: 320, height: 180 },
+        });
+        if (!sources.length) {
+            /*
+             * Preflight said granted, yet there is nothing to capture — on macOS that almost always
+             * means the permission was switched on while this process was already running, and the
+             * grant only takes effect at launch. Same dialog: its second button is the relaunch.
+             */
+            log('Nothing to share — Screen Recording was most likely granted after launch.');
+            await offerScreenRecordingAccess();
+            return null;
+        }
+        const chosen = await chooseShareSource(sources);
+        if (!chosen) log('Screen share cancelled.');
+        return chosen;
+    })().catch((error) => {
+        // Not every rejection here is an Error; Electron can reject with a bare string.
+        log(`Screen share failed: ${(error && error.message) || String(error)}`);
+        return null;
+    }).then((source) => {
+        sharePicking.delete(guest);
+        if (source) sharePicks.set(guest, { source, at: Date.now() });
+        return source;
+    });
+    sharePicking.set(guest, picking);
+    return picking;
+}
+
+/** How long a pick waits for the screen-share handler that follows its request. */
+const SHARE_PICK_MS = 30000;
 
 function applyPermissionPolicy() {
     const s = session.fromPartition(DASHBOARD_PARTITION);
+    // (No page in the partition reads this computer's files: a script there could point a webview at file:// and read it back.)
+    s.protocol.handle('file', () => new Response('Not available here', { status: 403 }));
     const presenceOnly = (contents, details) => {
         if (contents && presenceGuests.has(contents)) return true;
         const urls = [details && details.requestingUrl, contents && !contents.isDestroyed() && contents.getURL()];
@@ -491,19 +576,26 @@ function applyPermissionPolicy() {
             callback(false);
             return;
         }
-        // (Asked again after the answer: the page may have moved on while the box was open.)
+        // (Each is asked again after the answer: the page may have moved on while the box or the picker was open.)
+        if (permission === 'display-capture') {
+            pickScreenFor(contents).then((source) => callback(!!source && theCall(contents, details)));
+            return;
+        }
         askAboutTheCall(contents).then((ok) => callback(ok && theCall(contents, details)));
     });
-    // The request handler covers prompts; this covers the synchronous checks a page makes before asking (a call not yet asked reads as
-    // allowed, so it goes on to ask; one the person refused reads as refused).
+    // The request handler covers prompts; this covers the synchronous checks a page makes before asking. A call not yet asked reads as
+    // allowed, so it goes on to ask (a "no" here would read as blocked and Twitch would never ask); the cost is that it can list the
+    // devices' names first. One the person refused reads as refused until it loads another page.
     s.setPermissionCheckHandler((contents, permission, origin, details) => {
         if (!CAPTURE_PERMISSIONS.has(permission)) return true;
         if (presenceOnly(contents, details)) return false;
         if (!DEVICE_PERMISSIONS.has(permission)) return true;
-        return theCall(contents, details, origin) && callAllowed.get(contents) !== false;
+        if (!theCall(contents, details, origin)) return false;
+        const said = callAllowed.get(contents);
+        return permission === 'display-capture' || !said || said.login !== callLogin(contents.getURL()) || said.ok;
     });
 
-    s.setDisplayMediaRequestHandler(async (request, callback) => {
+    s.setDisplayMediaRequestHandler((request, callback) => {
         const url = (request && request.frame && request.frame.url) || '';
         let guest = null;
         try { guest = request && request.frame ? webContents.fromFrame(request.frame) : null; } catch { guest = null; }
@@ -512,61 +604,21 @@ function applyPermissionPolicy() {
             callback();
             return;
         }
-        // (Only the call shares a screen; the picker below is the person's yes, so no second box.)
         if (!guest || !theCall(guest, { requestingUrl: url })) {
             log('Denied screen share: only the Stream Together call may share a screen here');
             callback();
             return;
         }
-        try {
-            /*
-             * macOS gates screen capture behind a SYSTEM permission that nothing in this app can grant,
-             * and — unlike camera and microphone — nothing in this app can even ASK for.
-             *
-             * `getMediaAccessStatus('screen')` is backed by `CGPreflightScreenCaptureAccess()`, a bool, so
-             * on macOS it only ever answers 'granted' or 'denied': there is no 'not-determined' to fall
-             * through on, and `askForMediaAccess` covers camera/microphone only. Verified on macOS 12.7.4 /
-             * Electron 43: with status 'denied', `getSources` does NOT raise the system prompt, it throws
-             * "Failed to get sources." So there is no programmatic path to the grant at all — the user has
-             * to add the app in System Settings by hand. Short-circuit and say so precisely.
-             */
-            const screenAccess = process.platform === 'darwin'
-                ? systemPreferences.getMediaAccessStatus('screen')
-                : 'granted';
-            if (screenAccess !== 'granted') {
-                log(`Screen share is blocked (screen access is "${screenAccess}").`);
-                await offerScreenRecordingAccess();
-                callback();
-                return;
-            }
-            const sources = await desktopCapturer.getSources({
-                types: ['screen', 'window'],
-                thumbnailSize: { width: 320, height: 180 },
-            });
-            if (!sources.length) {
-                /*
-                 * Preflight said granted, yet there is nothing to capture — on macOS that almost always
-                 * means the permission was switched on while this process was already running, and the
-                 * grant only takes effect at launch. Same dialog: its second button is the relaunch.
-                 */
-                log('Nothing to share — Screen Recording was most likely granted after launch.');
-                await offerScreenRecordingAccess();
-                callback();
-                return;
-            }
-            const chosen = await chooseShareSource(sources);
-            if (!chosen) {
-                log('Screen share cancelled.');
-                callback();
-                return;
-            }
-            log(`Sharing "${chosen.name}".`);
-            callback({ video: chosen });
-        } catch (error) {
-            // Not every rejection here is an Error; Electron can reject with a bare string.
-            log(`Screen share failed: ${(error && error.message) || String(error)}`);
+        // (The picker ran at the request just before this: pickScreenFor. A pick is used once.)
+        const pick = sharePicks.get(guest);
+        sharePicks.delete(guest);
+        if (!pick || Date.now() - pick.at > SHARE_PICK_MS) {
+            log('Denied screen share: nothing was picked for it');
             callback();
+            return;
         }
+        log(`Sharing "${pick.source.name}".`);
+        callback({ video: pick.source });
     });
 }
 
@@ -654,10 +706,13 @@ const windowOpenPolicy = ({ url: target }) => {
                     : { width: 520, height: 760, title: 'Sign in' }),
                 backgroundColor: '#0e0e10',
                 autoHideMenuBar: true,
+                // (Set here, they win over window.open's features: a page asking for `webviewTag=yes` or `show=no` gets neither.)
+                show: !TEST.hidden,
                 webPreferences: {
                     partition: DASHBOARD_PARTITION,
                     contextIsolation: true,
                     nodeIntegration: false,
+                    webviewTag: false,
                 },
             },
         };
@@ -694,10 +749,13 @@ const windowOpenPolicy = ({ url: target }) => {
                 height: 820,
                 backgroundColor: '#0e0e10',
                 autoHideMenuBar: true,
+                // (Set here, they win over window.open's features: a page asking for `webviewTag=yes` or `show=no` gets neither.)
+                show: !TEST.hidden,
                 webPreferences: {
                     partition: DASHBOARD_PARTITION,
                     contextIsolation: true,
                     nodeIntegration: false,
+                    webviewTag: false,
                 },
             },
         };
@@ -725,26 +783,46 @@ function adoptChildWindow(contents) {
     contents.setWindowOpenHandler(windowOpenPolicy);
 }
 
+/** The dashboard pages: the only WebContents that may host a webview (every other one's attach is refused: guardEveryWebview). */
+const webviewHosts = new WeakSet();
+
 /**
- * Every webview a dashboard page makes: made safe before it exists (capturePolicy's guardWebview: the dashboard partition and its rules
- * whatever the page asked for, nothing a page doesn't have, and a Twitch page to start on), then given the dashboard's rules for what it
- * opens. Test mode hands this to the capture check (`global.__lbcbotGuardWebviews`), so the check's host page is guarded the same way.
+ * A dashboard page: its window-open policy, the only place a webview may attach, and the dashboard's rules for each webview it makes
+ * (presence, its popups, Backstage's sign-in, the call's answers). Test mode hands this to the capture check
+ * (`global.__lbcbotDashboardHost`), so the check's host page is wired the same way.
  */
-function guardWebviews(contents) {
-    contents.on('will-attach-webview', (event, webPreferences, params) => {
-        if (!guardWebview(webPreferences, params, DASHBOARD_PARTITION)) {
-            log(`Blocked a webview starting at ${hostOf(params && params.src) || 'no address'}: dashboards embed only Twitch`);
-            event.preventDefault();
-        }
-    });
+function hostDashboard(contents) {
+    webviewHosts.add(contents);
+    contents.setWindowOpenHandler(windowOpenPolicy);
+    contents.on('did-create-window', (child) => adoptChildWindow(child.webContents));
     contents.on('did-attach-webview', (_event, guest) => {
         watchPresence(guest);
+        watchCall(guest);
         adoptChildWindow(guest);
         guest.on('did-create-window', (child) => adoptChildWindow(child.webContents));
         watchBackstageSignIn(guest);
     });
 }
-if (TEST.hidden) global.__lbcbotGuardWebviews = guardWebviews;
+if (TEST.hidden) global.__lbcbotDashboardHost = hostDashboard;
+
+/**
+ * Every webview anywhere in the app is made safe before it exists (capturePolicy's guardWebview: the dashboard partition and its rules
+ * whatever the page asked for, nothing a page doesn't have, and a Twitch page to start on), and only a dashboard page may host one: a popup
+ * that turned webviews on through window.open's features, or any other page, is refused.
+ */
+function guardEveryWebview(contents) {
+    contents.on('will-attach-webview', (event, webPreferences, params) => {
+        if (!webviewHosts.has(contents)) {
+            log('Blocked a webview outside a dashboard page');
+            event.preventDefault();
+            return;
+        }
+        if (!guardWebview(webPreferences, params, DASHBOARD_PARTITION)) {
+            log(`Blocked a webview starting at ${hostOf(params && params.src) || 'no address'}: dashboards embed only Twitch`);
+            event.preventDefault();
+        }
+    });
+}
 
 /** Set on before-quit so a window closing during shutdown is remembered as "was open", not "user closed it". */
 let isQuitting = false;
@@ -888,18 +966,16 @@ async function openDashboardWindow(dashboardId) {
         setTimeout(() => { if (!win.isDestroyed()) win.loadURL(failedUrl || url); }, 10000);
     });
 
-    win.webContents.setWindowOpenHandler(windowOpenPolicy);
-    win.webContents.on('did-create-window', (child) => adoptChildWindow(child.webContents));
-
     /*
-     * Apply the same policy INSIDE the Twitch Backstage webview.
+     * The window-open policy, on the page and INSIDE the Twitch Backstage webview, and the webview guard (hostDashboard).
+     *
      *
      * A <webview> is its own webContents, so the host's handler above does not cover it — and the widget sets
      * `allowpopups`, which it needs because parts of Twitch's backstage (sign-in, some pickers) open a window.
      * Left alone, such a popup becomes an unmanaged BrowserWindow with DEFAULT webPreferences: no partition, so
      * a signed-out Twitch, which reads as "the embed made me log in again" for no visible reason.
      */
-    guardWebviews(win.webContents);
+    hostDashboard(win.webContents);
 
     // Persist geometry as it changes rather than only on close, so a crash or a forced quit does not lose it.
     const remember = debounce(() => {
@@ -1856,7 +1932,10 @@ app.whenReady().then(async () => {
 // open — a card's webview, a card or a whole dashboard popped out, the Twitch window — so every page this app ever
 // hosts gets the guard, not a list of them that a new kind of window would miss. It looks at addresses only, so it
 // does nothing anywhere else.
-app.on('web-contents-created', (_event, contents) => keepChatOnRaid(contents, log));
+app.on('web-contents-created', (_event, contents) => {
+    keepChatOnRaid(contents, log);
+    guardEveryWebview(contents);
+});
 
 // Distinguishes "the user closed this dashboard" from "the app is shutting down with it open" — the two mean
 // opposite things for whether it should come back next launch. See the window's close handler.
