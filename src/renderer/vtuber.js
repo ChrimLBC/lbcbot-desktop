@@ -83,6 +83,8 @@ const trackOptions = () => {
     const s = state.settings || {};
     return { moods: s.smile ? 'smile' : 'none', arms: s.arms !== false, hands: s.arms !== false && !!s.hands };
 };
+/** (What only a new tracker can change: the smile's a running one's setMoods.) */
+const readsOf = (o) => `${o.arms}/${o.hands}`;
 
 /** The tracker, on the GPU where it can run there, else the CPU (as VSeeFace and VTube Studio fall back). */
 async function makeTracker({ moods, arms, hands }) {
@@ -164,9 +166,9 @@ async function start() {
     if (run !== state.run) { stopStream(stream); return; }
     state.opening = stream;
     let tracker;
-    const reads = JSON.stringify(trackOptions());
+    const opts = trackOptions(), reads = readsOf(opts);
     try {
-        tracker = await makeTracker(JSON.parse(reads));
+        tracker = await makeTracker(opts);
     } catch (e) {
         stopStream(stream);
         fail(run, { why: "The face reader didn't start." });
@@ -179,8 +181,9 @@ async function start() {
     state.phase = 'on';
     useStream(stream);
     listCameras();
-    // (Arms or Hands switched while it started: the tracker with them takes over now.)
-    if (JSON.stringify(trackOptions()) !== reads) retrack();
+    // (The smile switched while it started: this one takes it. Arms or Hands switched: the tracker with them takes over once it's loaded.)
+    tracker.setMoods(trackOptions().moods);
+    if (readsOf(trackOptions()) !== reads) retrack();
 }
 
 /** Read frames from this camera (the last one, if any, let go). */
@@ -333,7 +336,12 @@ const flash = (node) => {
 
 /** Arms or Hands switched: saved, and while it runs a tracker with them takes over from the running one once it's loaded. */
 async function setReads(patch) {
-    state.settings = await api.update(patch);
+    try {
+        state.settings = await api.update(patch);
+    } catch {
+        paint(); // (not saved: the switch shows what is)
+        return;
+    }
     paint();
     retrack();
 }
@@ -349,6 +357,7 @@ async function retrack() {
     }
     if (run !== state.run || swap !== state.swap || state.phase !== 'on') { t.close(); return; }
     if (state.settings && state.settings.calibration) t.setCalibration(state.settings.calibration);
+    t.setMoods(trackOptions().moods); // (the smile as it is now: switched while this one loaded, it's this one's too)
     const old = state.tracker;
     state.tracker = t;
     if (old) { try { old.close(); } catch { /* closed */ } }
@@ -357,6 +366,9 @@ async function retrack() {
 async function calibrate() {
     const c = state.tracker && state.tracker.calibrate();
     if (!c) return;
+    // (A Calibrate with Arms off reads no arms: their rest saved before is kept, not lost. With Arms on, an arm out of the picture rests hanging.)
+    const was = state.settings && state.settings.calibration;
+    if (!c.arms && was && was.arms) c.arms = was.arms;
     flash($('vt-calibrate'));
     state.settings = await api.update({ calibration: c });
 }
@@ -566,6 +578,8 @@ function wire() {
     $('vt-hands').addEventListener('change', (e) => setReads({ hands: e.target.checked }));
     $('vt-smile').addEventListener('change', async (e) => {
         const smile = e.target.checked;
+        // (Taken at once, so a tracker still loading (Arms or Hands switched) starts with it too.)
+        state.settings = { ...(state.settings || {}), smile };
         if (state.tracker) state.tracker.setMoods(smile ? 'smile' : 'none');
         state.settings = await api.update({ smile });
         paint();

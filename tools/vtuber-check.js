@@ -377,6 +377,16 @@ function standIn() {
         const cal = await until(() => { const s = settingsNow(); return s.vtuber && s.vtuber.calibration; }, 3000);
         check('Calibrate: one press, saved on this computer (v1, the head\'s rest and its eyes; the arms\' rest beside it)', !!cal && cal.v === 1 && Array.isArray(cal.rot) && cal.rot.length === 9
             && !!cal.arms && cal.arms.v === 1, cal && { v: cal.v, t: cal.t, arms: cal.arms });
+        // A Calibrate with Arms off reads no arms: the head's rest is taken again, the arms' saved before kept (not lost to a later Arms on).
+        await page.click('#vt-arms');
+        await until(async () => { const l = (await stats()).landmarker; return l && !l.pose; }, 20000, 100);
+        await page.click('#vt-calibrate');
+        const headOf = (c) => JSON.stringify([c.rot, c.t]);
+        const cal2 = await until(() => { const c = settingsNow().vtuber.calibration; return c && headOf(c) !== headOf(cal) && c; }, 3000);
+        check('…and one with Arms off takes the head\'s rest again and keeps the arms\' rest saved before', !!cal2 && JSON.stringify(cal2.arms) === JSON.stringify(cal.arms),
+            cal2 && { arms: cal2.arms || null });
+        await page.click('#vt-arms');
+        await until(async () => { const l = (await stats()).landmarker; return l && l.pose && !l.hands; }, 20000, 100);
 
         // 4. A mood's button, then its shortcut.
         const moodIn = async (key, ms = 3000) => until(() => {

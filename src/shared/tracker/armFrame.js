@@ -96,9 +96,11 @@ const matchHands = (img, hands, aspect, s) => {
     const dist = (h, side) => (hands[h] && hands[h][0] ? imgDist(hands[h][0], img[POSE[side].wrist], aspect) : Infinity);
     const rl = reach('l'), rr = reach('r');
     if (n === 1) {
+        // (The nearer wrist's, or the other's where the nearer can't reach it.)
         const dl = dist(0, 'l'), dr = dist(0, 'r');
-        if (dl <= dr && dl <= rl) s.side.l.hand = 0;
-        else if (dr < dl && dr <= rr) s.side.r.hand = 0;
+        const order = dl <= dr ? [['l', dl, rl], ['r', dr, rr]] : [['r', dr, rr], ['l', dl, rl]];
+        const fit = order.find(([, d, r]) => d <= r);
+        if (fit) s.side[fit[0]].hand = 0;
         return;
     }
     const a = dist(0, 'l') + dist(1, 'r'), b = dist(0, 'r') + dist(1, 'l');
@@ -130,6 +132,7 @@ const put = (out, keys, v) => { out[keys[0]] = v[0]; out[keys[1]] = v[1]; out[ke
 export const armsOf = (img, world, hands, handsWorld, cal, aspect, out, s) => {
     const chest = !!(img && world && img.length >= 25 && world.length >= 25) && chestOf(img, world, s);
     if (chest) matchHands(img, hands, aspect || 1, s);
+    else { s.side.l.hand = -1; s.side.r.hand = -1; }
     for (let i = 0; i < ARM_SIDES.length; i += 1) {
         const side = ARM_SIDES[i], P = POSE[side], k = K[side], st = s.side[side];
         // The arm: seen when its elbow and wrist are visible and inside the picture.

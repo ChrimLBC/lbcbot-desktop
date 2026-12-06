@@ -71,8 +71,15 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
     poseDelegate = delegate, handsDelegate = delegate }) => {
     const fileset = await vision.FilesetResolver.forVisionTasks(wasm);
     const landmarker = await vision.FaceLandmarker.createFromOptions(fileset, landmarkerOptions(model, delegate));
-    const poser = poseModel ? await vision.PoseLandmarker.createFromOptions(fileset, poseOptions(poseModel, poseDelegate)) : null;
-    const hander = poser && handModel ? await vision.HandLandmarker.createFromOptions(fileset, handOptions(handModel, handsDelegate)) : null;
+    // (One that won't start closes those made before it: a caller trying the CPU next mustn't leave a GPU context behind each time.)
+    let poser = null, hander = null;
+    try {
+        poser = poseModel ? await vision.PoseLandmarker.createFromOptions(fileset, poseOptions(poseModel, poseDelegate)) : null;
+        hander = poser && handModel ? await vision.HandLandmarker.createFromOptions(fileset, handOptions(handModel, handsDelegate)) : null;
+    } catch (e) {
+        for (const m of [poser, landmarker]) { try { if (m) m.close(); } catch { /* closed */ } }
+        throw e;
+    }
     const frames = makeFaceFrames({ filter, moods }), arms = poser ? makeArmFrames({ filter }) : null, armOut = {};
     const shapes = {}, faceT = timesRing(), poseT = timesRing(), handT = timesRing(), allT = timesRing();
     let lastVideoTime = -1, lastAt = -1, matrix = null, face = false, closed = false, frameBase = 0, landmarks = null, poseR = null, handR = null, aspect = 1;
