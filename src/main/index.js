@@ -15,7 +15,7 @@ const { Updater } = require('./updater');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
-const { DEVICE_PERMISSIONS, callMayCapture } = require('./capturePolicy');
+const { DEVICE_PERMISSIONS, PRESENCE_MARKER, callMayCapture, guardWebview } = require('./capturePolicy');
 
 /*
  * Dev only: run from source beside an installed copy without touching it. A different Electron binary reading the
@@ -45,6 +45,17 @@ if (TEST.camera) {
     app.commandLine.appendSwitch('use-fake-device-for-media-stream');
     app.commandLine.appendSwitch('use-file-for-fake-video-capture', TEST.camera);
 }
+
+/**
+ * A session nothing has given rules to refuses every device (Electron's own default is yes). The default session and the dashboard
+ * partition get theirs on 'ready' (applyMainWindowCameraPolicy, applyPermissionPolicy), which replaces these; no other session should
+ * exist (dashboard webviews are pinned to the partition), so this is the floor if one ever does.
+ */
+app.on('session-created', (s) => {
+    s.setPermissionRequestHandler((_contents, permission, callback) => callback(!DEVICE_PERMISSIONS.has(permission)));
+    s.setPermissionCheckHandler((_contents, permission) => !DEVICE_PERMISSIONS.has(permission));
+    s.setDisplayMediaRequestHandler((_request, callback) => callback());
+});
 
 /**
  * Main process: owns every connection (LBCBot, OBS, GreenSplit) and relays between them.
@@ -213,9 +224,6 @@ function applySessionUserAgent() {
  * notifications is not silently broken.
  */
 const CAPTURE_PERMISSIONS = new Set(['media', 'audioCapture', 'videoCapture', 'display-capture', 'mediaKeySystem']);
-
-/** Matches the marker the web app appends to a presence-only call client's URL. */
-const PRESENCE_MARKER = /[?&]lbcbot=presence(?:&|$)/;
 
 /**
  * Every webview that has ever loaded a marked URL, for good: the call's page can drop the marker from its address (history.replaceState)
@@ -409,6 +417,48 @@ const CAMERA_SETTINGS = {
     win32: 'ms-settings:privacy-webcam',
 };
 
+/**
+ * The person's answer for each call that has asked for a device (its WebContents → a promise of yes or no), kept for that call's life: one
+ * question per call, not per request (a call asks for the camera and the microphone separately, and again when it rejoins).
+ */
+const callAnswers = new WeakMap();
+/** The same answers once given, for the synchronous check. */
+const callAllowed = new WeakMap();
+
+/**
+ * Asks the person, in a box main owns, whether the Stream Together call may use their camera and microphone. capturePolicy.js says why the
+ * rules alone can't decide: the page hosting the call can script it, so only the person can tell the card's call from one a script made.
+ * Test mode shows nothing: the check answers through `global.__lbcbotTestCallAnswer(url)`, and without it the answer is no.
+ */
+function askAboutTheCall(guest) {
+    if (callAnswers.has(guest)) return callAnswers.get(guest);
+    const answer = (async () => {
+        if (TEST.hidden) {
+            const hook = global.__lbcbotTestCallAnswer;
+            return typeof hook === 'function' ? !!(await hook(guest.getURL())) : false;
+        }
+        const host = guest.hostWebContents;
+        const owner = host && !host.isDestroyed() ? BrowserWindow.fromWebContents(host) : null;
+        const box = {
+            type: 'question',
+            buttons: ['Allow', 'Don\'t allow'],
+            defaultId: 1,
+            cancelId: 1,
+            noLink: true,
+            message: 'Let the Stream Together call use your camera and microphone?',
+            detail: 'The call on your dashboard is asking. LBCBot asks once for each call, and nothing else on a dashboard can use them.',
+        };
+        const { response } = owner ? await dialog.showMessageBox(owner, box) : await dialog.showMessageBox(box);
+        return response === 0;
+    })().catch(() => false).then((ok) => {
+        callAllowed.set(guest, ok);
+        log(`The Stream Together call was ${ok ? 'allowed' : 'refused'} the camera and microphone.`);
+        return ok;
+    });
+    callAnswers.set(guest, answer);
+    return answer;
+}
+
 function applyPermissionPolicy() {
     const s = session.fromPartition(DASHBOARD_PARTITION);
     const presenceOnly = (contents, details) => {
@@ -416,13 +466,13 @@ function applyPermissionPolicy() {
         const urls = [details && details.requestingUrl, contents && !contents.isDestroyed() && contents.getURL()];
         return urls.some((url) => PRESENCE_MARKER.test(String(url || '')));
     };
-    // (Only the call the streamer sees may reach a device: capturePolicy.js says why. A Mac's camera grant is the whole app's.)
+    // (Only the Stream Together call may go on to ask for a device: capturePolicy.js says why. A Mac's camera grant is the whole app's.)
     const theCall = (contents, details, origin) => {
         const live = contents && !contents.isDestroyed();
         return callMayCapture({
             type: live ? contents.getType() : '',
             pageUrl: live ? contents.getURL() : '',
-            requestingUrl: (details && (details.requestingUrl || details.securityOrigin)) || origin || '',
+            requesting: [details && details.requestingUrl, details && details.securityOrigin, origin],
             presence: presenceOnly(contents, details),
         });
     };
@@ -432,18 +482,25 @@ function applyPermissionPolicy() {
             callback(false);
             return;
         }
-        if (DEVICE_PERMISSIONS.has(permission) && !theCall(contents, details)) {
+        if (!DEVICE_PERMISSIONS.has(permission)) {
+            callback(true);
+            return;
+        }
+        if (!theCall(contents, details)) {
             log(`Denied ${permission}: only the Stream Together call may use a camera, microphone or screen here`);
             callback(false);
             return;
         }
-        callback(true);
+        // (Asked again after the answer: the page may have moved on while the box was open.)
+        askAboutTheCall(contents).then((ok) => callback(ok && theCall(contents, details)));
     });
-    // The request handler covers prompts; this covers the synchronous checks a page makes before asking.
+    // The request handler covers prompts; this covers the synchronous checks a page makes before asking (a call not yet asked reads as
+    // allowed, so it goes on to ask; one the person refused reads as refused).
     s.setPermissionCheckHandler((contents, permission, origin, details) => {
         if (!CAPTURE_PERMISSIONS.has(permission)) return true;
         if (presenceOnly(contents, details)) return false;
-        return !DEVICE_PERMISSIONS.has(permission) || theCall(contents, details, origin);
+        if (!DEVICE_PERMISSIONS.has(permission)) return true;
+        return theCall(contents, details, origin) && callAllowed.get(contents) !== false;
     });
 
     s.setDisplayMediaRequestHandler(async (request, callback) => {
@@ -452,6 +509,12 @@ function applyPermissionPolicy() {
         try { guest = request && request.frame ? webContents.fromFrame(request.frame) : null; } catch { guest = null; }
         if (PRESENCE_MARKER.test(url) || (guest && presenceGuests.has(guest))) {
             log('Denied screen share: presence-only call client has no devices by design');
+            callback();
+            return;
+        }
+        // (Only the call shares a screen; the picker below is the person's yes, so no second box.)
+        if (!guest || !theCall(guest, { requestingUrl: url })) {
+            log('Denied screen share: only the Stream Together call may share a screen here');
             callback();
             return;
         }
@@ -662,6 +725,27 @@ function adoptChildWindow(contents) {
     contents.setWindowOpenHandler(windowOpenPolicy);
 }
 
+/**
+ * Every webview a dashboard page makes: made safe before it exists (capturePolicy's guardWebview: the dashboard partition and its rules
+ * whatever the page asked for, nothing a page doesn't have, and a Twitch page to start on), then given the dashboard's rules for what it
+ * opens. Test mode hands this to the capture check (`global.__lbcbotGuardWebviews`), so the check's host page is guarded the same way.
+ */
+function guardWebviews(contents) {
+    contents.on('will-attach-webview', (event, webPreferences, params) => {
+        if (!guardWebview(webPreferences, params, DASHBOARD_PARTITION)) {
+            log(`Blocked a webview starting at ${hostOf(params && params.src) || 'no address'}: dashboards embed only Twitch`);
+            event.preventDefault();
+        }
+    });
+    contents.on('did-attach-webview', (_event, guest) => {
+        watchPresence(guest);
+        adoptChildWindow(guest);
+        guest.on('did-create-window', (child) => adoptChildWindow(child.webContents));
+        watchBackstageSignIn(guest);
+    });
+}
+if (TEST.hidden) global.__lbcbotGuardWebviews = guardWebviews;
+
 /** Set on before-quit so a window closing during shutdown is remembered as "was open", not "user closed it". */
 let isQuitting = false;
 
@@ -815,12 +899,7 @@ async function openDashboardWindow(dashboardId) {
      * Left alone, such a popup becomes an unmanaged BrowserWindow with DEFAULT webPreferences: no partition, so
      * a signed-out Twitch, which reads as "the embed made me log in again" for no visible reason.
      */
-    win.webContents.on('did-attach-webview', (_event, guest) => {
-        watchPresence(guest);
-        adoptChildWindow(guest);
-        guest.on('did-create-window', (child) => adoptChildWindow(child.webContents));
-        watchBackstageSignIn(guest);
-    });
+    guardWebviews(win.webContents);
 
     // Persist geometry as it changes rather than only on close, so a crash or a forced quit does not lose it.
     const remember = debounce(() => {
