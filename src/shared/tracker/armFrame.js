@@ -27,7 +27,7 @@
  * it in Node, faceTracker.js on a camera.
  */
 import { oneEuro, remap } from './faceFrame.js';
-import { ARM_SEEN, ARM_SIDES, armKeysOf } from '../avatar/trackFrame.js';
+import { ARM_SEEN, ARM_SIDES, armKeysOf, TRACK_HOLD_MS, TRACK_OUT_MS } from '../avatar/trackFrame.js';
 
 /** Pose's points per side (the person's own: 11 is their left shoulder). */
 const POSE = { l: { shoulder: 11, elbow: 13, wrist: 15, hip: 23 }, r: { shoulder: 12, elbow: 14, wrist: 16, hip: 24 } };
@@ -41,7 +41,7 @@ export const SEEN_VIS = 0.5;
  */
 const sureOf = (vis, pres) => Object.freeze({ vis, pres });
 export const ARM_ON = Object.freeze({ elbow: Object.freeze([sureOf(0.5, 0.7), sureOf(0.65, 0.5), sureOf(0.85, 0.2)]), wrist: Object.freeze([sureOf(0.65, 0.5)]) }),
-    ARM_KEEP = Object.freeze({ elbow: Object.freeze([sureOf(0.45, 0.5), sureOf(0.55, 0.3), sureOf(0.7, 0.15)]), wrist: Object.freeze([sureOf(0.45, 0.4)]) }),
+    ARM_KEEP = Object.freeze({ elbow: Object.freeze([sureOf(0.45, 0.5), sureOf(0.55, 0.3), sureOf(0.8, 0.15)]), wrist: Object.freeze([sureOf(0.45, 0.4)]) }),
     ARM_ON_FRAMES = 3;
 /** …and ARM_EDGE (a share of the picture) clear of its edges to be seen; to stay seen, inside it and ARM_KEEP_EDGE clear of its bottom (where
  * the guesses sit; a hand pointing out to a side or the top is still a hand). */
@@ -53,8 +53,8 @@ export const ARM_EDGE = 0.03, ARM_KEEP_EDGE = 0.015;
 export const ARM_MOST_DEG_S = 720;
 /** …over the time since the last camera frame, at most this (seconds): a camera that stalls doesn't let an arm jump. */
 export const ARM_STEP_MOST_S = 0.1;
-/** …and only for an arm lost no longer than this (seconds; the One Euro's own start-again): one back after longer comes back as read. */
-export const ARM_HELD_S = 0.5;
+/** …and only for an arm the overlay still holds or is easing out (seconds: its TRACK_HOLD_MS then TRACK_OUT_MS): one lost longer comes back as read. */
+export const ARM_HELD_S = (TRACK_HOLD_MS + TRACK_OUT_MS) / 1000;
 /** An arm within REST_NEAR_DEG of its rest (its upper arm and forearm each) is at rest, `a` 0; past REST_AWAY_DEG, 1; eased between. */
 export const REST_NEAR_DEG = 12, REST_AWAY_DEG = 30;
 /** A hand is an arm's when its wrist is within this of the pose's wrist in the picture: this share of the forearm's length there, at least HAND_MIN. */

@@ -131,7 +131,7 @@ export const mouthShareOf = (gap, widest = MOUTH_WIDEST) => remap(gap, MOUTH_SHU
  * at 7.3 to 7.9 s: the lips 0.06 to 0.08 apart, jawOpen under 0.01). The mouth is as open as the more open of the two. Shut lips' inner points
  * meet, but some rest parted: a Calibrate takes the gap at rest (up to LIP_REST_MOST) and reads shut to LIP_REST_ABOVE past it.
  */
-export const LIP_SHUT = 0.02, LIP_WIDEST = 0.15, LIP_WIDEST_MOST = 0.35, LIP_REST_MOST = 0.1, LIP_REST_ABOVE = 0.01;
+export const LIP_SHUT = 0.02, LIP_WIDEST = 0.15, LIP_WIDEST_MOST = 0.35, LIP_REST_MOST = 0.04, LIP_REST_ABOVE = 0.01;
 /** The lips' gap from Face Landmarker's points (x, y 0..1 across the picture; `aspect` its width over its height), or null. */
 export const lipGapOf = (lm, aspect = 1) => {
     if (!lm || lm.length < 153) return null;
