@@ -11,6 +11,14 @@
  *   mo          the mouth open, 0..1; aa ih ou ee oh  the five VRM vowels, 0..1
  *   bu bd       the brows raised, lowered, 0..1
  *   ha an sa re su   the five VRM moods (happy angry sad relaxed surprised), 0..1
+ * Version 2 (HANDOFF-vtuber step 5, VT-10) adds the arms and hands, per side `s` (l, r: the person's own left and right), in their chest's
+ * terms (x to their left, y up, z toward the camera; turned with their shoulders and hips, so a turn of the whole body isn't an arm's):
+ *   as          the arm seen and away from its calibrated rest, 0..1 (0: the avatar's own arm)
+ *   usx usy usz the upper arm's direction, shoulder to elbow; fsx fsy fsz the forearm's, elbow to wrist (unit)
+ *   ns          the hand seen, 0..1 (0: the avatar's own hand)
+ *   hsx hsy hsz the hand's direction, wrist to the middle finger's knuckle; psx psy psz the palm's facing, out of the palm (unit)
+ *   cs0 .. cs4  each finger curled, thumb to little finger, 0..1
+ * A frame with neither arm nor hand seen leaves them out and is sent as version 1, so an overlay from before reads it as it always did.
  * Nothing else: no text, no names, no URLs, no moves. obs-browser hands the page `{}` for anything that isn't an object, and its JSON keeps
  * no arrays of numbers, so the frame has none.
  *
@@ -20,8 +28,17 @@
 
 /** The window event a tracked frame comes in on (obs-browser's emit_event `event_name`). */
 export const TRACK_EVENT = 'lbcbot-avatar-track';
-/** The frame's version: a frame of another is ignored. */
-export const TRACK_V = 1;
+/** The frame's version with arms and hands (one with neither is sent as 1, a face's alone): a frame of any other is ignored. */
+export const TRACK_V = 2;
+const VERSIONS = [1, 2];
+/** The arm and hand keys of one side (`s`: 'l' or 'r', the person's own), and the sides. */
+export const ARM_SIDES = Object.freeze(['l', 'r']);
+const VEC = (k) => [`${k}x`, `${k}y`, `${k}z`];
+export const armKeysOf = (s) => [`a${s}`, ...VEC(`u${s}`), ...VEC(`f${s}`), `n${s}`, ...VEC(`h${s}`), ...VEC(`p${s}`), `c${s}0`, `c${s}1`, `c${s}2`, `c${s}3`, `c${s}4`];
+const ARM_KEYS = {};
+for (const s of ARM_SIDES) {
+    for (const k of armKeysOf(s)) ARM_KEYS[k] = /^[an]/.test(k) || /^c/.test(k) ? [0, 1, 2] : [-1, 1, 2];
+}
 /** Each number in a frame: [least, most, decimals it's sent with]. */
 export const TRACK_KEYS = Object.freeze({
     hy: [-60, 60, 1], hp: [-45, 45, 1], hr: [-45, 45, 1],
@@ -31,6 +48,7 @@ export const TRACK_KEYS = Object.freeze({
     mo: [0, 1, 2], aa: [0, 1, 2], ih: [0, 1, 2], ou: [0, 1, 2], ee: [0, 1, 2], oh: [0, 1, 2],
     bu: [0, 1, 2], bd: [0, 1, 2],
     ha: [0, 1, 2], an: [0, 1, 2], sa: [0, 1, 2], re: [0, 1, 2], su: [0, 1, 2],
+    ...ARM_KEYS,
 });
 const KEYS = Object.keys(TRACK_KEYS);
 /** The frame's mood keys, by the VRM mood each is. */
@@ -47,6 +65,25 @@ const fitSum = (o, keys) => {
     if (s > 1) for (let i = 0; i < keys.length; i += 1) o[keys[i]] /= s;
 };
 const own = Object.prototype.hasOwnProperty; // (a frame's own numbers only: nothing read through its prototype)
+const isArmKey = (k) => own.call(ARM_KEYS, k);
+/** Each side's directions as read: unit length, and one too short to be a direction (under half: junk, or sent as 0) unseen. */
+const SIDE_VECS = ARM_SIDES.map((s) => ({ seen: [[`a${s}`, [`u${s}`, `f${s}`]], [`n${s}`, [`h${s}`, `p${s}`]]] }));
+// (Reads for its unseen flags only; a side's numbers past them are kept as they came, clamped, so a held arm keeps what it last had.)
+const unitOr = (o, k) => {
+    const x = o[`${k}x`], y = o[`${k}y`], z = o[`${k}z`], len = Math.sqrt(x * x + y * y + z * z);
+    if (len < 0.5) return false;
+    o[`${k}x`] = x / len; o[`${k}y`] = y / len; o[`${k}z`] = z / len;
+    return true;
+};
+const fitArms = (o) => {
+    for (let i = 0; i < SIDE_VECS.length; i += 1) {
+        for (const [flag, vecs] of SIDE_VECS[i].seen) {
+            let ok = true;
+            for (let j = 0; j < vecs.length; j += 1) ok = unitOr(o, vecs[j]) && ok;
+            if (!ok) o[flag] = 0;
+        }
+    }
+};
 
 /**
  * A frame read from an event's `detail` into `out` (one object, filled again each frame): each number clamped to its range, one that isn't a
@@ -54,23 +91,38 @@ const own = Object.prototype.hasOwnProperty; // (a frame's own numbers only: not
  * array, a string (never parsed), another version.
  */
 export const readTrack = (detail, out) => {
-    if (!detail || typeof detail !== 'object' || Array.isArray(detail) || !own.call(detail, 'v') || detail.v !== TRACK_V) return null;
+    if (!detail || typeof detail !== 'object' || Array.isArray(detail) || !own.call(detail, 'v') || !VERSIONS.includes(detail.v)) return null;
+    const arms = detail.v >= 2;
     for (let i = 0; i < KEYS.length; i += 1) {
-        const k = KEYS[i], n = own.call(detail, k) ? detail[k] : 0;
+        const k = KEYS[i], n = own.call(detail, k) && (arms || !isArmKey(k)) ? detail[k] : 0;
         out[k] = typeof n === 'number' && Number.isFinite(n) ? clampTo(n, TRACK_KEYS[k]) : 0;
     }
     // (As the tracker sends them: the five vowels share one mouth and the five moods one face, each set summing to 1 at most, so a frame can't
     // stack whole-face shapes the tracker never would.)
     fitSum(out, SUM_VOWELS); fitSum(out, SUM_MOODS);
+    // (A version-1 frame has no arms: every one of their numbers read as 0, unseen. A direction is a direction: unit length, or unseen.)
+    fitArms(out);
     return out;
 };
 
-/** A frame as it's sent: `v` and each number clamped and rounded to its decimals (about 250 bytes of JSON). */
+/**
+ * A frame as it's sent: `v` and each number clamped and rounded to its decimals. A side whose arm and hand are both unseen is left out, and a
+ * frame with neither side is version 1 (about 250 bytes of JSON; both arms and hands about 700).
+ */
+const SIDE_KEYS = ARM_SIDES.map(armKeysOf);
 export const packTrack = (frame) => {
-    const out = { v: TRACK_V };
+    const sides = SIDE_KEYS.filter((keys) => frame && (frame[keys[0]] > 0 || frame[keys[7]] > 0));
+    const out = { v: sides.length ? TRACK_V : 1 };
     for (const k of KEYS) {
+        if (isArmKey(k)) continue;
         const n = frame && typeof frame[k] === 'number' && Number.isFinite(frame[k]) ? clampTo(frame[k], TRACK_KEYS[k]) : 0, p = 10 ** TRACK_KEYS[k][2];
         out[k] = Math.round(n * p) / p || 0;
+    }
+    for (const keys of sides) {
+        for (const k of keys) {
+            const n = typeof frame[k] === 'number' && Number.isFinite(frame[k]) ? clampTo(frame[k], TRACK_KEYS[k]) : 0, p = 10 ** TRACK_KEYS[k][2];
+            out[k] = Math.round(n * p) / p || 0;
+        }
     }
     return out;
 };
@@ -153,5 +205,24 @@ export const layerTrack = (own, av, w, out) => {
     for (let i = 0; i < MOOD_NAMES.length; i += 1) { const k = MOOD_NAMES[i]; m[k] = (av.moods[k] || 0) * w * (1 - act) + (k === own.mood ? act : 0); }
     out.eyeX = (av.eyeX || 0) * w; out.eyeY = (av.eyeY || 0) * w;
     l.lookLeft = Math.max(0, out.eyeX); l.lookRight = Math.max(0, -out.eyeX); l.lookUp = Math.max(0, out.eyeY); l.lookDown = Math.max(0, -out.eyeY);
+    return out;
+};
+
+const vecTo = (f, k, sx, o) => { o.x = sx * f[`${k}x`]; o.y = f[`${k}y`]; o.z = f[`${k}z`]; return o; };
+const sideOut = () => ({ upper: { x: 0, y: 0, z: 0 }, fore: { x: 0, y: 0, z: 0 }, hand: { x: 0, y: 0, z: 0 }, palm: { x: 0, y: 0, z: 0 }, curl: [0, 0, 0, 0, 0] });
+/**
+ * A frame's arms and hands in the avatar's own terms, into `out` ({ l, r }: its own left and right, filled again each frame), mirrored as
+ * toAvatar mirrors the face: unless its drawing is already flipped, the person's left arm is its right, each direction's x turned over (x + to
+ * its left, y up, z its forward, toward the viewer: its chest's terms). Each side: { upper, fore, hand, palm } unit directions and
+ * curl [thumb .. little finger]; how much of each to use (the arm's and the hand's weights) is the caller's, from when each was last seen.
+ */
+export const toAvatarArms = (f, flipped, out) => {
+    const sx = flipped ? 1 : -1;
+    for (let i = 0; i < 2; i += 1) {
+        const from = ARM_SIDES[i], to = flipped ? from : ARM_SIDES[1 - i];
+        const o = out[to] || (out[to] = sideOut());
+        vecTo(f, `u${from}`, sx, o.upper); vecTo(f, `f${from}`, sx, o.fore); vecTo(f, `h${from}`, sx, o.hand); vecTo(f, `p${from}`, sx, o.palm);
+        for (let c = 0; c < 5; c += 1) o.curl[c] = f[`c${from}${c}`];
+    }
     return out;
 };

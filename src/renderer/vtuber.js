@@ -8,6 +8,10 @@
  *
  * <p>Nothing runs until Start, and Stop lets it all go (the camera, the tracker and its memory). The camera never leaves this page:
  * only the frame's numbers go to main, and main sends them only to OBS.
+ *
+ * <p>The arms and hands (VT-10): "Arms" adds MediaPipe's Pose Landmarker and "Hands" its Hand Landmarker on the same frames, each read from
+ * the app's files as the face's model is. Switched while it runs, a new tracker is made with them beside the one running, which carries on
+ * until the new one takes over (the camera isn't stopped).
  */
 import { makeFaceTracker } from '../shared/tracker/faceTracker.js';
 
@@ -17,6 +21,12 @@ const $ = (id) => document.getElementById(id);
 const VISION = '../../node_modules/@mediapipe/tasks-vision/vision_bundle.mjs';
 const WASM = new URL('../../node_modules/@mediapipe/tasks-vision/wasm', location.href).href;
 const MODEL = '../assets/vtuber/face_landmarker.task';
+/**
+ * Pose Landmarker lite: full read the same people's arms no better and costs more a frame, most on the CPU (the web app's
+ * tools/tracker-arms-check.js measures both).
+ */
+const POSE_MODEL = '../assets/vtuber/pose_landmarker_lite.task';
+const HAND_MODEL = '../assets/vtuber/hand_landmarker.task';
 /** No face this long and the page says so (a blink or a hand across the face isn't a lost face). */
 const LOST_MS = 500;
 const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
@@ -42,6 +52,14 @@ const state = {
     reader: null,
     tracker: null,
     contours: null,
+    /** Pose's lines from the shoulders to the hips (no face, no legs) and a hand's, for the preview. */
+    poseLines: [],
+    armLines: [],
+    handLines: [],
+    /** How many of each the preview's last picture drew (for the checks). */
+    drawn: null,
+    /** Which tracker swap this is (an Arms or Hands switch while it runs): an older one still loading lets go. */
+    swap: 0,
     delegate: '',
     lastFaceAt: -Infinity,
     face: false,
@@ -60,14 +78,23 @@ const readBytes = (url) => new Promise((resolve, reject) => {
     x.send();
 });
 
+/** What the tracker reads besides the face, from the settings: the arms (Pose), and the hands with them. */
+const trackOptions = () => {
+    const s = state.settings || {};
+    return { moods: s.smile ? 'smile' : 'none', arms: s.arms !== false, hands: s.arms !== false && !!s.hands };
+};
+
 /** The tracker, on the GPU where it can run there, else the CPU (as VSeeFace and VTube Studio fall back). */
-async function makeTracker(moods) {
+async function makeTracker({ moods, arms, hands }) {
     const vision = await import(VISION);
-    const model = await readBytes(MODEL);
+    const [model, pose, hand] = await Promise.all([readBytes(MODEL), arms ? readBytes(POSE_MODEL) : null, hands ? readBytes(HAND_MODEL) : null]);
     state.contours = vision.FaceLandmarker.FACE_LANDMARKS_CONTOURS || [];
+    state.poseLines = ((vision.PoseLandmarker && vision.PoseLandmarker.POSE_CONNECTIONS) || []).filter((c) => c.start >= 11 && c.end >= 11 && c.start <= 24 && c.end <= 24);
+    state.armLines = state.poseLines.filter((c) => c.start <= 16 || c.start >= 23).filter((c) => c.end <= 16 || c.end >= 23);
+    state.handLines = (vision.HandLandmarker && vision.HandLandmarker.HAND_CONNECTIONS) || [];
     for (const delegate of ['GPU', 'CPU']) {
         try {
-            const t = await makeFaceTracker({ vision, wasm: WASM, model, delegate, moods });
+            const t = await makeFaceTracker({ vision, wasm: WASM, model, delegate, moods, pose, hands: hand });
             state.delegate = delegate;
             return t;
         } catch (e) {
@@ -137,8 +164,9 @@ async function start() {
     if (run !== state.run) { stopStream(stream); return; }
     state.opening = stream;
     let tracker;
+    const reads = JSON.stringify(trackOptions());
     try {
-        tracker = await makeTracker(state.settings && state.settings.smile ? 'smile' : 'none');
+        tracker = await makeTracker(JSON.parse(reads));
     } catch (e) {
         stopStream(stream);
         fail(run, { why: "The face reader didn't start." });
@@ -151,6 +179,8 @@ async function start() {
     state.phase = 'on';
     useStream(stream);
     listCameras();
+    // (Arms or Hands switched while it started: the tracker with them takes over now.)
+    if (JSON.stringify(trackOptions()) !== reads) retrack();
 }
 
 /** Read frames from this camera (the last one, if any, let go). */
@@ -233,7 +263,7 @@ async function pump(run, reader) {
                 state.stats.lat.push(performance.now() - inHand);
                 if (state.stats.lat.length > 300) state.stats.lat.shift();
             }
-            if (onScreen()) draw(vf, points);
+            if (onScreen()) draw(vf, points, state.tracker.pose, state.tracker.hands);
             const face = now - state.lastFaceAt < LOST_MS;
             if (face !== state.face) { state.face = face; paint(); }
             fails = 0;
@@ -247,24 +277,50 @@ async function pump(run, reader) {
     }
 }
 
-/** The camera's picture with the face's outlines on it (mirrored by the page's CSS, as a mirror is). */
-function draw(vf, points) {
+/** Lines between points (x, y 0..1 across the picture) on `ctx`, each pair `lines`' { start, end }; with `seen`, only where both are seen at
+ *  least that well (a pose's points say; a face's and a hand's carry a visibility of 0 that means nothing). */
+function strokeLines(ctx, points, lines, w, h, seen = 0) {
+    let n = 0;
+    for (const c of lines) {
+        const a = points[c.start], b = points[c.end];
+        if (!a || !b || (seen && !(a.visibility >= seen && b.visibility >= seen))) continue;
+        ctx.moveTo(a.x * w, a.y * h);
+        ctx.lineTo(b.x * w, b.y * h);
+        n += 1;
+    }
+    return n;
+}
+
+/** The camera's picture with the face's outlines, the arms and the hands on it (mirrored by the page's CSS, as a mirror is). */
+function draw(vf, points, pose, hands) {
     const pic = $('vt-pic');
     const w = vf.displayWidth, h = vf.displayHeight;
     if (pic.width !== w || pic.height !== h) { pic.width = w; pic.height = h; }
     const ctx = pic.getContext('2d');
     ctx.drawImage(vf, 0, 0, w, h);
-    if (!points) return;
-    ctx.lineWidth = Math.max(1.5, w / 360);
+    const line = Math.max(1.5, w / 360);
+    ctx.lineCap = 'round';
     ctx.strokeStyle = 'rgba(25, 195, 214, 0.9)';
-    ctx.beginPath();
-    for (const c of state.contours) {
-        const a = points[c.start], b = points[c.end];
-        if (!a || !b) continue;
-        ctx.moveTo(a.x * w, a.y * h);
-        ctx.lineTo(b.x * w, b.y * h);
+    const drawn = (state.drawn = { face: 0, pose: 0, hands: 0 });
+    if (points) {
+        ctx.lineWidth = line;
+        ctx.beginPath();
+        drawn.face = strokeLines(ctx, points, state.contours, w, h);
+        ctx.stroke();
     }
-    ctx.stroke();
+    if (pose) {
+        ctx.lineWidth = line * 2;
+        ctx.beginPath();
+        // (Pose's own wrist-to-fingers lines only while the hands' aren't drawn: the two at one hand would be a tangle.)
+        drawn.pose = strokeLines(ctx, pose, hands && hands.length ? state.armLines : state.poseLines, w, h, 0.5);
+        ctx.stroke();
+    }
+    if (hands) {
+        ctx.lineWidth = line;
+        ctx.beginPath();
+        for (const hand of hands) drawn.hands += strokeLines(ctx, hand, state.handLines, w, h);
+        ctx.stroke();
+    }
 }
 
 /* ---- Calibrate, moods, shortcuts -------------------------------------------------------------------------------------------------- */
@@ -274,6 +330,29 @@ const flash = (node) => {
     clearTimeout(node.flashTimer);
     node.flashTimer = setTimeout(() => node.classList.remove('is-ok'), FLASH_MS);
 };
+
+/** Arms or Hands switched: saved, and while it runs a tracker with them takes over from the running one once it's loaded. */
+async function setReads(patch) {
+    state.settings = await api.update(patch);
+    paint();
+    retrack();
+}
+
+async function retrack() {
+    if (state.phase !== 'on') return;
+    const run = state.run, swap = ++state.swap;
+    let t;
+    try {
+        t = await makeTracker(trackOptions());
+    } catch {
+        return; // (the one running carries on)
+    }
+    if (run !== state.run || swap !== state.swap || state.phase !== 'on') { t.close(); return; }
+    if (state.settings && state.settings.calibration) t.setCalibration(state.settings.calibration);
+    const old = state.tracker;
+    state.tracker = t;
+    if (old) { try { old.close(); } catch { /* closed */ } }
+}
 
 async function calibrate() {
     const c = state.tracker && state.tracker.calibrate();
@@ -444,6 +523,12 @@ function paint() {
         chip.title = taken ? 'Another app already uses this shortcut. Click to change it' : 'Click to change the shortcut';
     });
     $('vt-smile').checked = !!(state.settings && state.settings.smile);
+    // Arms and Hands: the hands only with the arms (they're matched to them); Hands keeps its place while it can't be on.
+    const arms = !(state.settings && state.settings.arms === false);
+    $('vt-arms').checked = arms;
+    $('vt-hands').checked = arms && !!(state.settings && state.settings.hands);
+    $('vt-hands-switch').classList.toggle('is-away', !arms);
+    $('vt-hands').disabled = !arms;
 }
 
 /* ---- Wiring ------------------------------------------------------------------------------------------------------------------------ */
@@ -477,6 +562,8 @@ function wire() {
         if (run !== state.run || pick !== state.pick) { stopStream(stream); return; }
         useStream(stream);
     });
+    $('vt-arms').addEventListener('change', (e) => setReads({ arms: e.target.checked }));
+    $('vt-hands').addEventListener('change', (e) => setReads({ hands: e.target.checked }));
     $('vt-smile').addEventListener('change', async (e) => {
         const smile = e.target.checked;
         if (state.tracker) state.tracker.setMoods(smile ? 'smile' : 'none');
@@ -504,6 +591,7 @@ window.vtuberStats = () => {
     return {
         phase: state.phase, face: state.face, delegate: state.delegate, frames: state.stats.frames, faces: state.stats.faces, sent: state.stats.sent,
         frameToSentMs: { median: at(0.5), p95: at(0.95) }, landmarker: state.tracker ? state.tracker.timing() : null,
+        reads: trackOptions(), seen: state.tracker && state.tracker.armsSeen ? state.tracker.armsSeen() : null, drawn: state.drawn,
     };
 };
 

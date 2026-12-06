@@ -1544,6 +1544,9 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .vt-bar select { flex: 1 1 auto; min-width: 0; height: 29px; }
 .vt-bar select[hidden] { display: none; }
 .vt-bar__cam { flex: 1 1 auto; min-width: 0; padding-left: 2px; overflow: hidden; color: var(--muted); font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
+.vt-bar .vt-bar__switch { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 7px; height: 29px; padding: 0 4px; color: var(--muted); font-size: 13px; white-space: nowrap; cursor: pointer; }
+.vt-bar__switch:hover { color: var(--ink); }
+.vt-bar__switch.is-away { visibility: hidden; }
 .vt-bar__cal { margin-left: 0; }
 /* Calibrate keeps its place while there's no face to calibrate on: nothing beside it moves when one comes into view. */
 .vt-bar__cal.is-away { visibility: hidden; }

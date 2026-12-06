@@ -9,7 +9,7 @@ const { EventEmitter } = require('node:events');
 const { ObsBridge } = require('../src/main/obs');
 const {
     Vtuber, ShownWatch, makeMoods, makeRate, cleanSettings, validHotkey, overlayIdOf, followingOf, DEFAULT_HOTKEYS, SHOWN_EVENTS, MOOD_KEY,
-    WALK_MAX_WAIT_MS,
+    WALK_MAX_WAIT_MS, ARMS_DEFAULT, HANDS_DEFAULT,
 } = require('../src/main/vtuber');
 
 const urlOf = (overlayId, host = 'https://lbcbot.com') => `${host}/component-view?isComponentView=true&componentType=OVERLAY&data=${
@@ -156,7 +156,7 @@ test('a frame is untrusted numbers: each clamped, anything else dropped, a non-f
     assert.equal(sent.url, undefined);
     assert.equal(sent.nested, undefined);
     assert.ok(Object.values(sent).every((n) => typeof n === 'number' && Number.isFinite(n)));
-    for (const bad of [null, 'v=1', [1, 2], { v: 2, hy: 1 }, 42]) assert.equal(v.frame(bad), 'bad');
+    for (const bad of [null, 'v=1', [1, 2], { v: 3, hy: 1 }, { v: '2', hy: 1 }, 42]) assert.equal(v.frame(bad), 'bad');
     assert.equal(vendorCalls(client).length, 1);
 });
 
@@ -366,7 +366,52 @@ test("the page's other settings: the camera, each hotkey (a bad one keeps the de
     assert.equal(s.smile, false);
     assert.equal(s.hotkeys.happy, 'Alt+H', 'kept from before');
     assert.deepEqual(cleanSettings(stored(), null).hotkeys, s.hotkeys);
-    assert.deepEqual(cleanSettings(undefined, null), { cameraId: '', calibration: null, hotkeys: { ...DEFAULT_HOTKEYS }, smile: false });
+    assert.deepEqual(cleanSettings(undefined, null), { cameraId: '', calibration: null, hotkeys: { ...DEFAULT_HOTKEYS }, smile: false, arms: ARMS_DEFAULT, hands: HANDS_DEFAULT });
+});
+
+test('the Arms and Hands switches: saved when true or false, anything else leaves them; the arms on and the hands off at first', async () => {
+    const { v } = setup();
+    let s = await v.settings();
+    assert.equal(ARMS_DEFAULT, true);
+    assert.equal(HANDS_DEFAULT, false, 'Hands cost more than the face and the arms together (tools/vtuber-check.js): off until switched on');
+    assert.deepEqual([s.arms, s.hands], [true, false]);
+    s = await v.update({ arms: false, hands: true });
+    assert.deepEqual([s.arms, s.hands], [false, true]);
+    s = await v.update({ arms: 'yes', hands: 1, smile: true });
+    assert.deepEqual([s.arms, s.hands, s.smile], [false, true, true], 'a non-boolean changes nothing');
+    assert.deepEqual(await v.settings(), s);
+    assert.deepEqual([cleanSettings({ arms: 'no', hands: null }, null).arms, cleanSettings({ hands: 'on' }, null).hands], [ARMS_DEFAULT, HANDS_DEFAULT]);
+});
+
+test("a Calibrate's arms' rest: kept beside the face's, checked by armFrame; junk arms dropped and the face's kept", async () => {
+    const { v } = setup();
+    const { frame, arms } = await v.ready();
+    const cal = frame.calibrationOf({ jawOpen: 0.05 }, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -45, 1]);
+    const rest = { v: 1, l: { u: [0, -2, 0.5], f: [0, 0, 3] }, r: { u: ['x', 0, 0], f: [0, 1, 0] }, extra: 'x' };
+    const saved = await v.update({ calibration: { ...cal, arms: rest } });
+    assert.deepEqual(saved.calibration.arms, arms.readArmCalibration(rest));
+    assert.equal(saved.calibration.arms.r, null);
+    assert.equal(saved.calibration.arms.extra, undefined);
+    assert.ok(Math.abs(Math.hypot(...saved.calibration.arms.l.f) - 1) < 1e-9, 'directions made unit');
+    assert.deepEqual((await v.settings()).calibration.arms, saved.calibration.arms);
+    const junk = await v.update({ calibration: { ...cal, arms: { v: 9 } } });
+    assert.deepEqual(junk.calibration, frame.readCalibration(cal));
+    assert.equal(junk.calibration.arms, undefined);
+    assert.equal((await v.update({ calibration: { arms: rest } })).calibration, null, 'arms alone are no Calibrate');
+});
+
+test('a frame with arms and hands (version 2) goes to OBS as numbers only: directions made unit, curls clamped, a side not seen left out', async () => {
+    const { v, client, flush } = setup();
+    await v.start();
+    await flush();
+    const ARMS = { ...FACE, v: 2, al: 1, ulx: 0, uly: -2, ulz: 0, flx: 0, fly: 5, flz: 0, nl: 1, hlx: 0, hly: 1, hlz: 0, plx: 0, ply: 0, plz: 1,
+        cl0: 0.2, cl1: 9, cl2: 1, cl3: 1, cl4: -1, ar: 0, urx: 'x', url: 'https://evil' };
+    assert.equal(v.frame(ARMS), 'sent');
+    const sent = vendorCalls(client)[0].requestData.event_data;
+    assert.deepEqual([sent.v, sent.al, sent.uly, sent.fly, sent.nl, sent.plz, sent.cl1, sent.cl4, sent.hy], [2, 1, -1, 1, 1, 1, 1, 0, 12.3]);
+    assert.ok(!('ar' in sent) && !('urx' in sent) && !('url' in sent));
+    assert.ok(Object.values(sent).every((n) => typeof n === 'number' && Number.isFinite(n)));
+    assert.ok(JSON.stringify(sent).length < 700, `${JSON.stringify(sent).length} bytes`);
 });
 
 test('the rate: hz on average, burst at once', () => {
@@ -377,7 +422,7 @@ test('the rate: hz on average, burst at once', () => {
     assert.ok(r.take() && !r.take());
 });
 
-test("src/shared is the web app's tracker as SOURCE.json says (tools/sync-tracker.sh), and the model is the one NOTICE names", () => {
+test("src/shared is the web app's tracker as SOURCE.json says (tools/sync-tracker.sh), and each model is the one NOTICE names", () => {
     const dir = path.join(__dirname, '..', 'src', 'shared');
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'SOURCE.json'), 'utf8'));
     assert.match(manifest.commit, /^[0-9a-f]{40}$/);
@@ -385,9 +430,15 @@ test("src/shared is the web app's tracker as SOURCE.json says (tools/sync-tracke
         const got = crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, file))).digest('hex');
         assert.equal(got, sha256, `${file} differs from the web app's at ${manifest.commit.slice(0, 8)}: change it there, then sync`);
     }
-    const model = fs.readFileSync(path.join(__dirname, '..', 'src', 'assets', 'vtuber', 'face_landmarker.task'));
+    // Each model the page reads (the face; since VT-10 Pose lite and Hands) is shipped, and named with its sha256 in NOTICE.
     const notice = fs.readFileSync(path.join(__dirname, '..', 'src', 'assets', 'vtuber', 'NOTICE'), 'utf8');
-    assert.ok(notice.includes(crypto.createHash('sha256').update(model).digest('hex')));
+    const page = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'vtuber.js'), 'utf8');
+    const models = [...page.matchAll(/'\.\.\/assets\/vtuber\/([\w.]+\.task)'/g)].map((m) => m[1]);
+    assert.deepEqual(models.sort(), ['face_landmarker.task', 'hand_landmarker.task', 'pose_landmarker_lite.task']);
+    for (const name of models) {
+        const model = fs.readFileSync(path.join(__dirname, '..', 'src', 'assets', 'vtuber', name));
+        assert.ok(notice.includes(crypto.createHash('sha256').update(model).digest('hex')), `${name}'s sha256 in NOTICE`);
+    }
     const pkg = require('../package.json');
     assert.equal(pkg.dependencies['@mediapipe/tasks-vision'], '1.2.3', 'pinned exactly: its wasm is shipped as it is');
 });

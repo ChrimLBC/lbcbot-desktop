@@ -1,10 +1,18 @@
-face_landmarker.task
+face_landmarker.task, pose_landmarker_lite.task, hand_landmarker.task
 
 MediaPipe Face Landmarker model (float16, version 1), from Google's MediaPipe:
 https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
 sha256 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
 
-Copyright 2023 The MediaPipe Authors.
+MediaPipe Pose Landmarker model, lite (float16, version 1), for the arms (VT-10):
+https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
+sha256 59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a
+
+MediaPipe Hand Landmarker model (float16, version 1), for the hands and fingers (VT-10):
+https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+sha256 fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1
+
+Copyright 2023 The MediaPipe Authors (each of the three).
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.
 You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS,

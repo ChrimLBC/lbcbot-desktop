@@ -21,8 +21,18 @@
  *   t.calibrate()         the face now taken as neutral, returned to save (JSON), or null with no face in view; t.setCalibration(saved) uses a saved one
  *   t.timing()            { frames, medianMs, p95Ms }: the Landmarker's time per frame, the last 300
  *   t.close()
+ *
+ * <p>The arms and hands (VT-10), each optional: `pose` (pose_landmarker_lite.task's or _full's URL or bytes) runs MediaPipe's Pose Landmarker on
+ * the same frame, and `hands` (hand_landmarker.task's) its Hand Landmarker, two hands, matched to the pose's arms (so only with `pose`); read()'s
+ * frame then carries each side seen (util/tracker/armFrame, trackFrame's version 2). `delegate` is the face's; `poseDelegate`/`handsDelegate`
+ * each model's own (the face's unless given).
+ *   t.pose                Pose's 33 points of the last frame (x, y 0..1, visibility), or null: for a preview; t.hands  each hand's 21, or null
+ *   t.armsSeen()          { arms: { l, r }, hands: { l, r } }: which sides the last frame saw (hands: the index into t.hands, or -1)
+ *   t.calibrate()         also takes the arms' rest (its `arms`); t.timing() also { pose, hands, total }, each model's time
  */
 import { makeFaceFrames } from './faceFrame.js';
+import { makeArmFrames } from './armFrame.js';
+import { packTrack } from '../avatar/trackFrame.js';
 
 /** The Landmarker's options: one face, its blendshapes and its head's matrix, on a video's frames. */
 export const landmarkerOptions = (model, delegate = 'GPU') => ({
@@ -37,19 +47,43 @@ export const landmarkerOptions = (model, delegate = 'GPU') => ({
     outputFacialTransformationMatrixes: true,
 });
 
-const RING = 300;
+/** Pose Landmarker's options: one person, no mask, on a video's frames. */
+export const poseOptions = (model, delegate = 'GPU') => ({ baseOptions: landmarkerOptions(model, delegate).baseOptions, runningMode: 'VIDEO', numPoses: 1, outputSegmentationMasks: false });
+/** Hand Landmarker's options: two hands, on a video's frames. */
+export const handOptions = (model, delegate = 'GPU') => ({ baseOptions: landmarkerOptions(model, delegate).baseOptions, runningMode: 'VIDEO', numHands: 2 });
 
-export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', filter = true, moods = 'none' }) => {
+const RING = 300;
+/** A ring of a model's times per frame: { add(ms), stats() → { frames, medianMs, p95Ms } }. */
+const timesRing = () => {
+    const times = new Float64Array(RING);
+    let n = 0;
+    return {
+        add(ms) { times[n % RING] = ms; n += 1; },
+        stats() {
+            const k = Math.min(n, RING), list = Array.from(times.subarray(0, k)).sort((a, b) => a - b);
+            const at = (q) => (k ? list[Math.min(k - 1, Math.floor(q * k))] : 0);
+            return { frames: n, medianMs: Math.round(at(0.5) * 10) / 10, p95Ms: Math.round(at(0.95) * 10) / 10 };
+        },
+    };
+};
+
+export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', filter = true, moods = 'none', pose: poseModel = null, hands: handModel = null,
+    poseDelegate = delegate, handsDelegate = delegate }) => {
     const fileset = await vision.FilesetResolver.forVisionTasks(wasm);
     const landmarker = await vision.FaceLandmarker.createFromOptions(fileset, landmarkerOptions(model, delegate));
-    const frames = makeFaceFrames({ filter, moods });
-    const shapes = {}, times = new Float64Array(RING);
-    let lastVideoTime = -1, lastAt = -1, n = 0, matrix = null, face = false, closed = false, frameBase = 0, landmarks = null;
+    const poser = poseModel ? await vision.PoseLandmarker.createFromOptions(fileset, poseOptions(poseModel, poseDelegate)) : null;
+    const hander = poser && handModel ? await vision.HandLandmarker.createFromOptions(fileset, handOptions(handModel, handsDelegate)) : null;
+    const frames = makeFaceFrames({ filter, moods }), arms = poser ? makeArmFrames({ filter }) : null, armOut = {};
+    const shapes = {}, faceT = timesRing(), poseT = timesRing(), handT = timesRing(), allT = timesRing();
+    let lastVideoTime = -1, lastAt = -1, matrix = null, face = false, closed = false, frameBase = 0, landmarks = null, poseR = null, handR = null, aspect = 1;
     const t = {
         get face() { return face; },
         /** The last face read, as MediaPipe gave it: { shapes (name → score), matrix (16, column-major) }, or null. */
         get raw() { return matrix ? { shapes: { ...shapes }, matrix: matrix.slice() } : null; },
         get landmarks() { return face ? landmarks : null; },
+        get pose() { return (poseR && poseR.landmarks && poseR.landmarks[0]) || null; },
+        get hands() { return handR && handR.landmarks && handR.landmarks.length ? handR.landmarks : null; },
+        armsSeen() { return arms ? arms.seen() : { arms: { l: false, r: false }, hands: { l: -1, r: -1 } }; },
         read(video, nowMs) {
             // (A VideoFrame has its own capture time, in µs, and is always whole: it's the clock too, so frames read in a burst are as far apart
             // as they were taken; a <video>, its currentTime and readyState, on the page's clock.)
@@ -57,44 +91,63 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
             const frameTime = isFrame ? video.timestamp : video && video.currentTime;
             if (closed || !video || ('readyState' in video && video.readyState < 2) || frameTime === lastVideoTime) return null;
             lastVideoTime = frameTime;
+            // (A camera's frames are timed from the computer's start: up more than 24.8 days, that's past the 2^31 ms Pose and Hand Landmarker
+            // take (each frame then the same clamped time, and an error). The clock starts at the first frame instead.)
+            if (isFrame && nowMs == null && lastAt < 0) frameBase = 1 - video.timestamp / 1000;
             let now = nowMs != null ? nowMs : isFrame ? video.timestamp / 1000 + frameBase : performance.now();
             if (isFrame && nowMs == null && now <= lastAt) {
                 // (A camera opened again counts its time from its own start: the clock carries on a frame after the last, and the filters start
                 // again, as for a face lost.)
                 frameBase = lastAt + 33 - video.timestamp / 1000;
                 now = lastAt + 33;
-                if (face) frames.lost();
+                if (face) { frames.lost(); if (arms) arms.lost(); }
             }
             // (Its timestamps only go forward: MediaPipe's video mode tracks from one frame to the next.)
             const at = now > lastAt ? now : lastAt + 1;
             lastAt = at;
             const t0 = performance.now();
             const r = landmarker.detectForVideo(video, at);
-            times[n % RING] = performance.now() - t0;
-            n += 1;
+            const t1 = performance.now();
+            faceT.add(t1 - t0);
+            if (poser) {
+                poseR = poser.detectForVideo(video, at);
+                const t2 = performance.now();
+                poseT.add(t2 - t1);
+                if (hander) { handR = hander.detectForVideo(video, at); handT.add(performance.now() - t2); }
+                const w = isFrame ? video.displayWidth || video.codedWidth : video.videoWidth, h = isFrame ? video.displayHeight || video.codedHeight : video.videoHeight;
+                aspect = w > 0 && h > 0 ? w / h : 1;
+            }
+            allT.add(performance.now() - t0);
             const cats = r && r.faceBlendshapes && r.faceBlendshapes[0] && r.faceBlendshapes[0].categories;
             const m = r && r.facialTransformationMatrixes && r.facialTransformationMatrixes[0];
             landmarks = (r && r.faceLandmarks && r.faceLandmarks[0]) || null;
             if (!cats || !m || !m.data) {
                 // (No face: nothing sent, and the filters start again where the face is when it's back. The overlay holds, then eases to its idle.)
-                if (face) frames.lost();
+                if (face) { frames.lost(); if (arms) arms.lost(); }
                 face = false;
                 return null;
             }
             face = true;
             for (let i = 0; i < cats.length; i += 1) shapes[cats[i].categoryName] = cats[i].score;
             matrix = Array.from(m.data);
-            return frames.frame(shapes, matrix, at / 1000);
+            const sent = frames.frame(shapes, matrix, at / 1000);
+            // (The arms ride on a face's frame: with no face nothing is sent, the arms with it. A side unseen is left out by packTrack.)
+            return arms ? packTrack(Object.assign(sent, arms.frame(poseR, handR, at / 1000, aspect, armOut))) : sent;
         },
-        calibrate() { return face && matrix ? frames.calibrate(shapes, matrix) : null; },
-        setCalibration(saved) { return frames.setCalibration(saved); },
+        calibrate() {
+            if (!face || !matrix) return null;
+            const cal = frames.calibrate(shapes, matrix);
+            return arms ? { ...cal, arms: arms.calibrate(poseR, aspect) } : cal;
+        },
+        setCalibration(saved) {
+            if (arms) arms.setCalibration(saved && saved.arms);
+            return frames.setCalibration(saved);
+        },
         setMoods(mode) { return frames.setMoods(mode); },
         timing() {
-            const k = Math.min(n, RING), list = Array.from(times.subarray(0, k)).sort((a, b) => a - b);
-            const at = (q) => (k ? list[Math.min(k - 1, Math.floor(q * k))] : 0);
-            return { frames: n, medianMs: Math.round(at(0.5) * 10) / 10, p95Ms: Math.round(at(0.95) * 10) / 10 };
+            return { ...faceT.stats(), ...(poser ? { pose: poseT.stats(), total: allT.stats() } : {}), ...(hander ? { hands: handT.stats() } : {}) };
         },
-        close() { closed = true; landmarker.close(); },
+        close() { closed = true; landmarker.close(); if (poser) poser.close(); if (hander) hander.close(); },
     };
     return t;
 };

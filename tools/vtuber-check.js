@@ -18,6 +18,13 @@
  * shown (not before, not once hidden, not in another scene); a mood's button and its shortcut set the mood; OBS lost is said. The frames OBS
  * received are written to <out>/received.json for the web app's avatar check (LBCBot-frontend tools/avatar-track-check.js, TRACK_RECEIVED),
  * which plays them to an avatar. Screenshots of each state go to <out>/*.png (946x920 at 110%, the half-screen size).
+ *
+ * The arms and hands (VT-10): run on the web app's arms reel (LBCBot-frontend tools/tracker/fixtures.sh: ~/.lbcbot/vtuber-fixtures/arms-reel.y4m,
+ * six real people waving, pointing, crossing their arms), it also proves the Arms and Hands switches (Arms on and Hands off at first, styled as
+ * the page's other switch, in the camera's row), that frames with an arm or a hand reach "OBS" as version 2 (and received.json), Hands switched on
+ * and Arms off while it runs, and Calibrate taking the arms' rest. Each reading (the face alone, with the arms, with the hands too) is measured
+ * over 300 frames: each model's time a frame, the camera-to-sent time and each process's CPU (the GPU process's among them): result.json's
+ * `reads` and COST.
  */
 
 const fs = require('fs');
@@ -286,7 +293,7 @@ function standIn() {
         const sent = obs.vendor.slice();
         const first = sent[0] && sent[0].d;
         const wellFormed = !!first && first.vendorName === 'obs-browser' && first.requestType === 'emit_event' && first.requestData.event_name === 'lbcbot-avatar-track'
-            && first.requestData.event_data.v === 1;
+            && (first.requestData.event_data.v === 1 || first.requestData.event_data.v === 2);
         const span = sent.length > 1 ? (sent[sent.length - 1].at - sent[0].at) / 1000 : 0;
         const hz = span ? (sent.length - 1) / span : 0;
         check(`shown: frames reach OBS as obs-browser's emit_event "lbcbot-avatar-track" (${sent.length} in ${span.toFixed(1)} s, ${hz.toFixed(1)} a second)`,
@@ -296,12 +303,80 @@ function standIn() {
         await until(async () => /^Sending to Avatar/.test(await obsText()), 3000);
         await shot('3-sending');
 
+        // 2b. The arms and hands (VT-10). The switches sit in the camera's row: Arms on, Hands off at first, each drawn as the page's other
+        // switch (the held smile's), the row on one line. Frames with an arm seen are version 2, with no hand while Hands is off.
+        const sw = await page.evaluate(() => {
+            const look = (el) => { const c = getComputedStyle(el); return [c.width, c.height, c.borderRadius, c.appearance, c.backgroundColor].join(' '); };
+            const arms = document.getElementById('vt-arms'), hands = document.getElementById('vt-hands'), smile = document.getElementById('vt-smile');
+            const bar = arms.closest('.vt-bar'), kids = [...bar.children].filter((k) => k.offsetParent && !k.hidden);
+            const mids = kids.map((k) => { const r = k.getBoundingClientRect(); return r.top + r.height / 2; });
+            const label = getComputedStyle(arms.closest('label'));
+            return {
+                arms: arms.checked, hands: hands.checked, handsShown: getComputedStyle(hands.closest('label')).visibility === 'visible',
+                // (The smile's switch is off here too: the same look, off.)
+                looks: [look(hands), smile.checked ? null : look(smile)], armsOn: look(arms),
+                oneLine: Math.max(...mids) - Math.min(...mids) < 2 && bar.scrollWidth <= bar.clientWidth, font: label.fontSize,
+                // (Each as wide as its word and switch: the room left goes to the camera's name.)
+                widths: [arms, hands].map((el) => Math.round(el.closest('label').getBoundingClientRect().width)),
+            };
+        });
+        const v2 = await until(() => obs.vendor.find((x) => x.d.requestData.event_data.v === 2), 20000, 100);
+        const noHand = obs.vendor.every((x) => !(x.d.requestData.event_data.nl === 1 || x.d.requestData.event_data.nr === 1));
+        const s3 = await stats();
+        // The preview draws the face's outline and the arms (a picture with both seen).
+        const drewArms = await until(async () => { const d = (await stats()).drawn; return d && d.face > 50 && d.pose > 0 && d; }, 5000, 30);
+        check(`Arms and Hands switches in the camera's row, drawn as the page's own: Arms on, Hands off at first; frames with an arm are version 2 (${
+            obs.vendor.filter((x) => x.d.requestData.event_data.v === 2).length} of ${obs.vendor.length}), none with a hand; the preview outlines the face and draws the arms`,
+        sw.arms && !sw.hands && sw.handsShown && sw.looks[0] === sw.looks[1] && sw.oneLine && sw.widths.every((x) => x < 100) && !!v2 && noHand && s3.reads.arms && !s3.reads.hands
+            && !!drewArms, { sw, reads: s3.reads, drawn: drewArms, v2: v2 && v2.d.requestData.event_data });
+        // Each reading measured over 300 frames once its tracker is in: each model's time a frame, camera to sent, each process's CPU.
+        const reads = {};
+        const measure = async (name, isIn) => {
+            const ready = await until(async () => { const l = (await stats()).landmarker; return l && isIn(l); }, 20000, 100);
+            await costOver(name, () => until(async () => { const l = (await stats()).landmarker; return l && isIn(l) && l.frames >= 300; }, 25000, 200));
+            const s = await stats();
+            reads[name] = { models: s.landmarker, frameToSentMs: s.frameToSentMs, delegate: s.delegate, cost: cost[name] };
+            return !!ready && s.landmarker.frames >= 300;
+        };
+        const armsIn = await measure('face + arms', (l) => !!l.pose && !l.hands);
+        // Hands switched on while it runs: a tracker with them takes over; frames then carry a hand when one is seen (its fingers' curls).
+        const nHands = obs.vendor.length;
+        await page.click('#vt-hands');
+        const handsIn = await measure('face + arms + hands', (l) => !!l.pose && !!l.hands);
+        const withHand = obs.vendor.slice(nHands).filter((x) => x.d.requestData.event_data.nl === 1 || x.d.requestData.event_data.nr === 1);
+        // (A picture with both arms and a hand, the hand's 21 lines drawn on it.)
+        const drewHand = await until(async () => {
+            const s = await stats();
+            return s.seen && (s.seen.hands.l >= 0 || s.seen.hands.r >= 0) && s.seen.arms.l && s.seen.arms.r && s.drawn && s.drawn.hands >= 20 && s.drawn.face > 50 && s.drawn;
+        }, 20000, 30);
+        if (drewHand) await shot('3b-hands');
+        const savedHands = settingsNow().vtuber;
+        check(`Hands switched on while it runs: saved, and frames carry a hand with its fingers (${withHand.length} of ${obs.vendor.length - nHands}); the preview draws the hand`,
+            handsIn && armsIn && withHand.length > 10 && savedHands.hands === true && 'cl1' in (withHand[0] || { d: { requestData: { event_data: {} } } }).d.requestData.event_data
+            && !!drewHand, { saved: { arms: savedHands.arms, hands: savedHands.hands }, drawn: drewHand });
+        // Arms off: Hands goes with them (kept where it is, so nothing moves), only the face is read and every frame is version 1 again.
+        await page.click('#vt-arms');
+        const faceIn = await measure('face only', (l) => !l.pose && !l.hands);
+        const tail = obs.vendor.slice(-60);
+        const away = await page.evaluate(() => ({ hands: getComputedStyle(document.getElementById('vt-hands-switch')).visibility, disabled: document.getElementById('vt-hands').disabled }));
+        const drewFace = await until(async () => { const d = (await stats()).drawn; return d && d.face > 50 && d; }, 5000, 30);
+        await shot('3c-face-only');
+        check(`Arms off: only the face read, every frame version 1 again (the last ${tail.length}); Hands hidden in its place; the preview the face's outline alone`,
+            faceIn && tail.length > 30 && tail.every((x) => x.d.requestData.event_data.v === 1) && away.hands === 'hidden' && away.disabled && settingsNow().vtuber.arms === false
+            && !!drewFace && drewFace.pose === 0 && drewFace.hands === 0, { ...away, drawn: drewFace });
+        // Back as at first (Arms on, Hands off), as the rest of the run expects.
+        await page.click('#vt-arms');
+        await until(async () => page.evaluate(() => !document.getElementById('vt-hands').disabled), 3000);
+        await page.click('#vt-hands');
+        await until(async () => { const l = (await stats()).landmarker; return l && l.pose && !l.hands; }, 20000, 100);
+
         // 3. Calibrate: saved, used.
         await page.click('#vt-calibrate');
         await until(async () => page.evaluate(() => document.getElementById('vt-calibrate').classList.contains('is-ok')), 2000);
         await shot('4-calibrated');
         const cal = await until(() => { const s = settingsNow(); return s.vtuber && s.vtuber.calibration; }, 3000);
-        check('Calibrate: one press, saved on this computer (v1, the head\'s rest and its eyes)', !!cal && cal.v === 1 && Array.isArray(cal.rot) && cal.rot.length === 9, cal && { v: cal.v, t: cal.t });
+        check('Calibrate: one press, saved on this computer (v1, the head\'s rest and its eyes; the arms\' rest beside it)', !!cal && cal.v === 1 && Array.isArray(cal.rot) && cal.rot.length === 9
+            && !!cal.arms && cal.arms.v === 1, cal && { v: cal.v, t: cal.t, arms: cal.arms });
 
         // 4. A mood's button, then its shortcut.
         const moodIn = async (key, ms = 3000) => until(() => {
@@ -374,6 +449,10 @@ function standIn() {
         const main = await page.evaluate(() => window.lbcbot.vtuber.get().then((g) => g.timing));
         fs.writeFileSync(path.join(OUT, 'received.json'), JSON.stringify({ v: 1, source: 'vtuber-check', camera: path.basename(CAMERA), shots: shotAt, frames: received }));
         const bytes = obs.wire.length ? obs.wire.reduce((a, b) => a + b, 0) / obs.wire.length : 0;
+        // A frame's JSON by version: the face alone, and with an arm or hand (what obs-browser hands the page).
+        const jsonBytes = (v) => { const l = received.filter((x) => x.frame.v === v).map((x) => JSON.stringify(x.frame).length).sort((a, b) => a - b); return l.length ? { n: l.length, median: l[l.length >> 1], max: l[l.length - 1] } : null; };
+        const byVersion = { v1: jsonBytes(1), v2: jsonBytes(2) };
+        check(`received.json holds the frames OBS got, those with arms (version 2: ${byVersion.v2 ? byVersion.v2.n : 0}) among them`, !!byVersion.v2 && byVersion.v2.n > 30, byVersion);
 
         // 8. Stop: the camera and the tracker let go.
         await page.click('#vt-go');
@@ -414,10 +493,11 @@ function standIn() {
             network.length === 0, network.slice(0, 3));
         const out = {
             ok: failed === 0, results, latency: { frameToSentMs: s2.frameToSentMs, landmarker: s2.landmarker, sendToObsAnswerMs: main },
-            bytesPerFrame: Math.round(bytes), framesReceived: received.length, delegate: s2.delegate, cost, asked: obs.asked,
+            bytesPerFrame: Math.round(bytes), jsonBytes: byVersion, framesReceived: received.length, delegate: s2.delegate, cost, reads, asked: obs.asked,
         };
         fs.writeFileSync(path.join(OUT, 'result.json'), JSON.stringify(out, null, 2));
-        console.log(JSON.stringify({ latency: out.latency, bytesPerFrame: out.bytesPerFrame, delegate: out.delegate, asked: out.asked }));
+        console.log(JSON.stringify({ latency: out.latency, bytesPerFrame: out.bytesPerFrame, jsonBytes: byVersion, delegate: out.delegate, asked: out.asked }));
+        console.log(`READS ${JSON.stringify(reads)}`);
         console.log(`COST ${JSON.stringify(cost)}`);
     } catch (e) {
         check(`the check ran (${String(e && e.message).split('\n')[0]})`, false);

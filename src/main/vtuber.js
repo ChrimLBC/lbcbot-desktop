@@ -54,8 +54,17 @@ const validHotkey = (accel) => {
         && mods.some((m) => !/^Shift$/.test(m));
 };
 
-/** The page's saved settings, read back (or written) checked: what isn't right is dropped. `readCalibration`: faceFrame's. */
-const cleanSettings = (raw, readCalibration) => {
+/**
+ * The arms and hands (VT-10): the arms (Pose Landmarker) on unless switched off; the hands (Hand Landmarker, two more models' time a frame
+ * on top of Pose's) off unless switched on, from what each costs a frame (tools/vtuber-check.js).
+ */
+const ARMS_DEFAULT = true, HANDS_DEFAULT = false;
+
+/**
+ * The page's saved settings, read back (or written) checked: what isn't right is dropped. `readCalibration`: faceFrame's; `readArmCalibration`:
+ * armFrame's (a Calibrate's arms' rest, kept beside the face's when it reads).
+ */
+const cleanSettings = (raw, readCalibration, readArmCalibration) => {
     const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const hotkeys = {};
     const given = r.hotkeys && typeof r.hotkeys === 'object' ? r.hotkeys : {};
@@ -63,11 +72,16 @@ const cleanSettings = (raw, readCalibration) => {
         const k = Object.prototype.hasOwnProperty.call(given, m) ? given[m] : DEFAULT_HOTKEYS[m];
         hotkeys[m] = k === '' ? '' : validHotkey(k) ? k : DEFAULT_HOTKEYS[m];
     }
+    const calibration = (r.calibration && readCalibration && readCalibration(r.calibration)) || null;
+    const arms = calibration && readArmCalibration && r.calibration.arms ? readArmCalibration(r.calibration.arms) : null;
+    if (arms) calibration.arms = arms;
     return {
         cameraId: typeof r.cameraId === 'string' && r.cameraId.length <= 256 ? r.cameraId : '',
-        calibration: (r.calibration && readCalibration && readCalibration(r.calibration)) || null,
+        calibration,
         hotkeys,
         smile: r.smile === true,
+        arms: typeof r.arms === 'boolean' ? r.arms : ARMS_DEFAULT,
+        hands: typeof r.hands === 'boolean' ? r.hands : HANDS_DEFAULT,
     };
 };
 
@@ -331,22 +345,25 @@ class Vtuber {
 
     /** The saved page settings, checked. */
     async settings() {
-        const { readCalibration } = (await this.ready()).frame;
-        return cleanSettings(this.load(), readCalibration);
+        const { frame, arms } = await this.ready();
+        return cleanSettings(this.load(), frame.readCalibration, arms && arms.readArmCalibration);
     }
 
     /** Save a change to the page's settings (the camera, a Calibrate, a hotkey, the smile): checked, merged, written. Answers what's saved. */
     async update(patch) {
-        const { readCalibration } = (await this.ready()).frame;
-        const now = cleanSettings(this.load(), readCalibration);
+        const { frame, arms } = await this.ready();
+        const readCalibration = frame.readCalibration, readArms = arms && arms.readArmCalibration;
+        const now = cleanSettings(this.load(), readCalibration, readArms);
         const p = patch && typeof patch === 'object' ? patch : {};
         const next = cleanSettings({
             ...now,
             ...(Object.prototype.hasOwnProperty.call(p, 'cameraId') ? { cameraId: p.cameraId } : {}),
             ...(Object.prototype.hasOwnProperty.call(p, 'calibration') ? { calibration: p.calibration } : {}),
             ...(Object.prototype.hasOwnProperty.call(p, 'smile') ? { smile: p.smile } : {}),
+            ...(typeof p.arms === 'boolean' ? { arms: p.arms } : {}),
+            ...(typeof p.hands === 'boolean' ? { hands: p.hands } : {}),
             hotkeys: { ...now.hotkeys, ...(p.hotkeys && typeof p.hotkeys === 'object' ? p.hotkeys : {}) },
-        }, readCalibration);
+        }, readCalibration, readArms);
         this.save(next);
         if (this.tracking && p.hotkeys) this.registerHotkeys(next.hotkeys);
         this.publish();
@@ -525,8 +542,8 @@ class Vtuber {
 /** src/shared: the web app's trackFrame and faceFrame (ES modules: tools/sync-tracker.sh copies them). */
 async function defaultImport() {
     const at = (f) => pathToFileURL(path.join(__dirname, '..', 'shared', f)).href;
-    const [track, frame] = await Promise.all([import(at('avatar/trackFrame.js')), import(at('tracker/faceFrame.js'))]);
-    return { track, frame };
+    const [track, frame, arms] = await Promise.all([import(at('avatar/trackFrame.js')), import(at('tracker/faceFrame.js')), import(at('tracker/armFrame.js'))]);
+    return { track, frame, arms };
 }
 
-module.exports = { Vtuber, ShownWatch, makeRate, makeMoods, cleanSettings, validHotkey, overlayIdOf, followingOf, MOODS, MOOD_KEY, DEFAULT_HOTKEYS, SHOWN_EVENTS, RATE_HZ, IN_FLIGHT, WALK_MAX_WAIT_MS };
+module.exports = { Vtuber, ShownWatch, makeRate, makeMoods, cleanSettings, validHotkey, ARMS_DEFAULT, HANDS_DEFAULT, overlayIdOf, followingOf, MOODS, MOOD_KEY, DEFAULT_HOTKEYS, SHOWN_EVENTS, RATE_HZ, IN_FLIGHT, WALK_MAX_WAIT_MS };
