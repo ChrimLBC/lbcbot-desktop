@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, shell, screen, session, desktopCapturer, systemPreferences, globalShortcut } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, screen, session, desktopCapturer, systemPreferences, globalShortcut, webContents } = require('electron');
 const path = require('node:path');
 const store = require('./store');
 const sites = require('./sites');
@@ -104,6 +104,11 @@ function createWindow() {
         },
     });
     mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+    // The window shows its own page and nothing else: a link or a file dropped on it never takes it (and the app's preload) elsewhere.
+    mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+    mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    // (A page that crashed has no camera: its hotkeys and OBS listeners let go, as on close. Loaded again, it starts stopped.)
+    mainWindow.webContents.on('render-process-gone', () => { if (vtuber) vtuber.stop(); });
     mainWindow.on('closed', () => {
         mainWindow = null;
         // (The page's camera went with it: its hotkeys and OBS listeners go too.)
@@ -210,6 +215,20 @@ const CAPTURE_PERMISSIONS = new Set(['media', 'audioCapture', 'videoCapture', 'd
 
 /** Matches the marker the web app appends to a presence-only call client's URL. */
 const PRESENCE_MARKER = /[?&]lbcbot=presence(?:&|$)/;
+
+/**
+ * Every webview that has ever loaded a marked URL, for good: the call's page can drop the marker from its address (history.replaceState)
+ * or ask from a frame of its own, and it's still the invisible client. Since macOS lets this app use a camera (the VTuber page), the rule
+ * above holds by the webview itself, not only by the URL a request names.
+ */
+const presenceGuests = new WeakSet();
+
+function watchPresence(guest) {
+    const mark = (url) => { if (PRESENCE_MARKER.test(String(url || ''))) presenceGuests.add(guest); };
+    mark(guest.getURL());
+    guest.on('did-start-navigation', (details, legacyUrl) => mark((details && details.url) || legacyUrl));
+    guest.on('did-navigate', (_event, url) => mark(url));
+}
 
 /** Opens System Settings directly on the Screen Recording list, rather than at its front door. */
 const SCREEN_RECORDING_PANE =
@@ -373,12 +392,14 @@ async function cameraAllowed() {
     if (process.platform !== 'darwin' && process.platform !== 'win32') return { ok: true };
     let status = 'granted';
     try { status = systemPreferences.getMediaAccessStatus('camera'); } catch { return { ok: true }; }
-    if (status === 'granted') return { ok: true };
     if (process.platform === 'darwin' && status === 'not-determined') {
         const granted = await systemPreferences.askForMediaAccess('camera').catch(() => false);
         return granted ? { ok: true } : { ok: false, blocked: 'mac' };
     }
-    return { ok: false, blocked: process.platform === 'darwin' ? 'mac' : 'win' };
+    // (Only a switch that's off says no here. Windows answers 'not-determined' or 'unknown' for a camera it would let through: the camera
+    // itself then says, and the page reads a refusal the same way.)
+    if (status === 'denied' || status === 'restricted') return { ok: false, blocked: process.platform === 'darwin' ? 'mac' : 'win' };
+    return { ok: true };
 }
 
 /** Where the system's camera switch is: fixed addresses, never one from a page. */
@@ -390,8 +411,9 @@ const CAMERA_SETTINGS = {
 function applyPermissionPolicy() {
     const s = session.fromPartition(DASHBOARD_PARTITION);
     const presenceOnly = (contents, details) => {
-        const url = (details && details.requestingUrl) || (contents && !contents.isDestroyed() && contents.getURL()) || '';
-        return PRESENCE_MARKER.test(url);
+        if (contents && presenceGuests.has(contents)) return true;
+        const urls = [details && details.requestingUrl, contents && !contents.isDestroyed() && contents.getURL()];
+        return urls.some((url) => PRESENCE_MARKER.test(String(url || '')));
     };
     s.setPermissionRequestHandler((contents, permission, callback, details) => {
         if (CAPTURE_PERMISSIONS.has(permission) && presenceOnly(contents, details)) {
@@ -408,7 +430,9 @@ function applyPermissionPolicy() {
 
     s.setDisplayMediaRequestHandler(async (request, callback) => {
         const url = (request && request.frame && request.frame.url) || '';
-        if (PRESENCE_MARKER.test(url)) {
+        let guest = null;
+        try { guest = request && request.frame ? webContents.fromFrame(request.frame) : null; } catch { guest = null; }
+        if (PRESENCE_MARKER.test(url) || (guest && presenceGuests.has(guest))) {
             log('Denied screen share: presence-only call client has no devices by design');
             callback();
             return;
@@ -774,6 +798,7 @@ async function openDashboardWindow(dashboardId) {
      * a signed-out Twitch, which reads as "the embed made me log in again" for no visible reason.
      */
     win.webContents.on('did-attach-webview', (_event, guest) => {
+        watchPresence(guest);
         adoptChildWindow(guest);
         guest.on('did-create-window', (child) => adoptChildWindow(child.webContents));
         watchBackstageSignIn(guest);
@@ -1566,10 +1591,6 @@ function registerIpc() {
         return result.ok && result.data && Array.isArray(result.data.data) ? result.data.data : [];
     });
 
-    /**
-     * One-click overlay setup: mint a scoped overlay key, build the component-view URL, and hand it straight to OBS.
-     * The URL is never shown or copied anywhere.
-     */
     /*
      * The VTuber page. Its frames are fire-and-forget (send, not invoke: 30 a second, nothing to answer), taken only from this app's own
      * window; vtuber.js checks each one. The camera itself runs in the page: here are its saved settings, Start and Stop, the moods.
@@ -1585,11 +1606,19 @@ function registerIpc() {
     ipcMain.handle('vtuber-update', async (event, patch) => (fromOwnWindow(event) ? vtuber.update(patch) : null));
     ipcMain.handle('vtuber-start', async (event) => {
         if (!fromOwnWindow(event)) return { ok: false };
+        // (A Stop while the system asks about the camera, or the window closed, and this Start lands nowhere.)
+        const gen = vtuber.gen;
         const camera = await cameraAllowed();
         if (!camera.ok) return camera;
+        if (gen !== vtuber.gen || !fromOwnWindow(event)) return { ok: false, stopped: true };
         // (Tracking goes on behind OBS, the window covered or minimized: Chromium would otherwise slow its timers.)
         mainWindow.webContents.setBackgroundThrottling(false);
-        return { ok: true, status: await vtuber.start() };
+        const status = await vtuber.start(gen);
+        if (!status.tracking) {
+            if (fromOwnWindow(event)) mainWindow.webContents.setBackgroundThrottling(true);
+            return { ok: false, stopped: true };
+        }
+        return { ok: true, status };
     });
     ipcMain.handle('vtuber-stop', async (event) => {
         if (!fromOwnWindow(event)) return null;
@@ -1598,11 +1627,16 @@ function registerIpc() {
     });
     ipcMain.handle('vtuber-refresh', async (event) => (fromOwnWindow(event) ? vtuber.refresh() : null));
     ipcMain.handle('vtuber-mood', async (event, mood) => (fromOwnWindow(event) ? vtuber.pressMood(mood) : null));
+    ipcMain.handle('vtuber-hold-keys', async (event, on) => (fromOwnWindow(event) ? vtuber.holdKeys(on === true) : null));
     ipcMain.handle('vtuber-camera-settings', async (event) => {
         const url = CAMERA_SETTINGS[process.platform];
         if (fromOwnWindow(event) && url) await shell.openExternal(url);
     });
 
+    /**
+     * One-click overlay setup: mint a scoped overlay key, build the component-view URL, and hand it straight to OBS.
+     * The URL is never shown or copied anywhere.
+     */
     ipcMain.handle('add-overlay-to-obs', async (_event, { overlayId, overlayName, sceneName, width, height }) => {
         const target = obs.first;
         if (!target || !target.connected) {

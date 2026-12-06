@@ -25,14 +25,19 @@ const { pathToFileURL } = require('url');
  */
 
 const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
-/** Each mood's key in a frame (trackFrame's TRACK_MOODS). */
+/** Each mood's key in a frame: trackFrame's TRACK_MOODS, which the tests hold this to (a sync that changes it fails them). */
 const MOOD_KEY = { happy: 'ha', angry: 'an', sad: 'sa', relaxed: 're', surprised: 'su' };
 /** Control, not Command: Command+Shift+3/4/5 are the Mac's screenshots. */
 const DEFAULT_HOTKEYS = Object.freeze({ happy: 'Control+Shift+1', angry: 'Control+Shift+2', sad: 'Control+Shift+3', relaxed: 'Control+Shift+4', surprised: 'Control+Shift+5' });
-const RATE_HZ = 30, BURST = 2, IN_FLIGHT = 3, MOOD_EASE_MS = 200, WALK_DEBOUNCE_MS = 150, REREAD_MS = 30_000;
-/** The OBS events that can change which sources are shown (obs-websocket 5's Scenes, Inputs, SceneItems and Ui, all in its default subscription). */
+const RATE_HZ = 30, BURST = 2, IN_FLIGHT = 3, MOOD_EASE_MS = 200, WALK_DEBOUNCE_MS = 150, WALK_MAX_WAIT_MS = 500, REREAD_MS = 30_000, READ_TIMEOUT_MS = 8000;
+/**
+ * The OBS events that can change which sources are shown (obs-websocket 5's Config, Scenes, Inputs, SceneItems and Ui, all in its default
+ * subscription). InputSettingsChanged counts only for a browser source a walk has read: a clock or a now-playing text changes its settings
+ * every second, and that's no reason to look again.
+ */
 const SHOWN_EVENTS = ['CurrentProgramSceneChanged', 'CurrentPreviewSceneChanged', 'StudioModeStateChanged', 'SceneItemEnableStateChanged',
-    'SceneItemCreated', 'SceneItemRemoved', 'SceneNameChanged', 'SceneRemoved', 'InputSettingsChanged', 'InputNameChanged', 'InputRemoved'];
+    'SceneItemCreated', 'SceneItemRemoved', 'SceneNameChanged', 'SceneRemoved', 'InputSettingsChanged', 'InputNameChanged', 'InputRemoved',
+    'CurrentSceneCollectionChanged'];
 
 /**
  * A hotkey a person can set: at least one of Control, Alt or Command with one key. A plain key, or Shift with one, would be taken from every
@@ -139,9 +144,13 @@ const avatarConfigOf = (w) => {
     }
 };
 
+/** A 3D body with its character picked: only that follows a face (the web app's characterShown; PNG pictures don't move with it). */
+const follows3d = (c) => c.tracked === true && c.body === '3D' && !!c.character && Number.isSafeInteger(Number(c.character.modelId))
+    && Number(c.character.modelId) > 0;
+
 /**
- * From the account's overlays (GET /users/overlay): `{ following, all }`, Sets of overlay ids: those with a shown AVATAR widget set to follow
- * the face ("Follow my face": its avatarConfig's `tracked`), and every one.
+ * From the account's overlays (GET /users/overlay): `{ following, all }`, Sets of overlay ids: those with a shown AVATAR widget whose 3D body
+ * follows the face ("Follow my face": its avatarConfig's `tracked`), and every one.
  */
 const followingOf = (overlays) => {
     const following = new Set(), all = new Set();
@@ -150,7 +159,7 @@ const followingOf = (overlays) => {
         const id = String(o.overlayId);
         all.add(id);
         const widgets = Array.isArray(o.widgets) ? o.widgets : [];
-        if (widgets.some((w) => w && w.widgetType === 'AVATAR' && w.visible !== false && avatarConfigOf(w).tracked === true)) following.add(id);
+        if (widgets.some((w) => w && w.widgetType === 'AVATAR' && w.visible !== false && follows3d(avatarConfigOf(w)))) following.add(id);
     }
     return { following, all };
 };
@@ -160,15 +169,24 @@ const followingOf = (overlays) => {
  * has a following avatar; `onChange()` is told when the list changes.
  */
 class ShownWatch {
-    constructor({ bridge, follows, onChange = () => {}, onUnknown = () => {}, onLog = () => {}, setTimer = setTimeout, clearTimer = clearTimeout, debounceMs = WALK_DEBOUNCE_MS }) {
-        Object.assign(this, { bridge, follows, onChange, onUnknown, onLog, setTimer, clearTimer, debounceMs });
+    constructor({ bridge, follows, onChange = () => {}, onUnknown = () => {}, onLog = () => {}, setTimer = setTimeout, clearTimer = clearTimeout,
+        now = Date.now, debounceMs = WALK_DEBOUNCE_MS, maxWaitMs = WALK_MAX_WAIT_MS }) {
+        Object.assign(this, { bridge, follows, onChange, onUnknown, onLog, setTimer, clearTimer, now, debounceMs, maxWaitMs });
         this.shown = [];
         /** Each browser source's overlay id (or null), by input name: read once, dropped when OBS says it changed. */
         this.overlays = new Map();
+        /** Moved on by every drop from `overlays`: a read that was in flight across one isn't kept. */
+        this.cacheGen = 0;
         this.seq = 0;
         this.timer = null;
+        this.since = 0; // when the waiting walk was first asked for
         this.listeners = null;
-        this.walking = null;
+    }
+
+    forget(inputName) {
+        this.cacheGen += 1;
+        if (inputName === undefined) this.overlays.clear();
+        else this.overlays.delete(inputName);
     }
 
     start() {
@@ -176,8 +194,11 @@ class ShownWatch {
         const obs = this.bridge.obs;
         this.listeners = SHOWN_EVENTS.map((name) => {
             const fn = (e) => {
-                if (e && (name === 'InputSettingsChanged' || name === 'InputRemoved')) this.overlays.delete(e.inputName);
-                if (e && name === 'InputNameChanged') this.overlays.delete(e.oldInputName);
+                if (name === 'InputSettingsChanged' && !(e && this.overlays.has(e.inputName))) return;
+                if (e && (name === 'InputSettingsChanged' || name === 'InputRemoved')) this.forget(e.inputName);
+                if (e && name === 'InputNameChanged') this.forget(e.oldInputName);
+                // (Another collection's sources can have the same names and other overlays.)
+                if (name === 'CurrentSceneCollectionChanged') this.forget();
                 this.schedule();
             };
             obs.on(name, fn);
@@ -192,13 +213,19 @@ class ShownWatch {
         if (this.timer) this.clearTimer(this.timer);
         this.timer = null;
         this.seq += 1; // a walk in flight lands nowhere
-        this.overlays.clear();
+        this.forget();
         this.set([]);
     }
 
+    /** One walk soon: events in a row wait for the last, but never more than `maxWaitMs` from the first (a busy OBS can't hold it off). */
     schedule() {
         if (!this.listeners) return;
-        if (this.timer) this.clearTimer(this.timer);
+        if (this.timer) {
+            if (this.now() - this.since >= this.maxWaitMs) return;
+            this.clearTimer(this.timer);
+        } else {
+            this.since = this.now();
+        }
         this.timer = this.setTimer(() => { this.timer = null; this.walk(); }, this.debounceMs);
     }
 
@@ -207,9 +234,11 @@ class ShownWatch {
 
     async overlayOf(inputName) {
         if (this.overlays.has(inputName)) return this.overlays.get(inputName);
+        const gen = this.cacheGen;
         const r = await this.bridge.obs.call('GetInputSettings', { inputName }).catch(() => null);
         const id = overlayIdOf(r && r.inputSettings && r.inputSettings.url);
-        this.overlays.set(inputName, id);
+        // (Not kept when OBS didn't answer, or the source changed while it was asked: the next walk asks again.)
+        if (r && gen === this.cacheGen) this.overlays.set(inputName, id);
         return id;
     }
 
@@ -233,8 +262,9 @@ class ShownWatch {
                 if (!name || depth > 8 || seen.has(key)) return;
                 seen.add(key);
                 const list = await obs.call(group ? 'GetGroupSceneItemList' : 'GetSceneItemList', { sceneName: name }).catch(() => null);
-                for (const item of (list && list.sceneItems) || []) {
-                    if (!item.sceneItemEnabled) continue;
+                // (A scene's items are asked about together: one round trip each, not one after another.)
+                await Promise.all(((list && list.sceneItems) || []).map(async (item) => {
+                    if (!item.sceneItemEnabled) return;
                     if (item.isGroup) await visit(item.sourceName, true, depth + 1);
                     else if (item.sourceType === 'OBS_SOURCE_TYPE_SCENE') await visit(item.sourceName, false, depth + 1);
                     else if (item.inputKind === 'browser_source') {
@@ -243,9 +273,9 @@ class ShownWatch {
                         if (follows) shown.add(item.sourceName);
                         else if (follows === undefined) unknown = true;
                     }
-                }
+                }));
             };
-            for (const s of scenes) await visit(s, false, 0);
+            await Promise.all([...scenes].map((s) => visit(s, false, 0)));
             if (seq !== this.seq) return this.shown;
             this.set([...shown].sort());
             if (unknown) this.onUnknown();
@@ -278,7 +308,11 @@ class Vtuber {
         this.known = null;
         this.lastRead = 0;
         this.watches = new Map(); // bridge -> ShownWatch
-        this.inFlight = new Map(); // bridge -> frames in flight
+        /** bridge -> { n }, the frames in flight to it: a new Map each Start and a new count each connection, so an old answer can't free a slot. */
+        this.inFlight = new Map();
+        /** Moved on by every Stop: a Start still waiting (the system's camera question, the first load) lands nowhere. */
+        this.gen = 0;
+        this.readSeq = 0;
         this.rate = makeRate({ now });
         this.moods = makeMoods({ now });
         this.registered = {}; // mood -> 'ok' | 'taken' | 'off'
@@ -319,41 +353,64 @@ class Vtuber {
         return next;
     }
 
-    async start() {
-        await this.ready();
-        if (this.tracking) return this.status;
+    /** Start, unless a Stop came after `gen` was read (index.js reads it before asking the system for the camera). */
+    async start(gen = this.gen) {
+        const { hotkeys } = await this.settings();
+        if (gen !== this.gen || this.tracking) return this.status;
         this.tracking = true;
         this.rate.reset();
         this.moods.clear();
-        this.registerHotkeys((await this.settings()).hotkeys);
+        this.registerHotkeys(hotkeys);
         this.publish();
         await this.refresh();
         return this.status;
     }
 
     stop() {
+        this.gen += 1;
         if (!this.tracking) return this.status;
         this.tracking = false;
         this.unregisterHotkeys();
         for (const w of this.watches.values()) w.stop();
         this.watches.clear();
-        this.inFlight.clear();
+        this.inFlight = new Map();
         this.moods.clear();
         this.publish();
+        return this.status;
+    }
+
+    /**
+     * While the page records a shortcut the held ones let go, so the keys reach it (a held one would toggle its mood instead), and after,
+     * they're held again.
+     */
+    async holdKeys(on) {
+        if (!on) { if (this.tracking) { this.unregisterHotkeys(); this.publish(); } return this.status; }
+        const { hotkeys } = await this.settings();
+        if (this.tracking && !this.held.length) { this.registerHotkeys(hotkeys); this.publish(); }
         return this.status;
     }
 
     /** Read which overlays follow again (Start, Refresh, or a shown source of an overlay not in the list), then look at OBS again. */
     async refresh() {
         if (!this.tracking) return this.status;
+        const seq = ++this.readSeq;
         this.lastRead = this.now();
-        const read = await Promise.resolve(this.readFollowing()).catch(() => null);
-        if (!this.tracking) return this.status;
+        // (A stalled API answers "couldn't read" after a while rather than holding the page on Starting.)
+        let timer = null;
+        const read = await Promise.race([
+            Promise.resolve().then(() => this.readFollowing()).catch(() => null),
+            new Promise((resolve) => { timer = this.setTimer(() => resolve(null), READ_TIMEOUT_MS); }),
+        ]);
+        this.clearTimer(timer);
+        // (Only the latest read counts: an older one landing late is dropped.)
+        if (!this.tracking || seq !== this.readSeq) return this.status;
         const ok = !!(read && read.following instanceof Set && read.all instanceof Set);
         this.following = ok ? read.following : new Set();
         this.known = ok ? read.all : null;
+        // (A watch made just now walks as it starts: only those from before look again.)
+        const before = [...this.watches.values()];
         this.obsChanged();
-        for (const w of this.watches.values()) w.recheck();
+        for (const w of before) w.recheck();
         return this.status;
     }
 
@@ -375,6 +432,7 @@ class Vtuber {
                 onLog: this.onLog,
                 setTimer: this.setTimer,
                 clearTimer: this.clearTimer,
+                now: this.now,
             });
             this.watches.set(bridge, w);
             w.start();
@@ -394,13 +452,12 @@ class Vtuber {
         const out = packTrack(this.moods.apply(f));
         let sent = 0;
         for (const bridge of targets) {
-            const n = this.inFlight.get(bridge) || 0;
-            if (n >= IN_FLIGHT) continue;
-            this.inFlight.set(bridge, n + 1);
+            if (!this.inFlight.has(bridge)) this.inFlight.set(bridge, { n: 0 });
+            const slot = this.inFlight.get(bridge);
+            if (slot.n >= IN_FLIGHT) continue;
+            slot.n += 1;
             const t0 = this.now();
-            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => this.note(t0), () => {}).finally(() => {
-                if (this.inFlight.has(bridge)) this.inFlight.set(bridge, Math.max(0, (this.inFlight.get(bridge) || 1) - 1));
-            });
+            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => this.note(t0), () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
             sent += 1;
         }
         this.sent += sent;
@@ -472,4 +529,4 @@ async function defaultImport() {
     return { track, frame };
 }
 
-module.exports = { Vtuber, ShownWatch, makeRate, makeMoods, cleanSettings, validHotkey, overlayIdOf, followingOf, MOODS, MOOD_KEY, DEFAULT_HOTKEYS, SHOWN_EVENTS, RATE_HZ, IN_FLIGHT };
+module.exports = { Vtuber, ShownWatch, makeRate, makeMoods, cleanSettings, validHotkey, overlayIdOf, followingOf, MOODS, MOOD_KEY, DEFAULT_HOTKEYS, SHOWN_EVENTS, RATE_HZ, IN_FLIGHT, WALK_MAX_WAIT_MS };

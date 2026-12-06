@@ -30,6 +30,11 @@
   "build": {
     "appId": "com.lbcbot.desktop",
     "productName": "LBCBot",
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false
+    },
     "files": [
       "src/**/*",
       "package.json",

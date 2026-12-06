@@ -21,6 +21,8 @@ const MODEL = '../assets/vtuber/face_landmarker.task';
 const LOST_MS = 500;
 const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
 const FLASH_MS = 1400;
+/** The face reader failing this many frames in a row (a lost GPU after a sleep) stops the page and says so, rather than "No face" forever. */
+const READ_FAILS = 30;
 
 const state = {
     settings: null,
@@ -28,6 +30,8 @@ const state = {
     platform: '',
     /** Which Start this is: a Stop, or a failed start, moves it on, and whatever the one before was still doing lets go. */
     run: 0,
+    /** Which camera pick this is: an older one still opening lets go. */
+    pick: 0,
     phase: 'off', // 'off' | 'starting' | 'on'
     why: '', // why it didn't start ('' none)
     blocked: false, // the system's camera switch is off
@@ -190,17 +194,22 @@ const onScreen = () => $('pane-vtuber').classList.contains('is-active') && docum
 const sending = () => !!(state.status && state.status.shown && state.status.shown.length);
 
 async function pump(run, reader) {
+    let fails = 0;
+    // (Ended while it's still this run's camera: unplugged, taken away or lost. Let go of on purpose, it's another run or reader by then.)
+    const ended = () => { if (run === state.run && reader === state.reader) fail(run, { why: 'The camera stopped.' }); };
     for (;;) {
         let got;
         try {
             got = await reader.read();
         } catch {
+            ended();
             return;
         }
         const inHand = performance.now();
         const vf = got.value;
         if (got.done || run !== state.run || reader !== state.reader || !state.tracker) {
             if (vf) vf.close();
+            if (got.done) ended();
             return;
         }
         try {
@@ -219,11 +228,14 @@ async function pump(run, reader) {
             if (onScreen()) draw(vf, points);
             const face = now - state.lastFaceAt < LOST_MS;
             if (face !== state.face) { state.face = face; paint(); }
+            fails = 0;
         } catch {
-            // (One bad frame is skipped; the next is read.)
+            // (One bad frame is skipped; the next is read. Every one failing is a reader that stopped working.)
+            fails += 1;
         } finally {
             vf.close();
         }
+        if (fails >= READ_FAILS) { fail(run, { why: "The face reader stopped. Start again." }); return; }
     }
 }
 
@@ -297,12 +309,15 @@ function listen(mood, chip) {
     listening = { mood, chip };
     chip.classList.add('is-listening');
     chip.textContent = 'Press keys';
+    // (The held shortcuts let go meanwhile, so the keys pressed come here rather than toggling a mood.)
+    api.holdKeys(false).catch(() => {});
 }
 
 function endListen() {
     if (!listening) return;
     listening.chip.classList.remove('is-listening');
     listening = null;
+    api.holdKeys(true).catch(() => {});
     paint();
 }
 
@@ -438,17 +453,19 @@ function wire() {
     });
     $('vt-camera').addEventListener('change', async (e) => {
         const id = e.target.value;
+        const pick = ++state.pick;
         state.settings = await api.update({ cameraId: id });
-        if (state.phase !== 'on') return;
+        if (state.phase !== 'on' || pick !== state.pick) return;
         const run = state.run;
         let stream;
         try {
             stream = await openCamera(id);
         } catch (err) {
-            fail(run, cameraWhy(err));
+            if (pick === state.pick) fail(run, cameraWhy(err));
             return;
         }
-        if (run !== state.run) { stopStream(stream); return; }
+        // (Another camera picked meanwhile, or stopped: this one lets go.)
+        if (run !== state.run || pick !== state.pick) { stopStream(stream); return; }
         useStream(stream);
     });
     $('vt-smile').addEventListener('change', async (e) => {

@@ -7,7 +7,9 @@
          Stream setup. Note style-src 'self' forbids inline styles, so everything visual lives in renderer.css.
          The VTuber page's face tracker (2026-12-06, VT-9) adds the two things it can't run without, both local:
          'wasm-unsafe-eval' to compile MediaPipe's WebAssembly (not eval: no script text can be run from a string),
-         and connect-src 'self' to read that wasm and the face model from the app's own files. -->
+         and connect-src 'self' to read that wasm and the face model from the app's own files. On a file:// page 'self'
+         is every local file, not only the app's: what keeps others unread is script-src, which runs the app's scripts
+         only. Nothing goes out: MediaPipe's own usage report to Google is refused here, and nothing else is asked. -->
 
     <meta http-equiv="Content-Security-Policy"
           content="default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: https://static-cdn.jtvnw.net;" />

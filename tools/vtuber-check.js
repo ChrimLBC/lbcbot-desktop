@@ -239,6 +239,12 @@ function standIn() {
         await shot('1-off');
         await costOver('not started', () => new Promise((r) => setTimeout(r, 3000)));
 
+        // (The check keeps a hand on each camera the page opens, to unplug it later: the page's own code is left as it ships.)
+        await page.evaluate(() => {
+            const open = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+            navigator.mediaDevices.getUserMedia = async (c) => { const s = await open(c); window.__checkCamera = s; return s; };
+        });
+
         // 1. It tracks the camera's face; nothing goes to OBS while no following source is shown.
         const t0 = Date.now();
         await page.click('#vt-go');
@@ -331,8 +337,11 @@ function standIn() {
         // The states seen less often, for the design pass: a shortcut being changed; no overlay following and a shortcut another app
         // holds (the status as main would send it); the system's camera switch off (main's answer to Start, as on a Mac that said no).
         await page.click('.vt-mood[data-mood="relaxed"] .vt-key');
+        const letGo = await until(async () => (await app.evaluate(() => global.__vtuberTestKeys.held())).length === 0, 3000);
         await shot('8-shortcut-listening');
         await page.keyboard.press('Escape');
+        const heldBack = await until(async () => (await app.evaluate(() => global.__vtuberTestKeys.held())).length === 5, 3000);
+        check('changing a shortcut: the held ones let go meanwhile (the keys come to the page), and are held again after', !!letGo && !!heldBack);
         await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('vtuber-status', {
             tracking: true, obs: 'on', following: 0, shown: [], mood: null, hotkeys: { happy: 'ok', angry: 'ok', sad: 'taken', relaxed: 'ok', surprised: 'ok' } }));
         await until(async () => /Follow my face/.test(await obsText()), 2000);
@@ -351,6 +360,16 @@ function standIn() {
         await costOver('stopped, page open', () => new Promise((r) => setTimeout(r, 3000)));
         const heldAfter = await app.evaluate(() => global.__vtuberTestKeys.held());
         check('Stop: the camera let go, its shortcuts too', !!stopped && heldAfter.length === 0, heldAfter);
+
+        // The camera unplugged while it runs: the page stops and says so, its shortcuts let go (not "Tracking" over a frozen picture).
+        await page.click('#vt-go');
+        const again = await until(async () => (await stats()).faces >= 5, 30000);
+        await page.evaluate(() => window.__checkCamera.getVideoTracks().forEach((t) => t.stop()));
+        const unplugged = await until(async () => (await stats()).phase === 'off' && /camera stopped/.test(await page.textContent('#vt-why')), 3000);
+        const heldUnplugged = await app.evaluate(() => global.__vtuberTestKeys.held());
+        check('the camera unplugged: the page stops and says so, its shortcuts let go', !!again && !!unplugged && heldUnplugged.length === 0,
+            { phase: (await stats()).phase, why: await page.textContent('#vt-why'), held: heldUnplugged });
+        if (unplugged) await shot('11-camera-stopped');
         await app.evaluate(({ ipcMain }) => {
             ipcMain.removeHandler('vtuber-start');
             ipcMain.handle('vtuber-start', () => ({ ok: false, blocked: 'mac' }));

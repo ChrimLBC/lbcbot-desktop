@@ -8,7 +8,8 @@ const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { ObsBridge } = require('../src/main/obs');
 const {
-    Vtuber, makeMoods, makeRate, cleanSettings, validHotkey, overlayIdOf, followingOf, DEFAULT_HOTKEYS, SHOWN_EVENTS,
+    Vtuber, ShownWatch, makeMoods, makeRate, cleanSettings, validHotkey, overlayIdOf, followingOf, DEFAULT_HOTKEYS, SHOWN_EVENTS, MOOD_KEY,
+    WALK_MAX_WAIT_MS,
 } = require('../src/main/vtuber');
 
 const urlOf = (overlayId, host = 'https://lbcbot.com') => `${host}/component-view?isComponentView=true&componentType=OVERLAY&data=${
@@ -232,18 +233,22 @@ test('lost OBS stops the sending and the watching; back, it starts again', async
     assert.equal(vendorCalls(client).length, 2);
 });
 
-test('the following overlays: a shown AVATAR widget with Follow my face on', () => {
+test('the following overlays: a shown AVATAR widget whose 3D body has Follow my face on', () => {
     const avatar = (cfg, extra = {}) => ({ widgetType: 'AVATAR', avatar: { avatarConfig: JSON.stringify(cfg) }, ...extra });
+    const body = { body: '3D', character: { modelId: 42 } };
     const { following, all } = followingOf([
-        { overlayId: 7, widgets: [{ widgetType: 'TEXT' }, avatar({ tracked: true })] },
-        { overlayId: 8, widgets: [avatar({ tracked: false })] },
-        { overlayId: 9, widgets: [avatar({ tracked: true }, { visible: false })] },
+        { overlayId: 7, widgets: [{ widgetType: 'TEXT' }, avatar({ ...body, tracked: true })] },
+        { overlayId: 8, widgets: [avatar({ ...body, tracked: false })] },
+        { overlayId: 9, widgets: [avatar({ ...body, tracked: true }, { visible: false })] },
         { overlayId: 10, widgets: [{ widgetType: 'AVATAR', avatar: { avatarConfig: '{not json' } }] },
-        { overlayId: 11, widgets: [{ widgetType: 'TEXT', avatar: { avatarConfig: JSON.stringify({ tracked: true }) } }] },
+        { overlayId: 11, widgets: [{ widgetType: 'TEXT', avatar: { avatarConfig: JSON.stringify({ ...body, tracked: true }) } }] },
+        // (Its pictures, or a 3D body with no character picked: nothing moves with the face, so nothing is sent for it.)
+        { overlayId: 12, widgets: [avatar({ body: 'PNG', character: { modelId: 42 }, tracked: true })] },
+        { overlayId: 13, widgets: [avatar({ body: '3D', character: null, tracked: true })] },
         null,
     ]);
     assert.deepEqual([...following], ['7']);
-    assert.deepEqual([...all], ['7', '8', '9', '10', '11']);
+    assert.deepEqual([...all], ['7', '8', '9', '10', '11', '12', '13']);
     assert.deepEqual([...followingOf('nope').all], []);
 });
 
@@ -385,4 +390,89 @@ test("src/shared is the web app's tracker as SOURCE.json says (tools/sync-tracke
     assert.ok(notice.includes(crypto.createHash('sha256').update(model).digest('hex')));
     const pkg = require('../package.json');
     assert.equal(pkg.dependencies['@mediapipe/tasks-vision'], '1.2.3', 'pinned exactly: its wasm is shipped as it is');
+});
+
+test('Stop while Start waits (the system asking about the camera): that Start lands nowhere, no shortcut held', async () => {
+    const { v, registered, flush } = setup();
+    await v.ready();
+    const gen = v.gen; // (index.js reads it, then asks the system)
+    v.stop();
+    const status = await v.start(gen);
+    await flush();
+    assert.equal(status.tracking, false);
+    assert.equal(registered.size, 0);
+    assert.equal(v.frame(FACE), 'not-tracking');
+    // (A Start after it goes ahead.)
+    assert.equal((await v.start(v.gen)).tracking, true);
+    assert.equal(registered.size, 5);
+});
+
+test("while the page records a shortcut the held ones let go, and they're held again after", async () => {
+    const { v, registered, flush } = setup();
+    await v.start();
+    await flush();
+    assert.equal(registered.size, 5);
+    await v.holdKeys(false);
+    assert.equal(registered.size, 0);
+    await v.holdKeys(true);
+    assert.equal(registered.size, 5);
+    v.stop();
+    await v.holdKeys(true); // (stopped meanwhile: nothing is taken)
+    assert.equal(registered.size, 0);
+});
+
+test("a mood's key in the frame is trackFrame's own (a sync that renames one fails here)", async () => {
+    const { v } = setup();
+    const { track } = await v.ready();
+    assert.deepEqual(MOOD_KEY, { ...track.TRACK_MOODS });
+});
+
+test('another scene collection: its sources are read afresh (the same name can be another overlay)', async () => {
+    const { v, client, flush } = setup();
+    await v.start();
+    await flush();
+    assert.deepEqual(v.status.shown[0].sources, ['LBCBot - Avatar']);
+    client.inputs['LBCBot - Avatar'] = urlOf('9');
+    client.emit('CurrentSceneCollectionChanged', { sceneCollectionName: 'Other' });
+    await flush();
+    assert.deepEqual(v.status.shown, []);
+});
+
+/** A ShownWatch on a clock whose timers run when due. */
+function clockedWatch() {
+    const client = new FakeObs({ scenes: scenesWith(), inputs: { ...INPUTS, Clock: '' } });
+    let clock = 0;
+    const timers = [];
+    const watch = new ShownWatch({
+        bridge: { obs: client, connected: true },
+        follows: (id) => id === '7',
+        now: () => clock,
+        setTimer: (fn, ms) => { const t = { fn, due: clock + ms }; timers.push(t); return t; },
+        clearTimer: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
+    });
+    const advance = async (ms) => {
+        clock += ms;
+        for (const t of timers.filter((x) => x.due <= clock)) { timers.splice(timers.indexOf(t), 1); t.fn(); }
+        await new Promise((r) => setImmediate(r));
+    };
+    return { client, watch, advance, walks: () => client.count('GetCurrentProgramScene') };
+}
+
+test("another input's settings changing (a clock, a now-playing text) starts no walk", async () => {
+    const { client, watch, advance, walks } = clockedWatch();
+    await watch.start();
+    const before = walks();
+    for (let i = 0; i < 10; i += 1) { client.emit('InputSettingsChanged', { inputName: 'Clock', inputSettings: { text: `12:0${i}` } }); await advance(1000); }
+    assert.equal(walks(), before);
+    watch.stop();
+});
+
+test('events coming faster than the wait still walk: never later than the most a walk waits', async () => {
+    const { client, watch, advance, walks } = clockedWatch();
+    await watch.start();
+    const before = walks();
+    // (A scene item toggled every 100 ms for 2 s: the wait for a quiet moment never ends.)
+    for (let i = 0; i < 20; i += 1) { client.emit('SceneItemEnableStateChanged', { sceneName: 'Main', sceneItemId: 1 }); await advance(100); }
+    assert.ok(walks() - before >= Math.floor(2000 / (WALK_MAX_WAIT_MS + 150)), `walked ${walks() - before} times in 2 s`);
+    watch.stop();
 });

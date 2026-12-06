@@ -69,6 +69,7 @@ contextBridge.exposeInMainWorld('lbcbot', {
         stop: () => ipcRenderer.invoke('vtuber-stop'),
         refresh: () => ipcRenderer.invoke('vtuber-refresh'),
         mood: (mood) => ipcRenderer.invoke('vtuber-mood', mood),
+        holdKeys: (on) => ipcRenderer.invoke('vtuber-hold-keys', on),
         openCameraSettings: () => ipcRenderer.invoke('vtuber-camera-settings'),
         frame: (frame) => ipcRenderer.send('vtuber-frame', frame),
         onStatus: (handler) => {
