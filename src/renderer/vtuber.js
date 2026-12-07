@@ -268,7 +268,7 @@ async function pump(run, reader) {
             if (points) { state.lastFaceAt = now; state.stats.faces += 1; }
             if (state.calDue && !state.loading) {
                 if (now > state.calDue) state.calDue = 0;
-                else if (points) calibrate();
+                else if (points) calibrate().catch(() => { /* the press stays waiting till its time's up */ });
             }
             if (f && sending()) {
                 api.frame(f);
@@ -370,20 +370,28 @@ async function retrack() {
         done(); // (the one running carries on)
         return;
     }
-    if (run !== state.run || swap !== state.swap || state.phase !== 'on') { try { t.close(); } catch { /* closed */ } done(); return; }
-    if (state.settings && state.settings.calibration) t.setCalibration(state.settings.calibration);
-    t.setMoods(trackOptions().moods); // (the smile as it is now: switched while this one loaded, it's this one's too)
-    const old = state.tracker;
-    state.tracker = t;
-    if (old) { try { old.close(); } catch { /* closed */ } }
-    done();
+    try {
+        if (run !== state.run || swap !== state.swap || state.phase !== 'on') { try { t.close(); } catch { /* closed */ } return; }
+        try {
+            if (state.settings && state.settings.calibration) t.setCalibration(state.settings.calibration);
+            t.setMoods(trackOptions().moods); // (the smile as it is now: switched while this one loaded, it's this one's too)
+        } catch {
+            try { t.close(); } catch { /* closed */ }
+            return; // (the one running carries on)
+        }
+        const old = state.tracker;
+        state.tracker = t;
+        if (old) { try { old.close(); } catch { /* closed */ } }
+    } finally {
+        done(); // (never left loading: a Calibrate would wait on it for good)
+    }
 }
 
 async function calibrate() {
     // (Arms or Hands just switched: the tracker that reads them takes it, on its first face. Pressed with no face in view, the next face.)
     const c = !state.loading && state.tracker && state.tracker.calibrate();
     if (!c) {
-        if (state.phase === 'on' && !state.calDue) state.calDue = performance.now() + CAL_WAIT_MS;
+        if (state.phase === 'on' && (!state.calDue || performance.now() > state.calDue)) state.calDue = performance.now() + CAL_WAIT_MS;
         return;
     }
     state.calDue = 0;

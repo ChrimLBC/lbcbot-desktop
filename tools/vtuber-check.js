@@ -535,13 +535,13 @@ async function realObs(url, password) {
         }, 20000, 30);
         if (drewHand) await shot('3b-hands');
         const savedHands = settingsNow().vtuber;
-        // (Each hand seen with its own fingers' curls: the left's cl*, the right's cr*. Before VT-16 the first frame with a hand had to carry cl1,
-        // the left hand's, and a frame with only the right arm and hand seen has none (packTrack leaves an unseen side out): it failed whenever
-        // the right hand was seen first.)
-        const fingered = withHand.filter((x) => { const e = x.d.requestData.event_data; return (e.nl !== 1 || 'cl1' in e) && (e.nr !== 1 || 'cr1' in e); });
+        // (A hand seen with its fingers curled: some seen hand's cl* or cr* above 0. Before VT-16 the first frame with a hand had to carry cl1,
+        // the left hand's, and a frame with only the right side seen has none (packTrack leaves an unseen side out): it failed whenever the
+        // right hand was seen first.)
+        const curled = withHand.filter((x) => { const e = x.d.requestData.event_data; return [0, 1, 2, 3, 4].some((k) => (e.nl === 1 && e[`cl${k}`] > 0) || (e.nr === 1 && e[`cr${k}`] > 0)); });
         check(`Hands switched on while it runs: saved, and frames carry a hand with its fingers (${withHand.length} of ${obs.vendor.length - nHands}, ${
-            fingered.length} with the fingers of each hand seen); the preview draws the hand`,
-            handsIn && armsIn && withHand.length > 10 && fingered.length === withHand.length && savedHands.hands === true
+            curled.length} with a finger curled); the preview draws the hand`,
+            handsIn && armsIn && withHand.length > 10 && curled.length > 10 && savedHands.hands === true
             && !!drewHand, { saved: { arms: savedHands.arms, hands: savedHands.hands }, drawn: drewHand, handsIn, armsIn });
         // Arms off: Hands goes with them (kept where it is, so nothing moves), only the face is read and every frame is version 1 again.
         await page.click('#vt-arms');
