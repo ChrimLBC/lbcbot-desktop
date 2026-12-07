@@ -66,7 +66,7 @@ const INPUTS = { 'LBCBot - Avatar': urlOf('7'), Alerts: urlOf('9'), 'LBCBot - Se
 const FOLLOWING = () => ({ following: new Set(['7']), all: new Set(['7', '9']) });
 
 /** A Vtuber over one FakeObs behind a real ObsBridge, on a hand-wound clock with timers that run when `flush()` says. */
-function setup({ obsOptions = {}, readFollowing = FOLLOWING, shortcuts, saved = {} } = {}) {
+function setup({ obsOptions = {}, readFollowing = FOLLOWING, shortcuts, saved = {}, record = null, onRecord } = {}) {
     const client = new FakeObs({ scenes: scenesWith(), inputs: INPUTS, ...obsOptions });
     const bridge = new ObsBridge({ client, settings: () => ({ obsUrl: 'ws://127.0.0.1:4455' }), name: () => 'Main PC' });
     bridge.connected = true;
@@ -89,6 +89,9 @@ function setup({ obsOptions = {}, readFollowing = FOLLOWING, shortcuts, saved = 
         save: (value) => { store = JSON.parse(JSON.stringify(value)); },
         onStatus: (s) => statuses.push(s),
         now: () => clock,
+        mono: () => clock,
+        record,
+        ...(onRecord ? { onRecord } : {}),
         setTimer: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
         clearTimer: (id) => timers.delete(id),
     });
@@ -313,7 +316,7 @@ test('hotkeys are registered only while tracking; one taken by another app says 
     assert.equal(held.size, 0);
     await v.start();
     await flush();
-    assert.equal(held.size, 4);
+    assert.equal(held.size, 5, 'four moods and Save the last 2 minutes');
     assert.equal(v.status.hotkeys.sad, 'taken');
     assert.equal(v.status.hotkeys.happy, 'ok');
     held.get('Control+Shift+1')();
@@ -455,18 +458,18 @@ test('Stop while Start waits (the system asking about the camera): that Start la
     assert.equal(v.frame(FACE), 'not-tracking');
     // (A Start after it goes ahead.)
     assert.equal((await v.start(v.gen)).tracking, true);
-    assert.equal(registered.size, 5);
+    assert.equal(registered.size, 6, 'five moods and Save the last 2 minutes');
 });
 
 test("while the page records a shortcut the held ones let go, and they're held again after", async () => {
     const { v, registered, flush } = setup();
     await v.start();
     await flush();
-    assert.equal(registered.size, 5);
+    assert.equal(registered.size, 6);
     await v.holdKeys(false);
     assert.equal(registered.size, 0);
     await v.holdKeys(true);
-    assert.equal(registered.size, 5);
+    assert.equal(registered.size, 6);
     v.stop();
     await v.holdKeys(true); // (stopped meanwhile: nothing is taken)
     assert.equal(registered.size, 0);
@@ -526,4 +529,101 @@ test('events coming faster than the wait still walk: never later than the most a
     for (let i = 0; i < 20; i += 1) { client.emit('SceneItemEnableStateChanged', { sceneName: 'Main', sceneItemId: 1 }); await advance(100); }
     assert.ok(walks() - before >= Math.floor(2000 / (WALK_MAX_WAIT_MS + 150)), `walked ${walks() - before} times in 2 s`);
     watch.stop();
+});
+
+/* ---- The record (VT-25c) ------------------------------------------------------------------------------------------------------------ */
+
+const os = require('node:os');
+const zlib = require('node:zlib');
+const { POSE_LEN, FACE_TAIL } = require('../src/main/vtuberRecord');
+
+/** A page's reading for frame `n`: renderer/vtuber.js's readingOf's shape, with the face's names on the first. */
+const readingFor = (n) => ({
+    n,
+    t: Float64Array.from([n * 33.5, 1e6 + n * 33.5, 1.7e12 + n * 33, 4, 640, 480]),
+    st: Int8Array.from([1, 0, 1, 1, 0, -1, 1, 0, 1, 0, 0, 1]),
+    g: Float32Array.from([40.5, 33, 1, NaN, NaN, NaN]),
+    fr: Float32Array.from({ length: 1 + FACE_TAIL }, (_, i) => i / 3 + n),
+    p: Float32Array.from({ length: POSE_LEN }, (_, i) => i / 7),
+    h: null,
+    ...(n === 1 ? { names: ['jawOpen'] } : {}),
+});
+
+test('the record: every frame read kept with what became of it and the frame as OBS got it; saved to the app\'s own folder, by button or shortcut; Stop lets it go', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vt-record-'));
+    const saved = [];
+    const { v, client, flush, tick, registered } = setup({ record: { dir, app: { version: '9.9.9', platform: 'test' } }, onRecord: (r) => saved.push(r) });
+    await v.ready();
+    assert.deepEqual(await v.saveRecord(), { ok: false, why: 'not-tracking' });
+    await v.start();
+    await flush();
+    for (let n = 1; n <= 5; n += 1) {
+        assert.equal(v.frame({ ...FACE, hy: n }, readingFor(n)), 'sent');
+        await flush();
+        tick(40);
+    }
+    assert.equal(v.frame(null, readingFor(6)), 'none', 'no frame made (no face, no arm): its reading is still kept');
+    assert.equal(v.frame({ ...FACE, hy: 7 }, { n: 7, t: [1, 2] }), 'sent', 'a reading that is not right: the frame goes, nothing is kept');
+    assert.equal(v.frame({ ...FACE, hy: 8 }), 'sent', 'no reading at all (an older page): as before');
+    assert.equal(v.frame({ nonsense: true }, readingFor(9)), 'bad');
+    await flush();
+
+    const got = await v.saveRecord();
+    assert.equal(got.ok, true);
+    assert.equal(path.dirname(got.file), dir, 'main picks the folder; the page never names a path');
+    assert.equal(got.frames, 7);
+    assert.deepEqual(saved.map((r) => r.file), [got.file]);
+    const rec = JSON.parse(zlib.gunzipSync(fs.readFileSync(got.file)).toString('utf8'));
+    assert.equal(rec.app.version, '9.9.9');
+    assert.deepEqual(rec.names, ['jawOpen']);
+    assert.equal(rec.delegate, 'GPU');
+    assert.deepEqual(rec.settings, { arms: true, hands: false, smile: false, calibration: null });
+    assert.deepEqual(rec.frames.map((f) => [f.n, f.result]), [[1, 'sent'], [2, 'sent'], [3, 'sent'], [4, 'sent'], [5, 'sent'], [6, 'none'], [9, 'bad']]);
+    const toObs = vendorCalls(client).map((a) => a.requestData.event_data);
+    assert.deepEqual(rec.frames.slice(0, 5).map((f) => f.frame), [toObs[0], toObs[1], toObs[2], toObs[3], toObs[4]], 'each frame exactly as OBS got it');
+    assert.ok(rec.frames.slice(0, 5).every((f) => f.rttMs === 0), "OBS's answer timed");
+    assert.equal(rec.frames[5].frame, null);
+    assert.equal(rec.frames[0].pose.img.length, 33);
+    assert.equal(rec.frames[0].face.s[0], Math.fround(1));
+    assert.deepEqual(rec.frames[0].gate, { l: [40.5, 33, 1], r: [null, null, null] });
+    assert.equal(rec.events[0].kind, 'start');
+
+    // The shortcut saves too (Control+Shift+9 unless changed), into a new file.
+    tick(1000);
+    registered.get('Control+Shift+9')();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(saved.length, 2);
+    assert.notEqual(saved[1].file, got.file);
+    assert.equal(fs.readdirSync(dir).length, 2);
+
+    v.stop();
+    assert.equal(v.ring.size, 0, 'Stop lets the frames go');
+    assert.deepEqual(await v.saveRecord(), { ok: false, why: 'not-tracking' });
+    assert.equal(v.frame(FACE, readingFor(10)), 'not-tracking');
+    assert.equal(v.ring.size, 0);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a setting changed while it records is noted in the record; with no folder given there is no save', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vt-record-'));
+    const { v, flush, tick } = setup({ record: { dir, app: {} } });
+    await v.start();
+    await flush();
+    v.frame(FACE, readingFor(1));
+    tick(40);
+    await v.update({ hands: true });
+    v.frame(FACE, readingFor(2));
+    const got = await v.saveRecord();
+    const rec = JSON.parse(zlib.gunzipSync(fs.readFileSync(got.file)).toString('utf8'));
+    assert.deepEqual(rec.events.map((e) => [e.kind, e.hands]), [['start', false], ['settings', true]]);
+    assert.equal(rec.settings.hands, true);
+    v.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+
+    const none = setup();
+    await none.v.start();
+    await none.flush();
+    none.v.frame(FACE, readingFor(1));
+    assert.deepEqual(await none.v.saveRecord(), { ok: false, why: 'off' });
+    none.v.stop();
 });

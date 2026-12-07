@@ -50,6 +50,8 @@ const OUT = process.argv[3] || fs.mkdtempSync(path.join(os.tmpdir(), 'vtuber-che
 const ROOT = path.join(__dirname, '..');
 const APP = process.env.VTUBER_APP || ROOT;
 const OVERLAY = process.env.VTUBER_OVERLAY || 'ovl-follow';
+const ARGS_CAMERA = process.env.VTUBER_CAMERA_ARGS === '1';
+const GONE_CAMERA = 'a-camera-unplugged-since';
 
 const loadPlaywright = () => {
     for (const p of [process.env.PLAYWRIGHT_CORE, 'playwright-core', 'playwright'].filter(Boolean)) { try { return require(p); } catch { /* next */ } }
@@ -344,6 +346,7 @@ async function realObs(url, password) {
     fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({
         obsConnections: [{ id: 'standin', url: `ws://127.0.0.1:${obs.port()}`, name: obs.real ? 'OBS' : 'Stand-in', reported: '', local: true, enabled: true }],
         autoConnectObs: true,
+        ...(ARGS_CAMERA ? { vtuber: { cameraId: GONE_CAMERA } } : {}),
         ...(obs.real && process.env.VTUBER_OBS_PASSWORD ? { obsPasswords: { standin: { plaintext: process.env.VTUBER_OBS_PASSWORD } } } : {}),
     }));
     const settingsNow = () => JSON.parse(fs.readFileSync(path.join(userData, 'settings.json'), 'utf8'));
@@ -354,13 +357,16 @@ async function realObs(url, password) {
     Object.assign(env, {
         LBCBOT_DEV_APP_NAME: 'LBCBot VTuber check',
         LBCBOT_DEV_USER_DATA: userData,
-        LBCBOT_TEST_CAMERA: CAMERA,
+        // (VTUBER_CAMERA_ARGS=1: the camera as a person's test run gives it, Chromium's own switches on the command line, with a saved camera
+        // that isn't there: the page takes the fake one, and the saved choice is left as it was.)
+        ...(ARGS_CAMERA ? {} : { LBCBOT_TEST_CAMERA: CAMERA }),
         LBCBOT_TEST_HIDDEN: '1',
         LBCBOT_TEST_FOLLOWING: OVERLAY,
     });
     let app;
     try {
-        app = await _electron.launch({ executablePath: require(path.join(ROOT, 'node_modules/electron')), args: [APP], env, cwd: ROOT, timeout: 30000 });
+        const switches = ARGS_CAMERA ? ['--use-fake-device-for-media-stream', `--use-file-for-fake-video-capture=${CAMERA}`] : [];
+        app = await _electron.launch({ executablePath: require(path.join(ROOT, 'node_modules/electron')), args: [APP, ...switches], env, cwd: ROOT, timeout: 30000 });
     } catch (e) {
         check(`the app started (${String(e && e.message).split('\n')[0]})`, false);
         await obs.close().catch(() => {});
@@ -598,7 +604,7 @@ async function realObs(url, password) {
         // in three): the switch is done when both are.)
         const angry = await until(() => { const l = obs.vendor[obs.vendor.length - 1].d.requestData.event_data; return l.an >= 0.99 && l.ha === 0; }, 3000);
         const last = obs.vendor[obs.vendor.length - 1].d.requestData.event_data;
-        check(`its shortcut switches to another (Control+Shift+2: angry, happy off; ${held.length} shortcuts held while it runs)`, pressedKey && !!angry && last.ha === 0 && held.length === 5, { ha: last.ha, an: last.an });
+        check(`its shortcut switches to another (Control+Shift+2: angry, happy off; ${held.length} shortcuts held while it runs)`, pressedKey && !!angry && last.ha === 0 && held.length === 6, { ha: last.ha, an: last.an });
         await app.evaluate(() => global.__vtuberTestKeys.press('Control+Shift+2'));
         const off = await until(() => { const l = obs.vendor[obs.vendor.length - 1].d.requestData.event_data; return l.an === 0; }, 3000);
         check('pressed again, it goes off', !!off);
@@ -628,6 +634,35 @@ async function realObs(url, password) {
         if (lost) await shot('6-face-lost');
         await until(async () => (await page.textContent('#vt-state')) === 'Tracking', 10000, 100);
 
+        // 6b. Save the last 2 minutes (VT-25c): its button, then its shortcut, each a new file in the app's own folder; the preview says
+        // where. The frames it holds as sent are the frames this OBS got, every one, in order.
+        let recordOut = null;
+        const counterOn = await page.textContent('#vt-count');
+        await page.click('#vt-save');
+        const byButton = await until(async () => { const s = (await stats()).saved; return s && s.ok ? s : null; }, 15000, 100);
+        const recDir = path.join(userData, 'vtuber-records');
+        if (byButton) await shot('6b-saved');
+        const savedText = await page.textContent('#vt-saved');
+        check(`"Save the last 2 minutes": written to the app's own folder, the preview says where (${byButton && byButton.name}; frame counter at ${counterOn})`,
+            !!byButton && path.dirname(byButton.file) === recDir && fs.existsSync(byButton.file) && savedText.includes(byButton.name) && /^\d+$/.test(counterOn || ''), byButton);
+        if (byButton) {
+            await new Promise((r) => setTimeout(r, 300)); // (the last frames' answers)
+            const rec = JSON.parse(require('zlib').gunzipSync(fs.readFileSync(byButton.file)).toString('utf8'));
+            fs.copyFileSync(byButton.file, path.join(OUT, 'record.json.gz'));
+            const sent = rec.frames.filter((f) => f.result === 'sent').map((f) => JSON.stringify(f.frame));
+            const got = obs.vendor.map((x) => JSON.stringify(x.d.requestData.event_data));
+            const from = got.indexOf(sent[0]);
+            const same = from >= 0 && sent.every((f, i) => got[from + i] === f);
+            const gaps = rec.frames.slice(1).filter((f, i) => f.n !== rec.frames[i].n + 1).length;
+            check(`the record holds each frame as OBS got it (${sent.length} sent of ${rec.frames.length} read, ${rec.span.seconds} s; app ${rec.app.version}, ${rec.delegate}), with its reading (${rec.frames.filter((f) => f.pose).length} with a pose)`,
+                rec.kind === 'lbcbot-vtuber-record' && sent.length > 30 && same && gaps === 0 && rec.frames.some((f) => f.pose && f.gate), { from, same, gaps, results: rec.results });
+            await app.evaluate(() => global.__vtuberTestKeys.press('Control+Shift+9'));
+            const byKey = await until(async () => { const s = (await stats()).saved; return s && s.ok && s.file !== byButton.file ? s : null; }, 15000, 100);
+            check('its shortcut saves too (Control+Shift+9), into a new file', !!byKey && fs.readdirSync(recDir).filter((f) => f.endsWith('.json.gz')).length === 2, byKey);
+            const st = await stats();
+            recordOut = { file: path.basename(byButton.file), frames: rec.frames.length, seconds: rec.span.seconds, results: rec.results, bytes: fs.statSync(byButton.file).size, recordMs: st.recordMs };
+        }
+
         // 7. OBS gone: said, and nothing breaks.
         const received = obs.vendor.map((x) => ({ at: x.at, ...(x.answeredAt ? { answeredAt: x.answeredAt } : {}), frame: x.d.requestData.event_data }));
         await obs.close();
@@ -643,7 +678,7 @@ async function realObs(url, password) {
         const letGo = await until(async () => (await app.evaluate(() => global.__vtuberTestKeys.held())).length === 0, 3000);
         await shot('8-shortcut-listening');
         await page.keyboard.press('Escape');
-        const heldBack = await until(async () => (await app.evaluate(() => global.__vtuberTestKeys.held())).length === 5, 3000);
+        const heldBack = await until(async () => (await app.evaluate(() => global.__vtuberTestKeys.held())).length === 6, 3000);
         check('changing a shortcut: the held ones let go meanwhile (the keys come to the page), and are held again after', !!letGo && !!heldBack);
         await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('vtuber-status', {
             tracking: true, obs: 'on', following: 0, shown: [], mood: null, hotkeys: { happy: 'ok', angry: 'ok', sad: 'taken', relaxed: 'ok', surprised: 'ok' } }));
@@ -709,8 +744,12 @@ async function realObs(url, password) {
             check('real OBS: the app asked only to read and to emit (nothing refused at the tap)', obs.refused.length === 0, obs.refused.slice(0, 5));
             check('real OBS: no output started during the run', obs.started.length === 0, obs.started);
         }
+        if (ARGS_CAMERA) {
+            const kept = (settingsNow().vtuber || {}).cameraId;
+            check(`the camera given on the command line: the page took it over the saved one that isn't there, and the saved choice is kept (${kept})`, kept === GONE_CAMERA);
+        }
         const out = {
-            ok: failed === 0, results, latency: { frameToSentMs: s2.frameToSentMs, landmarker: s2.landmarker, sendToObsAnswerMs: main },
+            record: recordOut, ok: failed === 0, results, latency: { frameToSentMs: s2.frameToSentMs, landmarker: s2.landmarker, sendToObsAnswerMs: main },
             bytesPerFrame: Math.round(bytes), jsonBytes: byVersion, framesReceived: received.length, delegate: s2.delegate, cost, reads, asked: obs.asked,
         };
         if (obs.real) out.latency.tapToObsAnswerMs = obsAnswer || null;

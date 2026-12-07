@@ -14,6 +14,8 @@
  * until the new one takes over (the camera isn't stopped).
  */
 import { makeFaceTracker } from '../shared/tracker/faceTracker.js';
+import { armCalibrationOf, REST_NEAR_DEG, REST_AWAY_DEG } from '../shared/tracker/armFrame.js';
+import { remap, faceBoxOf } from '../shared/tracker/faceFrame.js';
 
 const api = window.lbcbot.vtuber;
 const $ = (id) => document.getElementById(id);
@@ -71,7 +73,13 @@ const state = {
     lastFaceAt: -Infinity,
     face: false,
     cameras: [],
-    stats: { frames: 0, faces: 0, sent: 0, lat: [] },
+    stats: { frames: 0, faces: 0, sent: 0, lat: [], rec: [] },
+    /** The face's blendshape names as main last had them (the record's), '' none yet this run. */
+    namesSent: '',
+    /** The last "Save the last 2 minutes": { ok, name, file } or null; and the frame counter's last painted number. */
+    saved: null,
+    savingNow: false,
+    counted: -1,
 };
 
 /* ---- Reading the app's own files (file://: no fetch) ------------------------------------------------------------------------------ */
@@ -105,6 +113,7 @@ async function makeTracker({ moods, arms, hands }) {
         try {
             const t = await makeFaceTracker({ vision, wasm: WASM, model, delegate, moods, pose, hands: hand });
             state.delegate = delegate;
+            t.reads = { arms: !!pose, hands: !!hand, gpu: delegate === 'GPU' };
             return t;
         } catch (e) {
             if (delegate === 'CPU') throw e;
@@ -153,8 +162,8 @@ async function listCameras() {
 
 async function start() {
     const run = ++state.run;
-    Object.assign(state, { phase: 'starting', why: '', blocked: false, lastFaceAt: -Infinity, face: false });
-    state.stats = { frames: 0, faces: 0, sent: 0, lat: [] };
+    Object.assign(state, { phase: 'starting', why: '', blocked: false, lastFaceAt: -Infinity, face: false, namesSent: '', saved: null, counted: -1 });
+    state.stats = { frames: 0, faces: 0, sent: 0, lat: [], rec: [] };
     paint();
     // Main first: on a Mac it asks the system for the camera, once.
     const r = await api.start().catch(() => null);
@@ -264,6 +273,10 @@ async function pump(run, reader) {
             const f = state.tracker.read(vf);
             const now = performance.now();
             state.stats.frames += 1;
+            // (Every frame read goes to main with its reading, sent or not: main keeps the last 2 minutes for "Save the last 2 minutes".)
+            api.frame(f, readingOf(state.tracker, vf, inHand, now - inHand, f));
+            state.stats.rec.push(performance.now() - now);
+            if (state.stats.rec.length > 300) state.stats.rec.shift();
             const points = state.tracker.landmarks;
             if (points) { state.lastFaceAt = now; state.stats.faces += 1; }
             if (state.calDue && !state.loading) {
@@ -271,19 +284,19 @@ async function pump(run, reader) {
                 else if (points) calibrate().catch(() => { /* the press stays waiting till its time's up */ });
             }
             if (f && sending()) {
-                api.frame(f);
                 state.stats.sent += 1;
                 // (From the camera's frame in hand to its numbers handed to main: the tracker's read, mostly.)
                 state.stats.lat.push(performance.now() - inHand);
                 if (state.stats.lat.length > 300) state.stats.lat.shift();
             }
-            if (onScreen()) draw(vf, points, state.tracker.pose, state.tracker.hands);
+            if (onScreen()) { draw(vf, points, state.tracker.pose, state.tracker.hands); count(); }
             const face = now - state.lastFaceAt < LOST_MS;
             if (face !== state.face) { state.face = face; paint(); }
             fails = 0;
         } catch {
             // (One bad frame is skipped; the next is read. Every one failing is a reader that stopped working.)
             fails += 1;
+            try { api.frame(null, readingOf(null, vf, inHand, performance.now() - inHand, null)); } catch { /* not kept */ }
         } finally {
             vf.close();
         }
@@ -335,6 +348,103 @@ function draw(vf, points, pose, hands) {
         for (const hand of hands) drawn.hands += strokeLines(ctx, hand, state.handLines, w, h);
         ctx.stroke();
     }
+}
+
+/* ---- The record ("Save the last 2 minutes") ----------------------------------------------------------------------------------------- */
+
+const POSE_POINTS = 33, HAND_POINTS = 21, HAND_LEN = HAND_POINTS * 6 + 2;
+const HANG = { u: [0, -1, 0], f: [0, -1, 0] };
+const smooth = (x) => x * x * (3 - 2 * x);
+const angleDeg = (a, b) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))) * (180 / Math.PI);
+const orNone = (v) => (typeof v === 'number' ? v : -1);
+
+/**
+ * What main keeps of a frame read (main's vtuberRecord.js says each field): its times, the tracker's state, each arm's rest before the gate,
+ * and MediaPipe's reading (face, pose, hands) as typed arrays. `t` null: the read failed (only the times, and `err`).
+ */
+function readingOf(t, vf, inHand, readMs, f) {
+    const w = vf.displayWidth || vf.codedWidth, h = vf.displayHeight || vf.codedHeight;
+    const st = new Int8Array(12);
+    const rec = { n: state.stats.frames, t: Float64Array.of(inHand, vf.timestamp / 1000, Date.now(), readMs, w, h), st, g: new Float32Array(6).fill(NaN), fr: null, p: null, h: null };
+    if (!t) { st[10] = 1; return rec; }
+    const reads = t.reads || {}, seen = t.armsSeen ? t.armsSeen() : null;
+    st[0] = t.face ? 1 : 0; st[1] = t.covered ? 1 : 0;
+    st[2] = seen && seen.arms.l ? 1 : 0; st[3] = seen && seen.arms.r ? 1 : 0;
+    st[4] = seen ? seen.hands.l : -1; st[5] = seen ? seen.hands.r : -1;
+    st[6] = reads.arms ? 1 : 0; st[7] = reads.hands ? 1 : 0; st[8] = reads.gpu ? 1 : 0;
+    st[9] = trackOptions().moods === 'smile' ? 1 : 0; st[11] = f ? 1 : 0;
+    const raw = t.face ? t.raw : null;
+    if (raw) {
+        const names = Object.keys(raw.shapes), key = names.join(',');
+        if (key !== state.namesSent) { rec.names = names; state.namesSent = key; }
+        const k = names.length, fr = new Float32Array(k + 21).fill(NaN);
+        names.forEach((name, i) => { fr[i] = raw.shapes[name]; });
+        for (let i = 0; i < 16; i += 1) fr[k + i] = raw.matrix[i];
+        if (typeof raw.lip === 'number') fr[k + 16] = raw.lip;
+        const box = faceBoxOf(t.landmarks);
+        if (box) fr.set(box, k + 17);
+        rec.fr = fr;
+    }
+    const pose = t.pose, world = t.poseWorld;
+    if (pose && pose.length === POSE_POINTS) {
+        const p = new Float32Array(POSE_POINTS * 8).fill(NaN);
+        for (let i = 0; i < POSE_POINTS; i += 1) {
+            const q = pose[i];
+            p[i * 5] = q.x; p[i * 5 + 1] = q.y; p[i * 5 + 2] = q.z; p[i * 5 + 3] = orNone(q.visibility); p[i * 5 + 4] = orNone(q.presence);
+        }
+        if (world && world.length === POSE_POINTS) {
+            for (let i = 0; i < POSE_POINTS; i += 1) { const q = world[i], j = POSE_POINTS * 5 + i * 3; p[j] = q.x; p[j + 1] = q.y; p[j + 2] = q.z; }
+            // Each arm's rest before the gate: its angles from the calibrated rest (hanging if none) and the weight they make, unfloored.
+            const now = armCalibrationOf(pose, world, w > 0 && h > 0 ? w / h : 1, { l: true, r: true });
+            const rest = (state.settings && state.settings.calibration && state.settings.calibration.arms) || null;
+            ['l', 'r'].forEach((side, s) => {
+                const c = now[side];
+                if (!c) return;
+                const r = (rest && rest[side]) || HANG;
+                const u = angleDeg(c.u, r.u), fa = angleDeg(c.f, r.f);
+                rec.g[s * 3] = u; rec.g[s * 3 + 1] = fa; rec.g[s * 3 + 2] = smooth(remap(Math.max(u, fa), REST_NEAR_DEG, REST_AWAY_DEG));
+            });
+        }
+        rec.p = p;
+    }
+    const hands = t.hands, hw = t.handsWorld, handed = t.handedness;
+    if (hands && hands.length) {
+        const k = Math.min(2, hands.length), hb = new Float32Array(HAND_LEN * k).fill(NaN);
+        for (let j = 0; j < k; j += 1) {
+            const o = j * HAND_LEN, img = hands[j], wd = hw && hw[j];
+            for (let i = 0; i < HAND_POINTS && img && i < img.length; i += 1) { hb[o + i * 3] = img[i].x; hb[o + i * 3 + 1] = img[i].y; hb[o + i * 3 + 2] = img[i].z; }
+            for (let i = 0; i < HAND_POINTS && wd && i < wd.length; i += 1) { const x = o + HAND_POINTS * 3 + i * 3; hb[x] = wd[i].x; hb[x + 1] = wd[i].y; hb[x + 2] = wd[i].z; }
+            const c = handed && handed[j];
+            hb[o + HAND_LEN - 2] = c && c[0] === 'Right' ? 1 : 0;
+            hb[o + HAND_LEN - 1] = c ? c[1] : NaN;
+        }
+        rec.h = hb;
+    }
+    return rec;
+}
+
+/** The frame counter in the preview's corner: the number a saved record gives this frame. */
+function count() {
+    const n = state.stats.frames;
+    if (n === state.counted) return;
+    state.counted = n;
+    $('vt-count').textContent = String(n);
+}
+
+/** "Save the last 2 minutes" (its button or shortcut): main writes it; the preview says where, and a click shows it in its folder. */
+async function saveRecord() {
+    if (state.phase !== 'on' || state.savingNow) return;
+    state.savingNow = true;
+    paint();
+    let r = null;
+    try { r = await api.saveRecord(); } catch { r = null; }
+    state.savingNow = false;
+    if (r && r.ok) { showSaved(r); flash($('vt-save')); } else { state.saved = { ok: false }; paint(); }
+}
+
+function showSaved(r) {
+    state.saved = { ok: true, name: r.name, file: r.file, seconds: r.seconds };
+    paint();
 }
 
 /* ---- Calibrate, moods, shortcuts -------------------------------------------------------------------------------------------------- */
@@ -463,7 +573,7 @@ async function saveKeys(mood, accel) {
     const patch = { [mood]: accel };
     // (One shortcut, one mood: taking another's moves it here.)
     const keys = (state.settings && state.settings.hotkeys) || {};
-    if (accel) for (const m of MOODS) if (m !== mood && keys[m] === accel) patch[m] = '';
+    if (accel) for (const m of [...MOODS, 'record']) if (m !== mood && keys[m] === accel) patch[m] = '';
     state.settings = await api.update({ hotkeys: patch });
     paint();
 }
@@ -543,6 +653,25 @@ function paint() {
     $('vt-calibrate').classList.toggle('is-away', !(on && state.face));
     $('vt-calibrate').disabled = !(on && state.face);
 
+    // Save the last 2 minutes: while it runs (it keeps its place while it can't); the frame counter beside it in the preview, and where the
+    // last save went.
+    const save = $('vt-save');
+    save.classList.toggle('is-away', !on);
+    save.disabled = !on || state.savingNow;
+    const rkey = (state.settings && state.settings.hotkeys && state.settings.hotkeys.record) || '';
+    const rtaken = state.status && state.status.hotkeys && state.status.hotkeys.record === 'taken';
+    save.title = `Save the last 2 minutes${rkey ? ` (${prettyKeys(rkey)}${rtaken ? ': another app uses this shortcut' : ''})` : ''}`;
+    $('vt-count').hidden = !on;
+    if (!on) state.counted = -1;
+    const saved = $('vt-saved');
+    saved.hidden = !state.saved;
+    if (state.saved) {
+        saved.classList.toggle('is-bad', !state.saved.ok);
+        $('vt-saved-name').textContent = state.saved.ok ? state.saved.name : "Couldn't save";
+        saved.title = state.saved.ok ? `${state.saved.file}\nClick to show it in its folder` : "The last 2 minutes couldn't be saved";
+        saved.disabled = !state.saved.ok;
+    }
+
     const go = $('vt-go');
     go.classList.toggle('primary', !running);
     go.classList.toggle('is-running', running);
@@ -588,6 +717,9 @@ function wire() {
     // (Not before init has told main to stop: a Start in that moment would be undone by it.)
     $('vt-go').addEventListener('click', () => { if (state.ready) (state.phase === 'off' ? start() : stop()); });
     $('vt-calibrate').addEventListener('click', calibrate);
+    $('vt-save').addEventListener('click', saveRecord);
+    $('vt-saved').addEventListener('click', () => { if (state.saved && state.saved.ok) api.showRecord(); });
+    api.onRecordSaved((r) => { if (r && r.file) { showSaved({ ok: true, ...r }); if (state.phase === 'on') flash($('vt-save')); } });
     $('vt-camera-settings').addEventListener('click', () => api.openCameraSettings());
     $('vt-obs-go').addEventListener('click', () => { if (typeof window.showPane === 'function') window.showPane('settings'); });
     $('vt-refresh').addEventListener('click', async (e) => {
@@ -652,6 +784,9 @@ window.vtuberStats = () => {
         phase: state.phase, face: state.face, delegate: state.delegate, frames: state.stats.frames, faces: state.stats.faces, sent: state.stats.sent,
         frameToSentMs: { median: at(0.5), p95: at(0.95) }, landmarker: state.tracker ? state.tracker.timing() : null,
         reads: trackOptions(), seen: state.tracker && state.tracker.armsSeen ? state.tracker.armsSeen() : null, drawn: state.drawn,
+        counter: $('vt-count').hidden ? null : $('vt-count').textContent, saved: state.saved,
+        // (The record's share of a frame: its reading made and handed to main, ms.)
+        recordMs: (() => { const r = [...state.stats.rec].sort((a, b) => a - b), n = r.length; const q = (x) => (n ? Math.round(r[Math.min(n - 1, Math.floor(x * n))] * 1000) / 1000 : 0); return { median: q(0.5), p95: q(0.95) }; })(),
     };
 };
 
@@ -666,4 +801,27 @@ window.vtuberStats = () => {
     state.ready = true;
     paint();
     listCameras();
+    if (got && got.testRun) testRun(got.testRun.seconds);
 })();
+
+/**
+ * A test run (main's TEST_RUN: the app launched on a video file as its camera, for a record of a clip): the VTuber page opened and started as
+ * its buttons do, `seconds` after the first frame the last 2 minutes saved, then stopped; main writes what happened and quits.
+ */
+async function testRun(seconds) {
+    const done = (r) => api.testRunDone(r).catch(() => {});
+    const nav = document.querySelector('.nav__item[data-pane="vtuber"]');
+    if (nav) nav.click();
+    await start();
+    if (state.phase !== 'on') { done({ ok: false, why: state.why || "The camera didn't start." }); return; }
+    const track = state.stream && state.stream.getVideoTracks()[0];
+    const camera = (track && track.label) || '';
+    const until = async (ok, ms) => { const end = performance.now() + ms; while (!ok() && performance.now() < end && state.phase === 'on') await new Promise((r) => setTimeout(r, 100)); return ok(); };
+    if (!(await until(() => state.stats.frames > 0, 60_000))) { done({ ok: false, camera, why: 'No frames came from the video.' }); return; }
+    const t0 = performance.now();
+    await until(() => performance.now() - t0 >= seconds * 1000, seconds * 1000 + 1000);
+    if (state.phase !== 'on') { done({ ok: false, camera, why: state.why || 'It stopped before the end.' }); return; }
+    const r = await api.saveRecord().catch(() => null);
+    if (r && r.ok) showSaved(r);
+    done({ ok: !!(r && r.ok), camera, delegate: state.delegate, frames: r && r.frames, seconds: r && r.seconds, why: r && !r.ok ? r.why : null });
+}

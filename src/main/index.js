@@ -15,6 +15,7 @@ const { Updater } = require('./updater');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
+const { RECORD_DIR } = require('./vtuberRecord');
 const {
     DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview, guestMayLoad, otherMayUse,
 } = require('./capturePolicy');
@@ -49,6 +50,20 @@ if (TEST.camera) {
 }
 
 /**
+ * A VTuber test run (VT-25c: his clips through his own app, on his PC): `--lbcbot-vtuber-test-run=<seconds>`, honoured only beside Chromium's
+ * fake camera playing a video file (`--use-fake-device-for-media-stream --use-file-for-fake-video-capture=<file>`), so a test run never
+ * opens a real camera. The VTuber page starts as its Start button does, with the saved settings; `<seconds>` after its first frame it saves
+ * the last 2 minutes, stops and quits, writing what happened to vtuber-records/test-run.json. Without all three it does nothing.
+ */
+const TEST_RUN = (() => {
+    const value = app.commandLine.getSwitchValue('lbcbot-vtuber-test-run');
+    const seconds = Number(value);
+    if (!value || !Number.isInteger(seconds) || seconds < 5 || seconds > 600) return null;
+    if (!app.commandLine.hasSwitch('use-fake-device-for-media-stream') || !app.commandLine.getSwitchValue('use-file-for-fake-video-capture')) return null;
+    return { seconds };
+})();
+
+/**
  * A session nothing has given rules to refuses every device and what otherMayUse refuses (Electron's own default is yes). The default session and the dashboard
  * partition get theirs on 'ready' (applyMainWindowCameraPolicy, applyPermissionPolicy), which replace these. No other session should
  * exist (every webview is pinned to the partition, popups get it too), so this is the floor if one ever does.
@@ -71,6 +86,32 @@ let mainWindow = null;
 let lbcbot = null;
 /** The VTuber page's main half (vtuber.js): its frames to OBS, its hotkeys, its saved settings. */
 let vtuber = null;
+/** The record the VTuber page saved last (its "Show it" opens the folder there). */
+let lastRecord = null;
+let testRunDone = false;
+
+/** A VTuber test run's end: what happened, to vtuber-records/test-run.json (the runbook reads it), then quit. */
+function finishTestRun(result) {
+    if (testRunDone) return;
+    testRunDone = true;
+    const r = result && typeof result === 'object' ? result : {};
+    const text = (v) => (typeof v === 'string' ? v.slice(0, 200) : null);
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    const out = {
+        ok: r.ok === true && !!lastRecord, file: lastRecord, version: app.getVersion(), at: new Date().toISOString(),
+        camera: text(r.camera), delegate: text(r.delegate), frames: num(r.frames), seconds: num(r.seconds), why: text(r.why),
+    };
+    try {
+        const dir = path.join(app.getPath('userData'), RECORD_DIR);
+        require('node:fs').mkdirSync(dir, { recursive: true });
+        require('node:fs').writeFileSync(path.join(dir, 'test-run.json'), `${JSON.stringify(out, null, 2)}\n`);
+    } catch (e) {
+        log(`VTuber test run: couldn't write test-run.json: ${(e && e.message) || e}`);
+    }
+    log(`VTuber test run: ${out.ok ? `saved ${out.file}` : `not saved (${out.why || 'no record'})`}`);
+    if (vtuber) vtuber.stop();
+    setTimeout(() => app.quit(), 500);
+}
 let obs = null;
 let greensplit = null;
 let updater = null;
@@ -1372,8 +1413,18 @@ function buildServices() {
         },
     });
 
-    // The VTuber page's frames go out through the OBS connections above (vtuber.js), to the overlays that follow a face.
+    // The VTuber page's frames go out through the OBS connections above (vtuber.js), to the overlays that follow a face. Its record (the
+    // last 2 minutes, saved on a press) goes to the app's own data folder, never to a path the page names.
+    const recordDir = path.join(app.getPath('userData'), RECORD_DIR);
     vtuber = new Vtuber({
+        record: {
+            dir: recordDir,
+            app: { name: 'LBCBot', version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, arch: process.arch, electron: process.versions.electron, chrome: process.versions.chrome },
+        },
+        onRecord: (saved) => {
+            lastRecord = saved.file;
+            send('vtuber-record-saved', { name: saved.name, file: saved.file, frames: saved.frames, seconds: saved.seconds });
+        },
         bridges: () => obs.bridges.values(),
         readFollowing: async () => {
             if (TEST.following) {
@@ -1811,13 +1862,26 @@ function registerIpc() {
      * window; vtuber.js checks each one. The camera itself runs in the page: here are its saved settings, Start and Stop, the moods.
      */
     const fromOwnWindow = (event) => !!mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents;
-    ipcMain.on('vtuber-frame', (event, frame) => {
-        if (fromOwnWindow(event)) vtuber.frame(frame);
+    ipcMain.on('vtuber-frame', (event, frame, reading) => {
+        if (fromOwnWindow(event)) vtuber.frame(frame, reading);
     });
     ipcMain.handle('vtuber-get', async (event) => {
         if (!fromOwnWindow(event)) return null;
-        return { settings: await vtuber.settings(), status: vtuber.status, platform: process.platform, timing: vtuber.timing() };
+        return { settings: await vtuber.settings(), status: vtuber.status, platform: process.platform, timing: vtuber.timing(), testRun: TEST_RUN };
     });
+    // "Save the last 2 minutes": main picks the file (the record folder, a new name each time); "Show it" opens that folder at the last one.
+    ipcMain.handle('vtuber-save-record', async (event) => (fromOwnWindow(event) ? vtuber.saveRecord('button') : null));
+    ipcMain.handle('vtuber-show-record', async (event) => {
+        if (fromOwnWindow(event) && lastRecord) shell.showItemInFolder(lastRecord);
+    });
+    ipcMain.handle('vtuber-test-run-done', async (event, result) => {
+        if (!TEST_RUN || !fromOwnWindow(event)) return;
+        finishTestRun(result);
+    });
+    if (TEST_RUN) {
+        // (Never left running: a camera that doesn't start, or a page that never answers, still ends it.)
+        setTimeout(() => finishTestRun({ ok: false, why: 'The test run took too long.' }), (TEST_RUN.seconds + 180) * 1000).unref();
+    }
     ipcMain.handle('vtuber-update', async (event, patch) => (fromOwnWindow(event) ? vtuber.update(patch) : null));
     ipcMain.handle('vtuber-start', async (event) => {
         if (!fromOwnWindow(event)) return { ok: false };

@@ -1523,6 +1523,16 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .vt-view__pic { display: block; width: 100%; height: 100%; object-fit: contain; transform: scaleX(-1); }
 .vt-view__state { position: absolute; top: 10px; left: 10px; }
 .vt-view__state[hidden] { display: none; }
+/* The frame counter (bottom right) and where the last save went (bottom left, a click shows it in its folder), over the picture. */
+.vt-view__chip { position: absolute; bottom: 10px; display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px; border: 0; border-radius: 999px; background: rgba(15, 17, 22, 0.72); color: var(--muted); font-size: 12px; white-space: nowrap; }
+.vt-view__chip[hidden] { display: none; }
+.vt-view__count { right: 10px; font-variant-numeric: tabular-nums; }
+.vt-view__saved { left: 10px; max-width: calc(100% - 110px); overflow: hidden; color: var(--ink); cursor: pointer; }
+.vt-view__saved:hover:not(:disabled) { background: rgba(39, 42, 51, 0.92); }
+.vt-view__saved:disabled { opacity: 1; cursor: default; }
+.vt-view__saved.is-bad { color: var(--bad); }
+.vt-view__saved svg { flex: 0 0 auto; width: 13px; height: 13px; }
+.vt-view__saved span { overflow: hidden; text-overflow: ellipsis; }
 .vt-view__empty {
     position: absolute;
     inset: 0;
@@ -1554,6 +1564,13 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .vt-bar__cal.is-ok { color: var(--on); border-color: rgba(52, 211, 153, 0.6); }
 .vt-bar__cal.is-ok .vt-cal__aim { display: none; }
 .vt-bar__cal.is-ok .vt-cal__done { display: block; }
+/* Save the last 2 minutes: Calibrate's look; away (its place kept) while not tracking. */
+.vt-bar__save { margin-left: 0; }
+.vt-bar__save.is-away { visibility: hidden; }
+.vt-bar__save .vt-save__done { display: none; }
+.vt-bar__save.is-ok { color: var(--on); border-color: rgba(52, 211, 153, 0.6); }
+.vt-bar__save.is-ok .vt-save__icon { display: none; }
+.vt-bar__save.is-ok .vt-save__done { display: block; }
 .vt-bar__go { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 88px; height: 29px; }
 .vt-bar__go svg { width: 12px; height: 12px; }
 .vt-bar__go .vt-go__stop, .vt-bar__go.is-running .vt-go__start { display: none; }

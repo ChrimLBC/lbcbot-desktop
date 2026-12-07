@@ -71,11 +71,20 @@ contextBridge.exposeInMainWorld('lbcbot', {
         mood: (mood) => ipcRenderer.invoke('vtuber-mood', mood),
         holdKeys: (on) => ipcRenderer.invoke('vtuber-hold-keys', on),
         openCameraSettings: () => ipcRenderer.invoke('vtuber-camera-settings'),
-        frame: (frame) => ipcRenderer.send('vtuber-frame', frame),
+        // (With each frame read, sent or not, the reading it was made from: kept by main for "Save the last 2 minutes", numbers only.)
+        frame: (frame, reading) => ipcRenderer.send('vtuber-frame', frame, reading),
+        saveRecord: () => ipcRenderer.invoke('vtuber-save-record'),
+        showRecord: () => ipcRenderer.invoke('vtuber-show-record'),
+        testRunDone: (result) => ipcRenderer.invoke('vtuber-test-run-done', result),
         onStatus: (handler) => {
             const listener = (_event, status) => handler(status);
             ipcRenderer.on('vtuber-status', listener);
             return () => ipcRenderer.removeListener('vtuber-status', listener);
+        },
+        onRecordSaved: (handler) => {
+            const listener = (_event, saved) => handler(saved);
+            ipcRenderer.on('vtuber-record-saved', listener);
+            return () => ipcRenderer.removeListener('vtuber-record-saved', listener);
         },
     },
 

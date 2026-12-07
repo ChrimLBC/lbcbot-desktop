@@ -2,6 +2,8 @@
 
 const path = require('path');
 const { pathToFileURL } = require('url');
+const { performance } = require('perf_hooks');
+const { makeRecordRing, cleanReading, cleanNames, writeRecord } = require('./vtuberRecord');
 
 /**
  * The VTuber page's main half (HANDOFF-vtuber step 4 part 2, VT-9): the frames the page's face tracker makes go out to OBS, to the overlays
@@ -22,13 +24,19 @@ const { pathToFileURL } = require('url');
  * <p>The moods (VRM's five presets) are set by hand, as VSeeFace, VTube Studio and Warudo set theirs: a global hotkey (Electron's
  * globalShortcut, registered only while tracking) or the page's button toggles one; another switches to it. It eases in over 200 ms, and
  * while one is on the camera's moods (the page's "a held smile sets happy") are set aside.
+ *
+ * <p>The record (VT-25c, vtuberRecord.js): while it tracks, the last two minutes of frames are kept here, each with the reading the page made
+ * it from and what became of it; "Save the last 2 minutes" (the page's button, or its own hotkey) writes them to the app's data folder.
  */
 
 const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
 /** Each mood's key in a frame: trackFrame's TRACK_MOODS, which the tests hold this to (a sync that changes it fails them). */
 const MOOD_KEY = { happy: 'ha', angry: 'an', sad: 'sa', relaxed: 're', surprised: 'su' };
 /** Control, not Command: Command+Shift+3/4/5 are the Mac's screenshots. */
-const DEFAULT_HOTKEYS = Object.freeze({ happy: 'Control+Shift+1', angry: 'Control+Shift+2', sad: 'Control+Shift+3', relaxed: 'Control+Shift+4', surprised: 'Control+Shift+5' });
+const DEFAULT_HOTKEYS = Object.freeze({ happy: 'Control+Shift+1', angry: 'Control+Shift+2', sad: 'Control+Shift+3', relaxed: 'Control+Shift+4', surprised: 'Control+Shift+5',
+    record: 'Control+Shift+9' });
+/** What a hotkey can do: a mood, or save the last two minutes (the record). */
+const HOTKEY_ACTIONS = [...MOODS, 'record'];
 const RATE_HZ = 30, BURST = 2, IN_FLIGHT = 3, MOOD_EASE_MS = 200, WALK_DEBOUNCE_MS = 150, WALK_MAX_WAIT_MS = 500, REREAD_MS = 30_000, READ_TIMEOUT_MS = 8000;
 /**
  * The OBS events that can change which sources are shown (obs-websocket 5's Config, Scenes, Inputs, SceneItems and Ui, all in its default
@@ -68,7 +76,7 @@ const cleanSettings = (raw, readCalibration, readArmCalibration) => {
     const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const hotkeys = {};
     const given = r.hotkeys && typeof r.hotkeys === 'object' ? r.hotkeys : {};
-    for (const m of MOODS) {
+    for (const m of HOTKEY_ACTIONS) {
         const k = Object.prototype.hasOwnProperty.call(given, m) ? given[m] : DEFAULT_HOTKEYS[m];
         hotkeys[m] = k === '' ? '' : validHotkey(k) ? k : DEFAULT_HOTKEYS[m];
     }
@@ -311,11 +319,17 @@ class ShownWatch {
 /**
  * The page's main half. `bridges()`: the OBS connections' ObsBridges; `readFollowing()`: the ids of the overlays with a following avatar (a
  * `{ following, all }`, Sets of ids: those with a following avatar, and every one the account has; null when the API can't be read); `shortcuts`: Electron's globalShortcut; `load()`/`save(value)`: this machine's saved page settings.
+ * `record`: `{ dir, app }`, the folder records are saved to (the app's own) and what the file says of the app (null: no saving);
+ * `onRecord(result)`: a record saved; `mono()`: a clock that only goes forward (ms).
  */
 class Vtuber {
     constructor({ bridges, readFollowing, shortcuts, load = () => ({}), save = () => {}, onStatus = () => {}, onLog = () => {},
-        now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, importShared = defaultImport }) {
-        Object.assign(this, { bridges, readFollowing, shortcuts, load, save, onStatus, onLog, now, setTimer, clearTimer, importShared });
+        now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, importShared = defaultImport, record = null, onRecord = () => {},
+        mono = () => performance.now() }) {
+        Object.assign(this, { bridges, readFollowing, shortcuts, load, save, onStatus, onLog, now, setTimer, clearTimer, importShared, record, onRecord, mono });
+        /** The last two minutes' frames, while tracking (the record); the save writing now, if one is. */
+        this.ring = makeRecordRing();
+        this.saving = null;
         this.tracking = false;
         this.following = new Set();
         /** Every overlay the account had at the last read; null while it couldn't be read. */
@@ -365,6 +379,9 @@ class Vtuber {
             hotkeys: { ...now.hotkeys, ...(p.hotkeys && typeof p.hotkeys === 'object' ? p.hotkeys : {}) },
         }, readCalibration, readArms);
         this.save(next);
+        if (this.tracking && ['calibration', 'smile', 'arms', 'hands'].some((k) => Object.prototype.hasOwnProperty.call(p, k))) {
+            this.ring.event('settings', settingsOf(next), this.mono());
+        }
         if (this.tracking && p.hotkeys) this.registerHotkeys(next.hotkeys);
         this.publish();
         return next;
@@ -372,9 +389,12 @@ class Vtuber {
 
     /** Start, unless a Stop came after `gen` was read (index.js reads it before asking the system for the camera). */
     async start(gen = this.gen) {
-        const { hotkeys } = await this.settings();
+        const settings = await this.settings();
+        const { hotkeys } = settings;
         if (gen !== this.gen || this.tracking) return this.status;
         this.tracking = true;
+        this.ring.clear();
+        this.ring.event('start', settingsOf(settings), this.mono());
         this.rate.reset();
         this.moods.clear();
         this.registerHotkeys(hotkeys);
@@ -392,6 +412,7 @@ class Vtuber {
         this.watches.clear();
         this.inFlight = new Map();
         this.moods.clear();
+        this.ring.clear();
         this.publish();
         return this.status;
     }
@@ -457,16 +478,34 @@ class Vtuber {
         this.publish();
     }
 
-    /** A frame from the page: checked, its mood laid over, sent to each OBS showing a following source. Answers what became of it. */
-    frame(raw) {
+    /**
+     * A frame from the page: checked, its mood laid over, sent to each OBS showing a following source. Answers what became of it: 'sent',
+     * 'busy' (every OBS still had 3 in flight), 'capped' (past 30 a second), 'none-shown', 'bad', 'none' (no frame made), 'not-tracking'.
+     * `reading`: the MediaPipe reading the page made it from (vtuberRecord's cleanReading), kept in the record with the frame and its fate.
+     */
+    frame(raw, reading) {
         if (!this.tracking || !this.shared) return 'not-tracking';
+        const r = reading === undefined ? null : cleanReading(reading);
+        if (r && reading.names !== undefined) { const names = cleanNames(reading.names); if (names) this.ring.names = names; }
+        const kept = r ? { ...r, at: this.mono(), result: '', frame: null, rtt: null } : null;
+        const result = this.send(raw, kept);
+        if (kept) { kept.result = result; this.ring.push(kept); }
+        return result;
+    }
+
+    send(raw, kept) {
+        if (raw == null) return kept ? 'none' : 'bad';
         const { readTrack, packTrack } = this.shared.track;
         const f = readTrack(raw, this.scratch);
         if (!f) return 'bad';
         const targets = [...this.watches].filter(([bridge, w]) => w.shown.length && bridge.connected).map(([bridge]) => bridge);
-        if (!targets.length) return 'none-shown';
-        if (!this.rate.take()) return 'capped';
+        // (Not sent: the frame as the page made it, checked.)
+        if (!targets.length) { if (kept) kept.frame = packTrack(f); return 'none-shown'; }
+        if (!this.rate.take()) { if (kept) kept.frame = packTrack(f); return 'capped'; }
         const out = packTrack(this.moods.apply(f));
+        if (kept) kept.frame = out;
+        const m0 = this.mono();
+        const answered = () => { if (kept && kept.rtt === null) kept.rtt = this.mono() - m0; };
         let sent = 0;
         for (const bridge of targets) {
             if (!this.inFlight.has(bridge)) this.inFlight.set(bridge, { n: 0 });
@@ -474,11 +513,53 @@ class Vtuber {
             if (slot.n >= IN_FLIGHT) continue;
             slot.n += 1;
             const t0 = this.now();
-            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => this.note(t0), () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
+            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => { this.note(t0); answered(); }, () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
             sent += 1;
         }
         this.sent += sent;
+        if (!sent && kept) kept.frame = packTrack(f);
         return sent ? 'sent' : 'busy';
+    }
+
+    /**
+     * Save the last two minutes (the page's button, `by` 'button', or the hotkey, 'shortcut'): one gzipped JSON in the record folder, a new
+     * file each time. Answers { ok, file, name, frames, seconds, bytes } or { ok: false, why: 'not-tracking' | 'off' | 'empty' | 'write' }.
+     * A press while one writes answers that one's.
+     */
+    saveRecord(by = 'button') {
+        if (!this.tracking) return Promise.resolve({ ok: false, why: 'not-tracking' });
+        if (!this.record || !this.record.dir) return Promise.resolve({ ok: false, why: 'off' });
+        if (this.saving) return this.saving;
+        if (!this.ring.size) return Promise.resolve({ ok: false, why: 'empty' });
+        const entries = this.ring.entries(), names = this.ring.names, events = this.ring.events();
+        const wall = this.now(), mono = this.mono();
+        const last = entries[entries.length - 1];
+        this.saving = (async () => {
+            try {
+                const settings = await this.settings();
+                const header = {
+                    app: this.record.app || {},
+                    saved: new Date(wall).toISOString(),
+                    by,
+                    // (Main's `at` is `mono`'s: a frame's wall time is wall - (mono - at). The page's own clocks are each frame's.)
+                    clocks: { wall, mono },
+                    settings: settingsOf(settings),
+                    delegate: last.st[8] === 1 ? 'GPU' : 'CPU',
+                    send: { hz: RATE_HZ, burst: BURST, inFlight: IN_FLIGHT },
+                };
+                const got = await writeRecord({ dir: this.record.dir, header, entries, names, events, now: new Date(wall) });
+                const out = { ok: true, file: got.file, name: path.basename(got.file), frames: got.frames, seconds: got.seconds, bytes: got.bytes };
+                this.onLog(`VTuber: saved the last ${Math.round(got.seconds)} s (${got.frames} frames) to ${got.file}`);
+                try { this.onRecord(out); } catch { /* the page gone */ }
+                return out;
+            } catch (e) {
+                this.onLog(`VTuber: couldn't save the last 2 minutes: ${(e && e.message) || e}`);
+                return { ok: false, why: 'write' };
+            } finally {
+                this.saving = null;
+            }
+        })();
+        return this.saving;
     }
 
     /** A mood's hotkey or button: toggles it (another switches to it). */
@@ -491,11 +572,12 @@ class Vtuber {
 
     registerHotkeys(hotkeys) {
         this.unregisterHotkeys();
-        for (const m of MOODS) {
+        for (const m of HOTKEY_ACTIONS) {
             const accel = hotkeys[m];
             if (!accel) { this.registered[m] = 'off'; continue; }
             let ok = false;
-            try { ok = this.shortcuts.register(accel, () => this.pressMood(m)); } catch { ok = false; }
+            const act = m === 'record' ? () => { this.saveRecord('shortcut'); } : () => this.pressMood(m);
+            try { ok = this.shortcuts.register(accel, act); } catch { ok = false; }
             this.registered[m] = ok ? 'ok' : 'taken';
             if (ok) this.held.push(accel);
         }
@@ -539,6 +621,9 @@ class Vtuber {
     }
 }
 
+/** The settings a record notes: what changes how a frame is made. */
+const settingsOf = (s) => ({ arms: s.arms, hands: s.hands, smile: s.smile, calibration: s.calibration });
+
 /** src/shared: the web app's trackFrame and faceFrame (ES modules: tools/sync-tracker.sh copies them). */
 async function defaultImport() {
     const at = (f) => pathToFileURL(path.join(__dirname, '..', 'shared', f)).href;
@@ -546,4 +631,4 @@ async function defaultImport() {
     return { track, frame, arms };
 }
 
-module.exports = { Vtuber, ShownWatch, makeRate, makeMoods, cleanSettings, validHotkey, ARMS_DEFAULT, HANDS_DEFAULT, overlayIdOf, followingOf, MOODS, MOOD_KEY, DEFAULT_HOTKEYS, SHOWN_EVENTS, RATE_HZ, IN_FLIGHT, WALK_MAX_WAIT_MS };
+module.exports = { Vtuber, ShownWatch, makeRate, makeMoods, cleanSettings, validHotkey, ARMS_DEFAULT, HANDS_DEFAULT, overlayIdOf, followingOf, MOODS, MOOD_KEY, DEFAULT_HOTKEYS, HOTKEY_ACTIONS, SHOWN_EVENTS, RATE_HZ, IN_FLIGHT, WALK_MAX_WAIT_MS };
