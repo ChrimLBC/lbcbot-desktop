@@ -68,6 +68,23 @@ export const BEHIND_UP = 0.45, BEHIND_NEAR = 0.5, BEHIND_BACK_M = 0.1, BEHIND_DE
 /** A hand is an arm's when its wrist is within this of the pose's wrist in the picture: this share of the forearm's length there, at least HAND_MIN. */
 export const HAND_REACH = 0.8, HAND_MIN = 0.08;
 /**
+ * Which hands are hands (VT-20, Chris on his own camera, 12-07: "really struggling to keep track of" the fingers). A hand whose palm (the longer
+ * of its length, wrist to middle knuckle, and its width, index to little knuckle, so a palm seen end-on still has its size) is more than HAND_BIG
+ * of the shoulders' width in the picture isn't one (his clip: palm length 0.27-0.42 of it, 5th to 95th percentile; a misread 1.04), that width
+ * as it would be facing the camera (over the cosine of the chest's turn, at most HAND_TURN_MOST times it: side-on, the shoulders narrow in the
+ * picture and the hands don't). Two whose
+ * wrists and middle knuckles are each within HAND_SAME of a palm of each other are one hand found twice (his clip: 35 frames, the right hand
+ * found twice and drawn on both arms): the first is kept, the other arm's hand held.
+ */
+export const HAND_BIG = 0.7, HAND_SAME = 0.5, HAND_TURN_MOST = 2.5;
+/**
+ * A hand keeps its arm (VT-20): of the pairings within reach, the one that keeps a hand within HAND_STEP of the picture's height a frame of where
+ * its arm's hand was (up to HAND_GONE_FRAMES frames ago) wins unless the other is HAND_KEEP of a palm nearer Pose's wrists (hands together,
+ * Pose's wrists swap places frame to frame: his clip, 90.1-90.6 s). A hand out of its arm's reach is never kept on it (his clip, 27.5 s: a
+ * second hand found near his right went on as his left's while his left arm left the picture).
+ */
+export const HAND_STEP = 0.06, HAND_GONE_FRAMES = 3, HAND_KEEP = 0.5;
+/**
  * Each finger's bend (the sum of its joints' bends, degrees) read as open and as curled: thumb, then index to little finger. The thumb's two
  * joints past its base bend less than a finger's three.
  */
@@ -77,6 +94,22 @@ export const CURL_DEG = [[25, 95], [40, 220], [40, 220], [40, 220], [40, 220]];
  * a pointing hand's fingers are end-on to the camera, and it read the index curled and the little finger out. The index takes the open one's curl.
  */
 export const LONE_OPEN = 0.3, LONE_SHUT = 0.6;
+/**
+ * Each finger's curl as sent (VT-20), the way VSeeFace's and Warudo's finger tracking steady theirs: the median of its last CURL_READS reads (one
+ * frame's misread gone: his clip, the middle three fingers 0.7, 0.1, 0.6 with the hands together), filtered (ARM_FILTERS.curl), then held still
+ * within a band that's CURL_BAND.still wide (thumb, fingers) once the filtered curl has kept within it of its own slow average (over CURL_SLOW_S)
+ * for CURL_STILL_S, and CURL_BAND.move while it moves; the band eases between the two at CURL_BAND_S a second, so the curl never steps. What's
+ * sent turns at most CURL_MOST_S (a curl, 0..1) a second: a fist made in an eighth of a second still closes.
+ * Set on Chris's clip: holding, his fingers read 1.3-1.9° a frame apart at the median (his thumb 6°, 5th-95th), a curl of 0.01-0.03 (thumb 0.09).
+ */
+export const CURL_READS = 5, CURL_BAND = Object.freeze({ still: Object.freeze([0.09, 0.06, 0.06, 0.06, 0.06]), move: 0.02 }), CURL_SLOW_S = 0.3, CURL_STILL_S = 0.25,
+    CURL_BAND_S = 0.5, CURL_MOST_S = 8;
+/**
+ * A finger out of the picture (any of its joints within FINGER_EDGE of the edge or past it: Hand Landmarker guesses at it, and on his clip read
+ * hands leaving the bottom edge as fists) is held where it was, and after CURL_HIDE_S eased to CURL_RELAXED (thumb, fingers) at CURL_RELAX_S a
+ * second; a hand found with it out starts it there. A hand lost for no longer than the overlay holds it (ARM_HELD_S) comes back from where it was.
+ */
+export const FINGER_EDGE = 0.01, CURL_HIDE_S = 0.5, CURL_RELAXED = Object.freeze([0.2, 0.3, 0.3, 0.3, 0.3]), CURL_RELAX_S = 0.6;
 /** …only side-on (the chest turned TURN_NEAR_DEG or more: facing the camera, the fingers read as they are), and held till that finger or another
  * passes LONE_HOLD, so a hand near the thresholds doesn't flicker between a point and the hand as read. */
 export const LONE_HOLD = 0.45;
@@ -127,6 +160,7 @@ const weightOf = (u, f, rest, s) => {
     return Math.max(ARM_SEEN, smooth(remap(Math.max(angleDeg(u, s.a), angleDeg(f, s.b)), REST_NEAR_DEG, REST_AWAY_DEG)));
 };
 
+const sideScratch = () => ({ seen: false, run: 0, hand: -1, lone: -1, behind: false, u: vec(), f: vec(), lx: 0, ly: 0, ago: Infinity, hid: 0 });
 /** The scratch armsOf works in: made once per tracker. */
 export const makeArmScratch = () => ({
     x: vec(), y: vec(), z: vec(), a: vec(), b: vec(), c: vec(), d: vec(),
@@ -135,7 +169,8 @@ export const makeArmScratch = () => ({
     hx: vec(), hy: vec(), hz: vec(), turn: 0, t: null, turnF: oneEuro({ minCutoff: ARM_FILTERS.dir[0], beta: ARM_FILTERS.dir[1], dCutoff: 1 }),
     // (Per side: the arm's upper arm and forearm in the chest's terms, for its weight and a Calibrate.)
     // (`behind`: the hand's taken as behind the head, BEHIND_UP's note.)
-    side: { l: { seen: false, run: 0, hand: -1, lone: -1, behind: false, u: vec(), f: vec() }, r: { seen: false, run: 0, hand: -1, lone: -1, behind: false, u: vec(), f: vec() } },
+    // (`lx`, `ly`: where its hand's wrist was in the picture `ago` frames ago (HAND_STEP's note); `hid`: its fingers out of the picture, a bit each.)
+    side: { l: sideScratch(), r: sideScratch() },
     // (How many frames running an arm passes ARM_ON before it's seen: a tracker's ARM_ON_FRAMES (makeArmFrames); one for a Calibrate's one frame.)
     onFrames: 1,
 });
@@ -197,29 +232,56 @@ const chestOf = (img, world, s) => {
 /** The picture's distance between two points (`aspect`: its width over its height, so it's in heights). */
 const imgDist = (p, q, aspect) => Math.hypot((p.x - q.x) * aspect, p.y - q.y);
 
+/** A hand's palm in the picture (heights): the longer of its length and its width (HAND_BIG's note). */
+const palmOf = (h, aspect) => Math.max(imgDist(h[0], h[9], aspect), imgDist(h[5], h[17], aspect));
+
 /**
  * Which hand is which arm's, into s.side[s].hand (an index into `hands`, or -1): by how near each hand's wrist is to each pose wrist in the
- * picture, the pairing that's nearest overall, each within its arm's reach (HAND_REACH of the forearm there, at least HAND_MIN).
+ * picture, the pairing that's nearest overall, each within its arm's reach (HAND_REACH of the forearm there, at least HAND_MIN); a hand too big
+ * for the shoulders, or found twice, isn't one (HAND_BIG's note), and a hand keeps its arm (HAND_STEP's note).
  */
 const matchHands = (img, hands, aspect, s) => {
-    s.side.l.hand = -1; s.side.r.hand = -1;
+    const L = s.side.l, R = s.side.r;
+    L.hand = -1; R.hand = -1;
     const n = hands ? Math.min(2, hands.length) : 0;
     if (!n) return;
+    const sw = imgDist(img[11], img[12], aspect) * Math.min(HAND_TURN_MOST, 1 / Math.max(1e-6, Math.cos((s.turn * Math.PI) / 180)));
+    const ok = (i) => !!hands[i] && hands[i].length >= 21 && !(palmOf(hands[i], aspect) > HAND_BIG * sw);
+    let a = ok(0) ? 0 : -1, b = n > 1 && ok(1) ? 1 : -1;
+    if (a < 0) { a = b; b = -1; }
+    if (a < 0) return;
+    if (b >= 0) {
+        const same = HAND_SAME * Math.min(palmOf(hands[a], aspect), palmOf(hands[b], aspect));
+        if (imgDist(hands[a][0], hands[b][0], aspect) <= same && imgDist(hands[a][9], hands[b][9], aspect) <= same) b = -1;
+    }
     const reach = (side) => Math.max(HAND_MIN, HAND_REACH * imgDist(img[POSE[side].elbow], img[POSE[side].wrist], aspect));
-    const dist = (h, side) => (hands[h] && hands[h][0] ? imgDist(hands[h][0], img[POSE[side].wrist], aspect) : Infinity);
-    const rl = reach('l'), rr = reach('r');
-    if (n === 1) {
-        // (The nearer wrist's, or the other's where the nearer can't reach it.)
-        const dl = dist(0, 'l'), dr = dist(0, 'r');
-        const order = dl <= dr ? [['l', dl, rl], ['r', dr, rr]] : [['r', dr, rr], ['l', dl, rl]];
-        const fit = order.find(([, d, r]) => d <= r);
-        if (fit) s.side[fit[0]].hand = 0;
+    const dist = (h, side) => imgDist(hands[h][0], img[POSE[side].wrist], aspect);
+    // (How far hand h is from where side's hand was: -1 if it had none lately, Infinity past HAND_STEP a frame since.)
+    const moved = (h, side) => {
+        const st = s.side[side];
+        if (!(st.ago <= HAND_GONE_FRAMES)) return -1;
+        const d = Math.hypot((hands[h][0].x - st.lx) * aspect, hands[h][0].y - st.ly);
+        return d <= HAND_STEP * (st.ago + 1) ? d : Infinity;
+    };
+    // (How far a pairing moves the hands from where they were: Infinity if it isn't a hand going on, or there were none.)
+    const goesOn = (hl, hr) => {
+        const ml = hl < 0 ? -1 : moved(hl, 'l'), mr = hr < 0 ? -1 : moved(hr, 'r');
+        return ml < 0 && mr < 0 ? Infinity : Math.max(0, ml) + Math.max(0, mr);
+    };
+    const fits = (h, side) => dist(h, side) <= reach(side);
+    if (b < 0) {
+        // (The nearer wrist's, the one it was on unless the other's is HAND_KEEP of a palm nearer; or the other's where the nearer can't take it.)
+        const gl = goesOn(a, -1), gr = goesOn(-1, a), m = HAND_KEEP * palmOf(hands[a], aspect);
+        const dl = dist(a, 'l') - (gl < gr ? m : 0), dr = dist(a, 'r') - (gr < gl ? m : 0);
+        const first = dl <= dr ? 'l' : 'r', second = first === 'l' ? 'r' : 'l';
+        if (fits(a, first)) s.side[first].hand = a; else if (fits(a, second)) s.side[second].hand = a;
         return;
     }
-    const a = dist(0, 'l') + dist(1, 'r'), b = dist(0, 'r') + dist(1, 'l');
-    const [hl, hr] = a <= b ? [0, 1] : [1, 0];
-    if (dist(hl, 'l') <= rl) s.side.l.hand = hl;
-    if (dist(hr, 'r') <= rr) s.side.r.hand = hr;
+    const m = HAND_KEEP * Math.min(palmOf(hands[a], aspect), palmOf(hands[b], aspect)), gab = goesOn(a, b), gba = goesOn(b, a);
+    const ab = dist(a, 'l') + dist(b, 'r') - (gab < gba ? m : 0), ba = dist(a, 'r') + dist(b, 'l') - (gba < gab ? m : 0);
+    const [hl, hr] = ab <= ba ? [a, b] : [b, a];
+    if (fits(hl, 'l')) L.hand = hl;
+    if (fits(hr, 'r')) R.hand = hr;
 };
 
 /** One finger's bend: the sum of the angles at its knuckle, middle and last joints (degrees), from the hand's world points. */
@@ -232,6 +294,46 @@ const bendOf = (w, chain, s) => {
         s.a[0] = s.b[0]; s.a[1] = s.b[1]; s.a[2] = s.b[2];
     }
     return sum;
+};
+
+const clampTo = (x, most) => (x > most ? most : x < -most ? -most : x);
+/**
+ * Each side's fingers as sent (CURL_BAND's and FINGER_EDGE's notes), per finger: `o` sent, `band` its still band now, `slow` the filtered curl's
+ * slow average, `quiet` how long (seconds) it's kept within the still band of that, `hid` how long it's been out of the picture, `reads` its
+ * last CURL_READS reads (`mn` how many; `sort` their median's scratch), `t` when the hand was last seen (seconds), or null.
+ */
+const makeFingers = () => ({ o: new Float64Array(5), band: new Float64Array(5), slow: new Float64Array(5), quiet: new Float64Array(5), hid: new Float64Array(5),
+    reads: new Float64Array(5 * CURL_READS), mn: new Uint8Array(5), sort: new Float64Array(CURL_READS), t: null });
+/** Finger c's curl to send from its read `x0` (`out`: it's out of the picture; `fresh`: the hand's new or back after ARM_HELD_S; `dt` seconds
+ * since the last frame; `filt` its One Euro). */
+const fingerCurl = (F, c, x0, out, fresh, dt, t, filt) => {
+    if (out) {
+        F.mn[c] = 0;
+        if (fresh) { F.o[c] = CURL_RELAXED[c]; F.hid[c] = CURL_HIDE_S; F.band[c] = CURL_BAND.move; F.quiet[c] = 0; return F.o[c]; }
+        F.hid[c] += dt;
+        if (F.hid[c] > CURL_HIDE_S) F.o[c] += clampTo(CURL_RELAXED[c] - F.o[c], CURL_RELAX_S * dt);
+        return F.o[c];
+    }
+    F.hid[c] = 0;
+    // (The median of its last CURL_READS reads, or of as many as it has.)
+    const R = F.reads, at = c * CURL_READS;
+    if (fresh) F.mn[c] = 0; // (a hand new or back after a long loss: none of its old reads)
+    for (let j = CURL_READS - 1; j > 0; j -= 1) R[at + j] = R[at + j - 1];
+    R[at] = x0;
+    if (F.mn[c] < CURL_READS) F.mn[c] += 1;
+    const n = F.mn[c], q = F.sort;
+    for (let j = 0; j < n; j += 1) { const v = R[at + j]; let k = j; while (k > 0 && q[k - 1] > v) { q[k] = q[k - 1]; k -= 1; } q[k] = v; }
+    const m = n % 2 ? q[n >> 1] : (q[(n >> 1) - 1] + q[n >> 1]) / 2;
+    const x = Math.max(0, Math.min(1, filt(m, t)));
+    if (fresh) { F.o[c] = x; F.slow[c] = x; F.band[c] = CURL_BAND.move; F.quiet[c] = 0; return x; }
+    F.slow[c] += (x - F.slow[c]) * Math.min(1, dt / CURL_SLOW_S);
+    F.quiet[c] = Math.abs(x - F.slow[c]) > CURL_BAND.still[c] ? 0 : F.quiet[c] + dt;
+    const bd = F.band[c];
+    let goal = F.o[c];
+    if (x > goal + bd) goal = x - bd; else if (x < goal - bd) goal = x + bd;
+    F.band[c] += clampTo((F.quiet[c] >= CURL_STILL_S ? CURL_BAND.still[c] : CURL_BAND.move) - bd, CURL_BAND_S * dt);
+    F.o[c] += clampTo(goal - F.o[c], CURL_MOST_S * dt);
+    return F.o[c];
 };
 
 const put = (out, keys, v) => { out[keys[0]] = v[0]; out[keys[1]] = v[1]; out[keys[2]] = v[2]; };
@@ -285,6 +387,13 @@ export const armsOf = (img, world, hands, handsWorld, cal, aspect, out, s) => {
     if (chest) matchHands(img, hands, aspect || 1, s);
     else { s.side.l.hand = -1; s.side.r.hand = -1; }
     for (let i = 0; i < ARM_SIDES.length; i += 1) {
+        const st = s.side[ARM_SIDES[i]], hi = st.hand >= 0 ? hands[st.hand] : null;
+        st.hid = 0;
+        if (!hi) { st.ago += 1; continue; }
+        st.lx = hi[0].x; st.ly = hi[0].y; st.ago = 0;
+        for (let c = 0; c < 5; c += 1) for (let j = 1; j < 5; j += 1) if (!inside(hi[FINGERS[c][j]], FINGER_EDGE)) { st.hid |= 1 << c; break; }
+    }
+    for (let i = 0; i < ARM_SIDES.length; i += 1) {
         const side = ARM_SIDES[i], P = POSE[side], k = K[side], st = s.side[side];
         // The arm: seen when its elbow and wrist are inside the picture and Pose is sure of them (ARM_ON's note).
         const e = img && img[P.elbow], w = img && img[P.wrist];
@@ -326,7 +435,11 @@ export const armsOf = (img, world, hands, handsWorld, cal, aspect, out, s) => {
                 for (let c = 1; c < 5; c += 1) { if (out[k.c[c]] < LONE_OPEN) open = open < 0 ? c : 5; else if (out[k.c[c]] > LONE_SHUT) shut += 1; }
                 if (open > 1 && open < 5 && shut === 3) st.lone = open;
             }
-            if (st.lone > 1) { const x = out[k.c[1]]; out[k.c[1]] = out[k.c[st.lone]]; out[k.c[st.lone]] = x; }
+            if (st.lone > 1) {
+                const x = out[k.c[1]]; out[k.c[1]] = out[k.c[st.lone]]; out[k.c[st.lone]] = x;
+                const hi = (st.hid >> 1) & 1, hl = (st.hid >> st.lone) & 1;
+                st.hid = (st.hid & ~((1 << 1) | (1 << st.lone))) | (hl << 1) | (hi << st.lone);
+            }
             out[k.n] = 1;
         } else { out[k.n] = 0; st.lone = -1; }
     }
@@ -376,6 +489,8 @@ export const makeArmFrames = ({ filter = true } = {}) => {
     const seenT = { l: null, r: null };
     // (Whether each side's hand was behind the head last frame.)
     const wasBehind = { l: false, r: false };
+    // (Each side's fingers: makeFingers' note.)
+    const fin = { l: makeFingers(), r: makeFingers() };
     const f = {};
     // (Each arm's upper arm and forearm in the chest's own terms, filtered, for its weight against its rest alone.)
     const fw = {};
@@ -424,10 +539,16 @@ export const makeArmFrames = ({ filter = true } = {}) => {
                 }
                 if (raw[k.n] > 0) {
                     if (filter) {
+                        // (A hand lost no longer than the overlay holds it goes on from where it was, its filters too (a One Euro starts again
+                        // by itself after half a second unfed); one lost longer, or new, starts again as read.)
+                        const F = fin[ARM_SIDES[i]], fresh = F.t === null || tSec - F.t > ARM_HELD_S, hid = s.side[ARM_SIDES[i]].hid;
+                        const dt = fresh || lastT === null ? 0 : Math.min(Math.max(0, tSec - lastT), ARM_STEP_MOST_S);
+                        if (fresh) resetKeys(k.hand);
+                        F.t = tSec;
                         filterVec(k.h, tSec); filterVec(k.p, tSec);
-                        for (let c = 0; c < 5; c += 1) held[k.c[c]] = Math.max(0, Math.min(1, f[k.c[c]](raw[k.c[c]], tSec)));
+                        for (let c = 0; c < 5; c += 1) held[k.c[c]] = fingerCurl(F, c, raw[k.c[c]], (hid >> c) & 1, fresh, dt, tSec, f[k.c[c]]);
                     } else copy(k.hand);
-                } else resetKeys(k.hand);
+                }
                 held[k.a] = raw[k.a]; held[k.n] = raw[k.n];
                 for (let j = 0; j < k.all.length; j += 1) out[k.all[j]] = held[k.all[j]];
             }
@@ -446,8 +567,8 @@ export const makeArmFrames = ({ filter = true } = {}) => {
         seen() { return { arms: { l: s.side.l.seen, r: s.side.r.seen }, hands: { l: s.side.l.hand, r: s.side.r.hand } }; },
         lost() {
             for (const q of Object.keys(f)) f[q].reset();
-            for (const side of ARM_SIDES) { for (const g of fw[side]) g.reset(); s.side[side].seen = false; s.side[side].run = 0; s.side[side].behind = false; wasBehind[side] = false; }
-            lastT = null; seenT.l = null; seenT.r = null;
+            for (const side of ARM_SIDES) { for (const g of fw[side]) g.reset(); s.side[side].seen = false; s.side[side].run = 0; s.side[side].behind = false; s.side[side].ago = Infinity; wasBehind[side] = false; }
+            lastT = null; seenT.l = null; seenT.r = null; fin.l.t = null; fin.r.t = null;
             s.turnF.reset();
         },
     };
