@@ -66,6 +66,8 @@ test("a page's reading is kept only as typed arrays of the right lengths; names 
         { ...ok, st: Uint8Array.from(ok.st) }, { ...ok, g: new Float32Array(5) }, { ...ok, p: new Float64Array(POSE_LEN) },
         { ...ok, p: new Float32Array(POSE_LEN + 1) }, { ...ok, h: new Float32Array(HAND_LEN * 3) }, { ...ok, fr: new Float32Array(FACE_TAIL) },
         { ...ok, fr: new Float32Array(FACE_TAIL + 65) }, { ...ok, p: 'points' },
+        // (A short view of a big buffer: the whole buffer would be kept.)
+        { ...ok, p: new Float32Array(new ArrayBuffer(4 * POSE_LEN + 1024), 0, POSE_LEN) }, { ...ok, g: new Float32Array(new ArrayBuffer(64), 8, 6) },
     ];
     for (const r of bad) assert.equal(cleanReading(r), null, JSON.stringify(r && Object.keys(r)));
     assert.deepEqual(cleanNames(NAMES), NAMES);
@@ -136,6 +138,21 @@ test('a save writes one gzipped JSON of the frames, its header, and every readin
     assert.equal(path.basename(again.file), 'vtuber-20261207-100603-2.json.gz');
     assert.deepEqual(fs.readFileSync(got.file), before);
     assert.equal(readGz(again.file).frames.length, 2);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a save that fails partway ends with its error, leaves no part of a file, and the next save works', async () => {
+    const dir = tmpDir();
+    const entries = Array.from({ length: 200 }, (_, i) => ({ ...cleanReading(readingOf(i)), at: i * 33, result: 'sent', frame: { v: 1 } }));
+    const { Writable } = require('node:stream');
+    let chunks = 0;
+    // A disk that fills up after the first chunks.
+    const full = () => new Writable({ write(_c, _e, cb) { chunks += 1; cb(chunks > 2 ? Object.assign(new Error('no space left'), { code: 'ENOSPC' }) : null); } });
+    const now = new Date(2026, 11, 7, 12, 0, 0);
+    await assert.rejects(writeRecord({ dir, header: {}, entries, names: NAMES, now, yieldNow: async () => {}, sink: full }), /no space left/);
+    assert.deepEqual(fs.readdirSync(dir), [], 'the part written is removed');
+    const got = await writeRecord({ dir, header: {}, entries, names: NAMES, now, yieldNow: async () => {} });
+    assert.equal(readGz(got.file).frames.length, 200);
     fs.rmSync(dir, { recursive: true, force: true });
 });
 

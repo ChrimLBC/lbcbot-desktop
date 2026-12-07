@@ -273,8 +273,11 @@ async function pump(run, reader) {
             const f = state.tracker.read(vf);
             const now = performance.now();
             state.stats.frames += 1;
-            // (Every frame read goes to main with its reading, sent or not: main keeps the last 2 minutes for "Save the last 2 minutes".)
-            api.frame(f, readingOf(state.tracker, vf, inHand, now - inHand, f));
+            // (Every frame read goes to main with its reading, sent or not: main keeps the last 2 minutes for "Save the last 2 minutes".
+            // The reading on its own: whatever it meets, the frame still goes.)
+            let reading = null;
+            try { reading = readingOf(state.tracker, vf, inHand, now - inHand, f); } catch { /* the frame alone */ }
+            api.frame(f, reading);
             state.stats.rec.push(performance.now() - now);
             if (state.stats.rec.length > 300) state.stats.rec.shift();
             const points = state.tracker.landmarks;

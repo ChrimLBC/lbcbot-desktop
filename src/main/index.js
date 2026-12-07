@@ -52,13 +52,13 @@ if (TEST.camera) {
 /**
  * A VTuber test run (VT-25c: his clips through his own app, on his PC): `--lbcbot-vtuber-test-run=<seconds>`, honoured only beside Chromium's
  * fake camera playing a video file (`--use-fake-device-for-media-stream --use-file-for-fake-video-capture=<file>`), so a test run never
- * opens a real camera. The VTuber page starts as its Start button does, with the saved settings; `<seconds>` after its first frame it saves
+ * opens a real camera; `<seconds>` 5 to 120 (what a record holds). The VTuber page starts as its Start button does, with the saved settings; `<seconds>` after its first frame it saves
  * the last 2 minutes, stops and quits, writing what happened to vtuber-records/test-run.json. Without all three it does nothing.
  */
 const TEST_RUN = (() => {
     const value = app.commandLine.getSwitchValue('lbcbot-vtuber-test-run');
     const seconds = Number(value);
-    if (!value || !Number.isInteger(seconds) || seconds < 5 || seconds > 600) return null;
+    if (!value || !Number.isInteger(seconds) || seconds < 5 || seconds > 120) return null;
     if (!app.commandLine.hasSwitch('use-fake-device-for-media-stream') || !app.commandLine.getSwitchValue('use-file-for-fake-video-capture')) return null;
     return { seconds };
 })();
@@ -454,7 +454,8 @@ function testShortcuts() {
  * Test mode's camera is a file: no system camera, nothing asked.
  */
 async function cameraAllowed() {
-    if (TEST.camera) return { ok: true };
+    // (A test run has only Chromium's fake camera: nothing to ask the system for.)
+    if (TEST.camera || TEST_RUN) return { ok: true };
     if (process.platform !== 'darwin' && process.platform !== 'win32') return { ok: true };
     let status = 'granted';
     try { status = systemPreferences.getMediaAccessStatus('camera'); } catch { return { ok: true }; }

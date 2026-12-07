@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 
 /**
@@ -45,7 +46,9 @@ const STATE_KEYS = Object.freeze(['face', 'covered', 'seenL', 'seenR', 'handL', 
 const GATE_KEYS = Object.freeze(['uDeg', 'fDeg', 'a']);
 const READING_MAX_BYTES = 8 * TIME_KEYS.length + STATE_KEYS.length + 4 * GATE_KEYS.length * 2 + 4 * (FACE_MAX_SHAPES + FACE_TAIL) + 4 * POSE_LEN + 4 * HAND_LEN * 2;
 
-const isA = (v, Type) => v instanceof Type || (ArrayBuffer.isView(v) && v.constructor && v.constructor.name === Type.name);
+// (Its own buffer, whole: a short view of a big buffer would keep the whole buffer in the ring.)
+const isA = (v, Type) => (v instanceof Type || (ArrayBuffer.isView(v) && v.constructor && v.constructor.name === Type.name))
+    && v.byteOffset === 0 && v.byteLength === v.buffer.byteLength;
 
 /**
  * A page's reading checked: { n, t, st, g, fr, p, h } with each typed array of its type and length, or null (then nothing is kept). `names`
@@ -143,8 +146,11 @@ const recordName = (d) => `vtuber-${d.getFullYear()}${pad(d.getMonth() + 1)}${pa
 /**
  * Write a record: `dir` (main's, never the page's), `header` (what the file says about itself), `entries` (the ring's), `names` (the face's
  * blendshape names), `events`. A new file each time (an existing one is never written over). Returns { file, bytes, frames, seconds }.
+ * (`sink`: the file's stream from its handle; a test's can fail.)
  */
-async function writeRecord({ dir, header, entries, names = null, events = [], now = new Date(), yieldNow = () => new Promise((r) => setImmediate(r)) }) {
+async function writeRecord({
+    dir, header, entries, names = null, events = [], now = new Date(), yieldNow = () => new Promise((r) => setImmediate(r)), sink = (handle) => handle.createWriteStream(),
+}) {
     await fs.promises.mkdir(dir, { recursive: true });
     const base = recordName(now);
     let file = path.join(dir, base), handle = null;
@@ -171,24 +177,22 @@ async function writeRecord({ dir, header, entries, names = null, events = [], no
             hands: 'img [x, y, z] x21, world [x, y, z] x21, label (the picture\'s), score',
         },
     };
-    const gz = zlib.createGzip({ level: 6 });
-    const done = pipeline(gz, handle.createWriteStream());
-    const write = async (s) => { if (!gz.write(s)) await new Promise((r) => gz.once('drain', r)); };
-    try {
-        await write(`${JSON.stringify(head).slice(0, -1)},"frames":[`);
-        const nNames = names ? names.length : -1;
+    const nNames = names ? names.length : -1;
+    // (One pipeline from the text to the file: a failed write (a full disk) ends it with the error, the part written removed.)
+    async function* text() {
+        yield `${JSON.stringify(head).slice(0, -1)},"frames":[`;
         for (let i = 0; i < entries.length; i += WRITE_CHUNK) {
             const part = [];
             for (let j = i; j < Math.min(entries.length, i + WRITE_CHUNK); j += 1) part.push(JSON.stringify(frameOut(entries[j], nNames)));
-            await write((i ? ',' : '') + part.join(','));
+            yield (i ? ',' : '') + part.join(',');
             await yieldNow();
         }
-        await write(']}');
-        gz.end();
-        await done;
+        yield ']}';
+    }
+    try {
+        await pipeline(Readable.from(text()), zlib.createGzip({ level: 6 }), sink(handle));
     } catch (e) {
-        gz.destroy();
-        await done.catch(() => {});
+        await handle.close().catch(() => {});
         await fs.promises.rm(file, { force: true }).catch(() => {});
         throw e;
     }
