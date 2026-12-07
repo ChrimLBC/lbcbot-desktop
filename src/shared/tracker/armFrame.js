@@ -90,6 +90,20 @@ export const HAND_STEP = 0.06, HAND_GONE_FRAMES = 3, HAND_KEEP = 0.5;
  */
 export const CURL_DEG = [[25, 95], [40, 220], [40, 220], [40, 220], [40, 220]];
 /**
+ * A hand pointed at the camera (VT-23; Chris's clip at 87-88.4 s, a fist with the knuckles to the camera, its index read half open): Hand
+ * Landmarker's world points flatten what's along the camera's line, and the index, the finger a fist curls least, reads straighter than it
+ * is. So the index is read in the picture as well, by how far its tip reaches from the wrist over how far its knuckle does (CURL_REACH's open
+ * and curled, the curl between), leaned on by how much the hand points at the camera (its wrist to middle knuckle's share along the camera's
+ * line, CURL_FACE's from and to, eased), so nothing steps. The picture only ever curls it further, and no further than the hand's other
+ * fingers read curled in the picture too: an open hand pointed at the camera had its index alone read short in the picture (86.2 s), its
+ * other fingers long, where a fist's are all short. Set on his clip: the 87 s fist 0.86-0.98 along the camera's line, every other fist 0.13-0.28,
+ * the points to 0.87; the index's reach in the fist 0.4-1.23, in the points 1.46 up. Its limit: a point at the camera with the knuckles on
+ * (81.5 s) reads its index short in the picture as well, and the world points half curl it there too: read more curled than before.
+ */
+export const CURL_FACE = Object.freeze([0.8, 0.9]), CURL_REACH = Object.freeze([1.45, 1.05]);
+/** The index knuckle's reach from the wrist in the picture over the palm's width there, from and to: shorter, too near end-on to read (VT-23's fist 0.28 up). */
+export const CURL_KNUCKLE = Object.freeze([0.1, 0.2]);
+/**
  * One finger out and the other three curled (past these curls) is a point, whichever finger Hand Landmarker gave it (VT-11): side-on and small,
  * a pointing hand's fingers are end-on to the camera, and it read the index curled and the little finger out. The index takes the open one's curl.
  */
@@ -232,6 +246,11 @@ const chestOf = (img, world, s) => {
 /** The picture's distance between two points (`aspect`: its width over its height, so it's in heights). */
 const imgDist = (p, q, aspect) => Math.hypot((p.x - q.x) * aspect, p.y - q.y);
 
+/** A finger's curl as the picture has it (CURL_REACH's note): how far its tip reaches from the wrist over how far its knuckle does. */
+const reachOf = (h, c, aspect) => {
+    const knuckle = imgDist(h[0], h[FINGERS[c][1]], aspect);
+    return knuckle > 1e-6 ? remap(imgDist(h[0], h[FINGERS[c][4]], aspect) / knuckle, CURL_REACH[0], CURL_REACH[1]) : 0;
+};
 /** A hand's palm in the picture (heights): the longer of its length and its width (HAND_BIG's note). */
 const palmOf = (h, aspect) => Math.max(imgDist(h[0], h[9], aspect), imgDist(h[5], h[17], aspect));
 
@@ -418,7 +437,9 @@ export const armsOf = (img, world, hands, handsWorld, cal, aspect, out, s) => {
         const h = chest && st.hand >= 0 ? handsWorld && handsWorld[st.hand] : null;
         if (h && h.length >= 21) {
             between(h[0], h[9], s.c);
-            if (unit(s.c)) put(out, k.h, toSent(s, s.c, s.c));
+            // (How much it points at the camera: CURL_FACE's note.)
+            const along = unit(s.c), face = along ? smooth(remap(Math.abs(s.c[2]), CURL_FACE[0], CURL_FACE[1])) : 0;
+            if (along) put(out, k.h, toSent(s, s.c, s.c));
             // (Out of the palm: for their right hand, wrist→index × wrist→little finger; their left's is its mirror.)
             between(h[0], h[5], s.a); between(h[0], h[17], s.b);
             if (side === 'r') cross(s.a, s.b, s.c); else cross(s.b, s.a, s.c);
@@ -439,6 +460,14 @@ export const armsOf = (img, world, hands, handsWorld, cal, aspect, out, s) => {
                 const x = out[k.c[1]]; out[k.c[1]] = out[k.c[st.lone]]; out[k.c[st.lone]] = x;
                 const hi = (st.hid >> 1) & 1, hl = (st.hid >> st.lone) & 1;
                 st.hid = (st.hid & ~((1 << 1) | (1 << st.lone))) | (hl << 1) | (hi << st.lone);
+            } else if (face > 0 && !(st.hid & 0b11110) && inside(hands[st.hand][0], FINGER_EDGE)) {
+                // (Pointed at the camera, the index as the picture has it too, CURL_FACE's note; not where a lone finger was swapped, nor with a
+                // finger or the wrist out of the picture, and faded where its knuckle is too near the wrist in the picture to read.)
+                const pic = hands[st.hand], a = aspect || 1;
+                const seen = smooth(remap(imgDist(pic[0], pic[5], a) / Math.max(1e-6, imgDist(pic[5], pic[17], a)), CURL_KNUCKLE[0], CURL_KNUCKLE[1]));
+                let others = 0;
+                for (let c = 2; c < 5; c += 1) others = Math.max(others, reachOf(pic, c, a));
+                out[k.c[1]] += Math.max(0, Math.min(reachOf(pic, 1, a), others) - out[k.c[1]]) * face * seen;
             }
             out[k.n] = 1;
         } else { out[k.n] = 0; st.lone = -1; }
