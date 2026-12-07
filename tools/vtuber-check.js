@@ -535,9 +535,14 @@ async function realObs(url, password) {
         }, 20000, 30);
         if (drewHand) await shot('3b-hands');
         const savedHands = settingsNow().vtuber;
-        check(`Hands switched on while it runs: saved, and frames carry a hand with its fingers (${withHand.length} of ${obs.vendor.length - nHands}); the preview draws the hand`,
-            handsIn && armsIn && withHand.length > 10 && savedHands.hands === true && 'cl1' in (withHand[0] || { d: { requestData: { event_data: {} } } }).d.requestData.event_data
-            && !!drewHand, { saved: { arms: savedHands.arms, hands: savedHands.hands }, drawn: drewHand });
+        // (Each hand seen with its own fingers' curls: the left's cl*, the right's cr*. Before VT-16 the first frame with a hand had to carry cl1,
+        // the left hand's, and a frame with only the right arm and hand seen has none (packTrack leaves an unseen side out): it failed whenever
+        // the right hand was seen first.)
+        const fingered = withHand.filter((x) => { const e = x.d.requestData.event_data; return (e.nl !== 1 || 'cl1' in e) && (e.nr !== 1 || 'cr1' in e); });
+        check(`Hands switched on while it runs: saved, and frames carry a hand with its fingers (${withHand.length} of ${obs.vendor.length - nHands}, ${
+            fingered.length} with the fingers of each hand seen); the preview draws the hand`,
+            handsIn && armsIn && withHand.length > 10 && fingered.length === withHand.length && savedHands.hands === true
+            && !!drewHand, { saved: { arms: savedHands.arms, hands: savedHands.hands }, drawn: drewHand, handsIn, armsIn });
         // Arms off: Hands goes with them (kept where it is, so nothing moves), only the face is read and every frame is version 1 again.
         await page.click('#vt-arms');
         const faceIn = await measure('face only', (l) => !l.pose && !l.hands);
@@ -552,17 +557,20 @@ async function realObs(url, password) {
         await page.click('#vt-arms');
         await until(async () => page.evaluate(() => !document.getElementById('vt-hands').disabled), 3000);
         await page.click('#vt-hands');
-        // (A switch starts a new tracker: Calibrate reads ITS last face, so wait for its first frames. Pressed before them, it takes nothing:
-        // seen in 2 of 6 runs on 2026-12-06, most with a real OBS drawing two 3D avatars on the same GPU.)
-        await until(async () => { const l = (await stats()).landmarker; return l && l.pose && !l.hands && l.frames >= 5; }, 20000, 100);
 
-        // 3. Calibrate: saved, used.
+        // 3. Calibrate: saved, used. Pressed right after the switch (VT-16): the tracker that reads the arms is still loading, or has read no
+        // face yet, so it's taken on that tracker's first face (pressed so before VT-16, it was dropped, or saved without the arms' rest: 2 of
+        // 6 runs on 2026-12-06).
+        const pressAt = Date.now();
         await page.click('#vt-calibrate');
-        await until(async () => page.evaluate(() => document.getElementById('vt-calibrate').classList.contains('is-ok')), 2000);
+        const tookAt = await until(async () => (await page.evaluate(() => document.getElementById('vt-calibrate').classList.contains('is-ok'))) && Date.now(), 20000, 20);
         await shot('4-calibrated');
         const cal = await until(() => { const s = settingsNow(); return s.vtuber && s.vtuber.calibration; }, 3000);
-        check('Calibrate: one press, saved on this computer (v1, the head\'s rest and its eyes; the arms\' rest beside it)', !!cal && cal.v === 1 && Array.isArray(cal.rot) && cal.rot.length === 9
-            && !!cal.arms && cal.arms.v === 1, cal && { v: cal.v, t: cal.t, arms: cal.arms });
+        const calTracker = await stats().then((s) => s.landmarker);
+        check(`Calibrate right after Arms and Hands are switched: one press, taken by the new tracker (${tookAt ? tookAt - pressAt : '-'
+        } ms after the press), saved on this computer (v1, the head's rest and its eyes; the arms' rest beside it)`,
+        !!tookAt && !!cal && cal.v === 1 && Array.isArray(cal.rot) && cal.rot.length === 9 && !!cal.arms && cal.arms.v === 1 && !!calTracker && !!calTracker.pose && !calTracker.hands,
+        cal && { v: cal.v, t: cal.t, arms: cal.arms, took: !!tookAt });
         // A Calibrate with Arms off reads no arms: the head's rest is taken again, the arms' saved before kept (not lost to a later Arms on).
         await page.click('#vt-arms');
         await until(async () => { const l = (await stats()).landmarker; return l && !l.pose && l.frames >= 5; }, 20000, 100);
@@ -586,7 +594,9 @@ async function realObs(url, password) {
         await shot('5-mood-happy');
         const held = await app.evaluate(() => global.__vtuberTestKeys.held());
         const pressedKey = await app.evaluate(() => global.__vtuberTestKeys.press('Control+Shift+2'));
-        const angry = await moodIn('an');
+        // (The two cross over 200 ms at the same pace, so the frame angry first reads 0.99 can still carry happy's last 0.01 (VT-15, one run
+        // in three): the switch is done when both are.)
+        const angry = await until(() => { const l = obs.vendor[obs.vendor.length - 1].d.requestData.event_data; return l.an >= 0.99 && l.ha === 0; }, 3000);
         const last = obs.vendor[obs.vendor.length - 1].d.requestData.event_data;
         check(`its shortcut switches to another (Control+Shift+2: angry, happy off; ${held.length} shortcuts held while it runs)`, pressedKey && !!angry && last.ha === 0 && held.length === 5, { ha: last.ha, an: last.an });
         await app.evaluate(() => global.__vtuberTestKeys.press('Control+Shift+2'));

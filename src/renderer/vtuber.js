@@ -33,6 +33,9 @@ const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
 const FLASH_MS = 1400;
 /** The face reader failing this many frames in a row (a lost GPU after a sleep) stops the page and says so, rather than "No face" forever. */
 const READ_FAILS = 30;
+/** A Calibrate the tracker can't take yet (Arms or Hands just switched: the one reading them still loading, or no face read yet) waits for
+ *  the next face this long, from the press or from that tracker taking over. */
+const CAL_WAIT_MS = 2000;
 
 const state = {
     ready: false, // init has read the settings and stopped main
@@ -60,6 +63,10 @@ const state = {
     drawn: null,
     /** Which tracker swap this is (an Arms or Hands switch while it runs): an older one still loading lets go. */
     swap: 0,
+    /** The swap still loading (0 none): a Calibrate waits for the tracker it brings. */
+    loading: 0,
+    /** A Calibrate waiting for the next face: taken on it until then (performance.now()), 0 none. */
+    calDue: 0,
     delegate: '',
     lastFaceAt: -Infinity,
     face: false,
@@ -204,7 +211,7 @@ function release() {
     stopStream(state.stream);
     stopStream(state.opening);
     if (state.tracker) { try { state.tracker.close(); } catch { /* closed */ } }
-    Object.assign(state, { stream: null, opening: null, reader: null, tracker: null, face: false });
+    Object.assign(state, { stream: null, opening: null, reader: null, tracker: null, face: false, loading: 0, calDue: 0 });
     const pic = $('vt-pic');
     pic.getContext('2d').clearRect(0, 0, pic.width, pic.height);
 }
@@ -259,6 +266,10 @@ async function pump(run, reader) {
             state.stats.frames += 1;
             const points = state.tracker.landmarks;
             if (points) { state.lastFaceAt = now; state.stats.faces += 1; }
+            if (state.calDue && !state.loading) {
+                if (now > state.calDue) state.calDue = 0;
+                else if (points) calibrate();
+            }
             if (f && sending()) {
                 api.frame(f);
                 state.stats.sent += 1;
@@ -349,23 +360,33 @@ async function setReads(patch) {
 async function retrack() {
     if (state.phase !== 'on') return;
     const run = state.run, swap = ++state.swap;
+    state.loading = swap;
+    // (A Calibrate waiting gets its time again from when this one is in, or the running one carries on.)
+    const done = () => { if (state.loading === swap) { state.loading = 0; if (state.calDue) state.calDue = performance.now() + CAL_WAIT_MS; } };
     let t;
     try {
         t = await makeTracker(trackOptions());
     } catch {
-        return; // (the one running carries on)
+        done(); // (the one running carries on)
+        return;
     }
-    if (run !== state.run || swap !== state.swap || state.phase !== 'on') { try { t.close(); } catch { /* closed */ } return; }
+    if (run !== state.run || swap !== state.swap || state.phase !== 'on') { try { t.close(); } catch { /* closed */ } done(); return; }
     if (state.settings && state.settings.calibration) t.setCalibration(state.settings.calibration);
     t.setMoods(trackOptions().moods); // (the smile as it is now: switched while this one loaded, it's this one's too)
     const old = state.tracker;
     state.tracker = t;
     if (old) { try { old.close(); } catch { /* closed */ } }
+    done();
 }
 
 async function calibrate() {
-    const c = state.tracker && state.tracker.calibrate();
-    if (!c) return;
+    // (Arms or Hands just switched: the tracker that reads them takes it, on its first face. Pressed with no face in view, the next face.)
+    const c = !state.loading && state.tracker && state.tracker.calibrate();
+    if (!c) {
+        if (state.phase === 'on' && !state.calDue) state.calDue = performance.now() + CAL_WAIT_MS;
+        return;
+    }
+    state.calDue = 0;
     // (A Calibrate that reads no arms (Arms off, or no shoulders in the picture) keeps their rest saved before, not lost. One that sees the
     // chest: an arm out of the picture rests hanging.)
     const was = state.settings && state.settings.calibration;
