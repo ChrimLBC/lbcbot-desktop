@@ -65,6 +65,15 @@ export const REST_NEAR_DEG = 12, REST_AWAY_DEG = 30;
  * middle at `visibility` 0.28-0.43, no hands found; arms crossed above the head, the nearest other: wrists `visibility` 0.63-0.96, hands found).
  */
 export const BEHIND_UP = 0.45, BEHIND_NEAR = 0.5, BEHIND_BACK_M = 0.1, BEHIND_DEG_S = 240;
+/**
+ * The upper arm's direction across the picture is the picture's (VT-23b, Chris on his own camera, 12-07: "if i try to wave, it loses track of
+ * where the arms are"): Pose's world elbow is placed wrong across the picture, most of all with the hands waving in front (his clip, the
+ * marked elbows: its upper arm 35° off the picture's there, 11° elsewhere), where Pose's picture elbow is nearer the marks. So the world's
+ * upper arm is turned about the camera's line until it points where the picture's does, from the shoulder to the elbow: how far it reaches
+ * toward or away from the camera stays the world's. Eased in as the picture's upper arm is ELBOW_READ's from and to of the shoulders' width
+ * long (pointed at the camera, its direction across the picture can't be read, and doesn't count for much).
+ */
+export const ELBOW_READ = Object.freeze([0.05, 0.15]);
 /** A hand is an arm's when its wrist is within this of the pose's wrist in the picture: this share of the forearm's length there, at least HAND_MIN. */
 export const HAND_REACH = 0.8, HAND_MIN = 0.08;
 /**
@@ -84,6 +93,19 @@ export const HAND_BIG = 0.7, HAND_SAME = 0.5, HAND_TURN_MOST = 2.5;
  * second hand found near his right went on as his left's while his left arm left the picture).
  */
 export const HAND_STEP = 0.06, HAND_GONE_FRAMES = 3, HAND_KEEP = 0.5;
+/**
+ * A hand goes on with its forearm (VT-23b, Chris on his own camera, 12-07: "if i try to wave, it loses track of where the arms are because the
+ * fingers go in front of the arms"): waving with his forearms crossed, Pose's wrists slid toward each other's hands and each hand went on the
+ * other arm, its fingers pointing back at that arm's elbow (his clip, 26.0, 28.0 and 29.6 s: 115-139° between the elbow to the wrist and the wrist
+ * to the middle knuckle in the picture, where a hand on its own arm is within 47° in 95 frames of 100). So a pairing pays HAND_FOLD shoulder
+ * widths for each hand folded back on its arm like that (past HAND_FOLD_DEG's from, all past its to, eased), read only where the elbow is sure,
+ * the forearm is at least HAND_FOLD_READ of the shoulders' width in the picture and the hand at least HAND_FOLD_READ of its palm, and leant on
+ * less as the hand points along the camera's line (its world wrist to middle knuckle's share along it, HAND_FOLD_Z's from, none past its to,
+ * eased): a fist punched at the camera has its knuckle anywhere about its wrist in the picture (his clip, 43-54 s: 0.75-0.96 along the line;
+ * the waving hands 0.05-0.61). A hand that goes on with a forearm (within HAND_FOLD_DEG's from, read in full) is in that arm's reach to
+ * HAND_FORE shoulder widths from its elbow, however short Pose has the forearm (28.0 s: Pose's wrist half way up the forearm).
+ */
+export const HAND_FOLD = 1, HAND_FOLD_DEG = Object.freeze([100, 130]), HAND_FOLD_READ = 0.35, HAND_FOLD_Z = Object.freeze([0.5, 0.7]), HAND_FORE = 1.25;
 /**
  * Each finger's bend (the sum of its joints' bends, degrees) read as open and as curled: thumb, then index to little finger. The thumb's two
  * joints past its base bend less than a finger's three.
@@ -185,6 +207,8 @@ export const makeArmScratch = () => ({
     // (`behind`: the hand's taken as behind the head, BEHIND_UP's note.)
     // (`lx`, `ly`: where its hand's wrist was in the picture `ago` frames ago (HAND_STEP's note); `hid`: its fingers out of the picture, a bit each.)
     side: { l: sideScratch(), r: sideScratch() },
+    // (A hand's fold on a forearm as matchHands reads it: HAND_FOLD's note.)
+    fold: { read: 0, deg: 0 },
     // (How many frames running an arm passes ARM_ON before it's seen: a tracker's ARM_ON_FRAMES (makeArmFrames); one for a Calibrate's one frame.)
     onFrames: 1,
 });
@@ -251,20 +275,34 @@ const reachOf = (h, c, aspect) => {
     const knuckle = imgDist(h[0], h[FINGERS[c][1]], aspect);
     return knuckle > 1e-6 ? remap(imgDist(h[0], h[FINGERS[c][4]], aspect) / knuckle, CURL_REACH[0], CURL_REACH[1]) : 0;
 };
+/** The shoulders' width in the picture (heights), as it would be facing the camera (HAND_BIG's note). */
+const shouldersOf = (img, aspect, s) => imgDist(img[11], img[12], aspect) * Math.min(HAND_TURN_MOST, 1 / Math.max(1e-6, Math.cos((s.turn * Math.PI) / 180)));
+/** The upper arm `v` (camera terms) turned about the camera's line toward the picture's, shoulder `sh` to elbow `e` (ELBOW_READ's note). In place. */
+const toPicture = (sh, e, aspect, sw, v) => {
+    const px = (e.x - sh.x) * aspect, py = sh.y - e.y, pl = Math.hypot(px, py), q = Math.hypot(v[0], v[1]);
+    const k = sw > 1e-6 ? smooth(remap(pl / sw, ELBOW_READ[0], ELBOW_READ[1])) : 0;
+    if (!(k > 0) || !(q > 1e-9)) return v;
+    let x = v[0] / q + (px / pl - v[0] / q) * k, y = v[1] / q + (py / pl - v[1] / q) * k;
+    const l = Math.hypot(x, y);
+    if (l > 1e-9) { x /= l; y /= l; } else { x = px / pl; y = py / pl; }
+    v[0] = x * q; v[1] = y * q;
+    return v;
+};
 /** A hand's palm in the picture (heights): the longer of its length and its width (HAND_BIG's note). */
 const palmOf = (h, aspect) => Math.max(imgDist(h[0], h[9], aspect), imgDist(h[5], h[17], aspect));
 
 /**
  * Which hand is which arm's, into s.side[s].hand (an index into `hands`, or -1): by how near each hand's wrist is to each pose wrist in the
  * picture, the pairing that's nearest overall, each within its arm's reach (HAND_REACH of the forearm there, at least HAND_MIN); a hand too big
- * for the shoulders, or found twice, isn't one (HAND_BIG's note), and a hand keeps its arm (HAND_STEP's note).
+ * for the shoulders, or found twice, isn't one (HAND_BIG's note), a hand keeps its arm (HAND_STEP's note) and goes on with its forearm
+ * (HAND_FOLD's note; `world`: Hand Landmarker's world points, for how much each hand points at the camera).
  */
-const matchHands = (img, hands, aspect, s) => {
+const matchHands = (img, hands, world, aspect, s) => {
     const L = s.side.l, R = s.side.r;
     L.hand = -1; R.hand = -1;
     const n = hands ? Math.min(2, hands.length) : 0;
     if (!n) return;
-    const sw = imgDist(img[11], img[12], aspect) * Math.min(HAND_TURN_MOST, 1 / Math.max(1e-6, Math.cos((s.turn * Math.PI) / 180)));
+    const sw = shouldersOf(img, aspect, s);
     const ok = (i) => !!hands[i] && hands[i].length >= 21 && !(palmOf(hands[i], aspect) > HAND_BIG * sw);
     let a = ok(0) ? 0 : -1, b = n > 1 && ok(1) ? 1 : -1;
     if (a < 0) { a = b; b = -1; }
@@ -287,17 +325,32 @@ const matchHands = (img, hands, aspect, s) => {
         const ml = hl < 0 ? -1 : moved(hl, 'l'), mr = hr < 0 ? -1 : moved(hr, 'r');
         return ml < 0 && mr < 0 ? Infinity : Math.max(0, ml) + Math.max(0, mr);
     };
-    const fits = (h, side) => dist(h, side) <= reach(side);
+    // (How much hand h's direction in the picture can be read, 0..1 (HAND_FOLD_Z's note), and how far it's folded back on side's forearm there
+    // (degrees), into fr: false where it can't be read at all.)
+    const fr = s.fold;
+    const folded = (h, side) => {
+        const e = img[POSE[side].elbow], w = hands[h][0], k = hands[h][9], hw = world && world[h];
+        if (!hw || hw.length < 21 || !inside(e, ARM_EDGE) || !sure(e, ARM_KEEP.elbow)) return false;
+        const zx = hw[9].x - hw[0].x, zy = hw[9].y - hw[0].y, zz = hw[9].z - hw[0].z, zl = Math.hypot(zx, zy, zz);
+        fr.read = zl > 1e-9 ? smooth(remap(Math.abs(zz) / zl, HAND_FOLD_Z[1], HAND_FOLD_Z[0])) : 0;
+        const fx = (w.x - e.x) * aspect, fy = w.y - e.y, hx = (k.x - w.x) * aspect, hy = k.y - w.y, fl = Math.hypot(fx, fy), hl = Math.hypot(hx, hy);
+        if (!(fr.read > 0) || !(fl >= HAND_FOLD_READ * sw) || !(hl >= HAND_FOLD_READ * palmOf(hands[h], aspect))) return false;
+        fr.deg = Math.acos(Math.max(-1, Math.min(1, (fx * hx + fy * hy) / (fl * hl)))) * (180 / Math.PI);
+        return true;
+    };
+    const fold = (h, side) => (folded(h, side) ? HAND_FOLD * sw * fr.read * smooth(remap(fr.deg, HAND_FOLD_DEG[0], HAND_FOLD_DEG[1])) : 0);
+    const fits = (h, side) => dist(h, side) <= reach(side)
+        || (folded(h, side) && fr.read === 1 && fr.deg <= HAND_FOLD_DEG[0] && imgDist(hands[h][0], img[POSE[side].elbow], aspect) <= HAND_FORE * sw);
     if (b < 0) {
         // (The nearer wrist's, the one it was on unless the other's is HAND_KEEP of a palm nearer; or the other's where the nearer can't take it.)
         const gl = goesOn(a, -1), gr = goesOn(-1, a), m = HAND_KEEP * palmOf(hands[a], aspect);
-        const dl = dist(a, 'l') - (gl < gr ? m : 0), dr = dist(a, 'r') - (gr < gl ? m : 0);
+        const dl = dist(a, 'l') + fold(a, 'l') - (gl < gr ? m : 0), dr = dist(a, 'r') + fold(a, 'r') - (gr < gl ? m : 0);
         const first = dl <= dr ? 'l' : 'r', second = first === 'l' ? 'r' : 'l';
         if (fits(a, first)) s.side[first].hand = a; else if (fits(a, second)) s.side[second].hand = a;
         return;
     }
     const m = HAND_KEEP * Math.min(palmOf(hands[a], aspect), palmOf(hands[b], aspect)), gab = goesOn(a, b), gba = goesOn(b, a);
-    const ab = dist(a, 'l') + dist(b, 'r') - (gab < gba ? m : 0), ba = dist(a, 'r') + dist(b, 'l') - (gba < gab ? m : 0);
+    const ab = dist(a, 'l') + dist(b, 'r') + fold(a, 'l') + fold(b, 'r') - (gab < gba ? m : 0), ba = dist(a, 'r') + dist(b, 'l') + fold(a, 'r') + fold(b, 'l') - (gba < gab ? m : 0);
     const [hl, hr] = ab <= ba ? [a, b] : [b, a];
     if (fits(hl, 'l')) L.hand = hl;
     if (fits(hr, 'r')) R.hand = hr;
@@ -403,7 +456,7 @@ const behindForearm = (img, world, P, aspect, s) => {
  */
 export const armsOf = (img, world, hands, handsWorld, cal, aspect, out, s) => {
     const chest = !!(img && world && img.length >= 25 && world.length >= 25) && chestOf(img, world, s);
-    if (chest) matchHands(img, hands, aspect || 1, s);
+    if (chest) matchHands(img, hands, handsWorld, aspect || 1, s);
     else { s.side.l.hand = -1; s.side.r.hand = -1; }
     for (let i = 0; i < ARM_SIDES.length; i += 1) {
         const st = s.side[ARM_SIDES[i]], hi = st.hand >= 0 ? hands[st.hand] : null;
@@ -427,6 +480,7 @@ export const armsOf = (img, world, hands, handsWorld, cal, aspect, out, s) => {
         if (st.seen) {
             // (Sent as the camera sees them, leant as the chest is; weighed against the rest in the chest's own terms.)
             between(world[P.shoulder], world[P.elbow], s.c);
+            toPicture(img[P.shoulder], e, aspect || 1, shouldersOf(img, aspect || 1, s), s.c);
             if (st.behind) behindForearm(img, world, P, aspect || 1, s); else between(world[P.elbow], world[P.wrist], s.d);
             toChest(s, s.c, st.u); toChest(s, s.d, st.f);
             put(out, k.u, toSent(s, s.c, s.c)); put(out, k.f, toSent(s, s.d, s.d));
