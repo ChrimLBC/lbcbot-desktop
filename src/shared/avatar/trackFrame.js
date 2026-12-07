@@ -21,6 +21,8 @@
  *   hsx hsy hsz the hand's direction, wrist to the middle finger's knuckle; psx psy psz the palm's facing, out of the palm (unit)
  *   cs0 .. cs4  each finger curled, thumb to little finger, 0..1
  * A frame with neither arm nor hand seen leaves them out and is sent as version 1, so an overlay from before reads it as it always did.
+ *   fl          (VT-25a) 1: no face in this frame, only an arm or hand: its face numbers are the last face's, held, and the overlay holds its face
+ *               and eases it to its idle as with no frame at all, while the arms go on. Sent only when 1 (none: a face).
  * Nothing else: no text, no names, no URLs, no moves. obs-browser hands the page `{}` for anything that isn't an object, and its JSON keeps
  * no arrays of numbers, so the frame has none.
  *
@@ -55,6 +57,7 @@ export const TRACK_KEYS = Object.freeze({
     mo: [0, 1, 2], aa: [0, 1, 2], ih: [0, 1, 2], ou: [0, 1, 2], ee: [0, 1, 2], oh: [0, 1, 2],
     bu: [0, 1, 2], bd: [0, 1, 2],
     ha: [0, 1, 2], an: [0, 1, 2], sa: [0, 1, 2], re: [0, 1, 2], su: [0, 1, 2],
+    fl: [0, 1, 0],
     ...ARM_KEYS,
 });
 const KEYS = Object.keys(TRACK_KEYS);
@@ -123,6 +126,8 @@ export const packTrack = (frame) => {
     for (const k of KEYS) {
         if (isArmKey(k)) continue;
         const n = frame && typeof frame[k] === 'number' && Number.isFinite(frame[k]) ? clampTo(frame[k], TRACK_KEYS[k]) : 0, p = 10 ** TRACK_KEYS[k][2];
+        // (`fl` only when there's no face: a face's frame is as it always was.)
+        if (k === 'fl' && !(n > 0)) continue;
         out[k] = Math.round(n * p) / p || 0;
     }
     for (const keys of sides) {

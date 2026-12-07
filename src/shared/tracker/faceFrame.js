@@ -313,3 +313,98 @@ export const makeFaceFrames = ({ filter = true, moods = 'none' } = {}) => {
         get widestLip() { return scratch.widestLip; },
     };
 };
+
+/**
+ * A hand over the face (VT-25a): the face model reads a covered face badly (on Chris's clip the head read 5° a frame at the 95th percentile and
+ * 15° at worst while a hand was over it, 1.4° and 2.4° with nothing over it), so while it's covered the head turns at most COVER_TURN_DEG_S, its
+ * lean at most COVER_LEAN_S, and its brows, mouth, moods and gaze at most COVER_SHAPE_S (each a second's worth); its blinks go as read, so a
+ * blink still shows. Once it's clear, or the face is back after it was lost (held meanwhile: makeFaceSteady's `lost`), it catches up no faster
+ * than CATCH_*: a face read again never snaps to where it is now.
+ */
+export const COVER_TURN_DEG_S = 40, COVER_LEAN_S = 0.6, COVER_SHAPE_S = 2;
+export const CATCH_TURN_DEG_S = 120, CATCH_LEAN_S = 3, CATCH_SHAPE_S = 8;
+const HEAD_KEYS = ['hy', 'hp', 'hr'], LEAN_KEYS = ['lx', 'ly', 'lz'], SHAPE_KEYS = ['bu', 'bd', 'mo', 'aa', 'ih', 'ou', 'ee', 'oh', 'ha', 'an', 'sa', 're', 'su', 'ex', 'ey'];
+const BLINK_KEYS = ['bl', 'br'], STEADY_KEYS = [...HEAD_KEYS, ...LEAN_KEYS, ...SHAPE_KEYS, ...BLINK_KEYS];
+/** The most a frame counts for, seconds: a frame after a stall turns no further than this would. */
+const STEADY_STEP_MOST_S = 0.1;
+/** A face gone longer than this, seconds, is taken afresh when it's back, not caught up to: an overlay has eased to its idle by then (its hold,
+ * 1 s, and its ease out, 0.8 s), and catching up from the old face would turn the head to it first. */
+export const STEADY_FORGET_S = 1.8;
+
+/**
+ * The face as it's sent, steadied (COVER_TURN_DEG_S's note): `step(frame, tSec, covered)` limits the frame's face numbers in place, from the
+ * last sent, while `covered` (a hand over the face) or catching up; `held(tSec)` the last sent face (a copy, or null: none yet), what a frame with
+ * no face in it carries, sent at tSec (so the next face turns from it no faster than a frame's time allows); `lost()` once the face is gone: the next one catches up from what was held (unless gone past STEADY_FORGET_S); `forget()`: the
+ * next one taken afresh (a camera opened again). Pure.
+ */
+export const makeFaceSteady = () => {
+    const last = {};
+    // (lastT: the last face sent, held or not, for a step's time; faceT: the last face seen, for how long it's been gone.)
+    let has = false, lastT = null, faceT = null, catching = false;
+    const toward = (frame, keys, most) => {
+        for (let i = 0; i < keys.length; i += 1) {
+            const k = keys[i], d = frame[k] - last[k];
+            if (d > most) frame[k] = last[k] + most; else if (d < -most) frame[k] = last[k] - most;
+        }
+    };
+    return {
+        step(frame, tSec, covered) {
+            // (The clock carries on across a lost face: a face lost every other frame still catches up, a frame's time at a time.)
+            const dt = lastT === null ? 0 : clampTo(tSec - lastT, 0, STEADY_STEP_MOST_S), gone = faceT === null ? 0 : tSec - faceT;
+            lastT = tSec; faceT = tSec;
+            if (gone > STEADY_FORGET_S) catching = false;
+            if (has && gone <= STEADY_FORGET_S && (covered || catching)) {
+                const turn = (covered ? COVER_TURN_DEG_S : CATCH_TURN_DEG_S) * dt, lean = (covered ? COVER_LEAN_S : CATCH_LEAN_S) * dt;
+                const shape = (covered ? COVER_SHAPE_S : CATCH_SHAPE_S) * dt;
+                // (The head as one turn: its three angles scaled back together, so it keeps the way it's turning.)
+                const dy = frame.hy - last.hy, dp = frame.hp - last.hp, dr = frame.hr - last.hr, d = Math.sqrt(dy * dy + dp * dp + dr * dr);
+                let far = d > turn + 1e-9;
+                if (far) { const s = turn / d; frame.hy = last.hy + dy * s; frame.hp = last.hp + dp * s; frame.hr = last.hr + dr * s; }
+                for (let i = 0; i < LEAN_KEYS.length; i += 1) far = far || Math.abs(frame[LEAN_KEYS[i]] - last[LEAN_KEYS[i]]) > lean + 1e-9;
+                toward(frame, LEAN_KEYS, lean);
+                for (let i = 0; i < SHAPE_KEYS.length; i += 1) far = far || Math.abs(frame[SHAPE_KEYS[i]] - last[SHAPE_KEYS[i]]) > shape + 1e-9;
+                toward(frame, SHAPE_KEYS, shape);
+                // (The eyes' blinks go as read while covered; catching up, they catch up too, at about a blink's own pace.)
+                if (catching && !covered) toward(frame, BLINK_KEYS, shape);
+                // (Covered, it catches up once clear.)
+                if (covered) catching = true; else if (!far) catching = false;
+            } else catching = false;
+            for (let i = 0; i < STEADY_KEYS.length; i += 1) last[STEADY_KEYS[i]] = Number(frame[STEADY_KEYS[i]]) || 0;
+            has = true;
+            return frame;
+        },
+        held(tSec) { if (!has) return null; if (tSec != null) lastT = tSec; const o = {}; for (let i = 0; i < STEADY_KEYS.length; i += 1) o[STEADY_KEYS[i]] = last[STEADY_KEYS[i]]; return o; },
+        lost() { if (has) catching = true; },
+        forget() { has = false; catching = false; lastT = null; faceT = null; },
+    };
+};
+
+/** How much a face's box is grown each side (a share of its width, height) for a hand over it. */
+export const COVER_GROW = 0.1;
+/** The least of a hand's points (Hand Landmarker's 21) inside the grown box for it to be over the face; of Pose's hand points (15-22), seen. */
+export const COVER_POINTS = 3, COVER_POSE_POINTS = 2;
+/** A face's points' box, [left, right, top, bottom] (0..1 across the picture), into `out`, or null: none. */
+export const faceBoxOf = (lm, out = [0, 0, 0, 0]) => {
+    if (!lm || !lm.length) return null;
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (let i = 0; i < lm.length; i += 1) { const p = lm[i]; if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x; if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y; }
+    out[0] = x0; out[1] = x1; out[2] = y0; out[3] = y1;
+    return out;
+};
+/** Whether a hand is over the face's box `box` (faceBoxOf's): `hands` Hand Landmarker's hands (each 21 points), else `pose` Pose's 33 (its hand points, seen). */
+export const coveredBy = (box, hands, pose) => {
+    if (!box) return false;
+    const gx = (box[1] - box[0]) * COVER_GROW, gy = (box[3] - box[2]) * COVER_GROW;
+    const inBox = (p) => p && p.x >= box[0] - gx && p.x <= box[1] + gx && p.y >= box[2] - gy && p.y <= box[3] + gy;
+    if (hands && hands.length) {
+        for (let h = 0; h < hands.length; h += 1) {
+            let n = 0;
+            for (let i = 0; i < hands[h].length; i += 1) if (inBox(hands[h][i]) && (n += 1) >= COVER_POINTS) return true;
+        }
+        return false;
+    }
+    if (!pose) return false;
+    let n = 0;
+    for (let i = 15; i <= 22 && i < pose.length; i += 1) if ((pose[i].visibility == null || pose[i].visibility >= 0.5) && inBox(pose[i]) && (n += 1) >= COVER_POSE_POINTS) return true;
+    return false;
+};

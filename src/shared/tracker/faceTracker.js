@@ -11,7 +11,8 @@
  *                                     folder's URL; model: face_landmarker.task's URL (a string or URL), or its bytes (a Uint8Array or an
  *                                     ArrayBuffer: a page on file:// can't fetch);
  *                                     moods: faceFrame's MOOD_MODES, 'none' by default)
- *   t.read(source, nowMs)  the frame for the source's frame now (trackFrame's, version 1), or null: no new frame, or no face in it (t.face false).
+ *   t.read(source, nowMs)  the frame for the source's frame now (trackFrame's), or null: no new frame, or no face in it (t.face false; with arms
+ *                          on, only when no arm is seen either).
  *                          source: a <video> (nowMs: performance.now() unless given), or a camera's VideoFrame (a MediaStreamTrackProcessor's:
  *                          it reads whether the page is drawn or not; nowMs: its own capture time unless given). The caller still owns the
  *                          VideoFrame: close it whatever read returns, or the camera stalls. One tracker reads one kind of source (a new
@@ -28,9 +29,12 @@
  * each model's own (the face's unless given).
  *   t.pose                Pose's 33 points of the last frame (x, y 0..1, visibility), or null: for a preview; t.hands  each hand's 21, or null
  *   t.armsSeen()          { arms: { l, r }, hands: { l, r } }: which sides the last frame saw (hands: the index into t.hands, or -1)
+ *   t.covered             whether a hand was over the face in the last frame (its face then steadied: faceFrame's COVER_TURN_DEG_S)
+ * With arms on, a frame with no face but an arm or hand seen is still sent (VT-25a: a hand over the face mustn't stop the arms): its face the last
+ * one, held, and `fl` 1, so an overlay holds its face and eases it to its idle as it would with no frame, while the arms go on.
  *   t.calibrate()         also takes the arms' rest (its `arms`); t.timing() also { pose, hands, total }, each model's time
  */
-import { makeFaceFrames, lipGapOf } from './faceFrame.js';
+import { makeFaceFrames, lipGapOf, makeFaceSteady, faceBoxOf, coveredBy } from './faceFrame.js';
 import { makeArmFrames } from './armFrame.js';
 import { packTrack } from '../avatar/trackFrame.js';
 
@@ -80,11 +84,15 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
         for (const m of [poser, landmarker]) { try { if (m) m.close(); } catch { /* closed */ } }
         throw e;
     }
-    const frames = makeFaceFrames({ filter, moods }), arms = poser ? makeArmFrames({ filter }) : null, armOut = {};
+    const frames = makeFaceFrames({ filter, moods }), arms = poser ? makeArmFrames({ filter }) : null, armOut = {}, steady = makeFaceSteady();
+    // (The face's box as last seen, for a hand over it: kept while the face is gone, as a hand that hides it is still where it was.)
+    let box = null, covered = false;
+    const boxNow = [0, 0, 0, 0];
     const shapes = {}, faceT = timesRing(), poseT = timesRing(), handT = timesRing(), allT = timesRing();
     let lastVideoTime = -1, lastAt = -1, matrix = null, face = false, closed = false, frameBase = 0, landmarks = null, poseR = null, handR = null, aspect = 1, lip = null;
     const t = {
         get face() { return face; },
+        get covered() { return covered; },
         /** The last face read, as MediaPipe gave it: { shapes (name → score), matrix (16, column-major) }, or null. */
         get raw() { return matrix ? { shapes: { ...shapes }, matrix: matrix.slice(), lip } : null; },
         get landmarks() { return face ? landmarks : null; },
@@ -112,7 +120,9 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
                 // again, as for a face lost.)
                 frameBase = lastAt + 33 - video.timestamp / 1000;
                 now = lastAt + 33;
-                if (face) { frames.lost(); if (arms) arms.lost(); }
+                if (face) frames.lost();
+                steady.forget();
+                if (arms) arms.lost();
             }
             // (Its timestamps only go forward: MediaPipe's video mode tracks from one frame to the next.)
             const at = now > lastAt ? now : lastAt + 1;
@@ -133,20 +143,28 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
             const cats = r && r.faceBlendshapes && r.faceBlendshapes[0] && r.faceBlendshapes[0].categories;
             const m = r && r.facialTransformationMatrixes && r.facialTransformationMatrixes[0];
             landmarks = (r && r.faceLandmarks && r.faceLandmarks[0]) || null;
+            if (landmarks && faceBoxOf(landmarks, boxNow)) box = boxNow;
+            covered = !!poser && coveredBy(box, handR && handR.landmarks, poseR && poseR.landmarks && poseR.landmarks[0]);
             if (!cats || !m || !m.data) {
-                // (No face: nothing sent, and the filters start again where the face is when it's back. The overlay holds, then eases to its idle.)
-                if (face) { frames.lost(); if (arms) arms.lost(); }
+                // (No face: its filters start again where it is when it's back, caught up to from the face held (makeFaceSteady). With arms on, an
+                // arm or hand still seen is sent with the face held and `fl`: the overlay holds the face, then eases it to its idle, as it would
+                // with no frame at all, while the arms go on. With none seen, nothing is sent: the overlay holds, then eases everything.)
+                if (face) { frames.lost(); steady.lost(); }
                 face = false;
-                return null;
+                const heldFace = arms ? steady.held(at / 1000) : null;
+                if (!heldFace) { if (arms) arms.lost(); return null; }
+                const out = packTrack(Object.assign(heldFace, arms.frame(poseR, handR, at / 1000, aspect, armOut), { fl: 1 }));
+                return out.v === 1 ? null : out;
             }
             face = true;
             for (let i = 0; i < cats.length; i += 1) shapes[cats[i].categoryName] = cats[i].score;
             matrix = Array.from(m.data);
             // (The lips' own gap too: jawOpen reads a mouth opened by the jaw, not one opened by the lips (faceFrame's LIP_SHUT).)
             lip = lipGapOf(landmarks, aspect);
-            const sent = frames.frame(shapes, matrix, at / 1000, lip);
-            // (The arms ride on a face's frame: with no face nothing is sent, the arms with it. A side unseen is left out by packTrack.)
-            return arms ? packTrack(Object.assign(sent, arms.frame(poseR, handR, at / 1000, aspect, armOut))) : sent;
+            // (A hand over the face: the face read is steadied, and caught up to once it's clear or back: makeFaceSteady.)
+            const sent = steady.step(frames.frame(shapes, matrix, at / 1000, lip), at / 1000, covered);
+            // (A side unseen is left out by packTrack.)
+            return packTrack(arms ? Object.assign(sent, arms.frame(poseR, handR, at / 1000, aspect, armOut)) : sent);
         },
         calibrate() {
             if (!face || !matrix) return null;
