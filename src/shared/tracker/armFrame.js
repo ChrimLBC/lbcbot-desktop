@@ -102,10 +102,12 @@ export const HAND_STEP = 0.06, HAND_GONE_FRAMES = 3, HAND_KEEP = 0.5;
  * the forearm is at least HAND_FOLD_READ of the shoulders' width in the picture and the hand at least HAND_FOLD_READ of its palm, and leant on
  * less as the hand points along the camera's line (its world wrist to middle knuckle's share along it, HAND_FOLD_Z's from, none past its to,
  * eased): a fist punched at the camera has its knuckle anywhere about its wrist in the picture (his clip, 43-54 s: 0.75-0.96 along the line;
- * the waving hands 0.05-0.61). A hand that goes on with a forearm (within HAND_FOLD_DEG's from, read in full) is in that arm's reach to
- * HAND_FORE shoulder widths from its elbow, however short Pose has the forearm (28.0 s: Pose's wrist half way up the forearm).
+ * the waving hands 0.05-0.61). A hand that goes on with a forearm (within HAND_FOLD_DEG's from, read in full), its wrist along Pose's
+ * forearm (within HAND_FORE_DEG from the elbow, that forearm at least half HAND_FOLD_READ long), is in that arm's reach to HAND_FORE shoulder
+ * widths from its elbow, however short Pose has the forearm (28.0 s: Pose's wrist half way up the forearm); a hand within an arm's own reach
+ * goes there first.
  */
-export const HAND_FOLD = 1, HAND_FOLD_DEG = Object.freeze([100, 130]), HAND_FOLD_READ = 0.35, HAND_FOLD_Z = Object.freeze([0.5, 0.7]), HAND_FORE = 1.25;
+export const HAND_FOLD = 1, HAND_FOLD_DEG = Object.freeze([100, 130]), HAND_FOLD_READ = 0.35, HAND_FOLD_Z = Object.freeze([0.5, 0.7]), HAND_FORE = 1.25, HAND_FORE_DEG = 30;
 /**
  * Each finger's bend (the sum of its joints' bends, degrees) read as open and as curled: thumb, then index to little finger. The thumb's two
  * joints past its base bend less than a finger's three.
@@ -282,12 +284,12 @@ const toPicture = (sh, e, aspect, sw, v) => {
     const px = (e.x - sh.x) * aspect, py = sh.y - e.y, pl = Math.hypot(px, py), q = Math.hypot(v[0], v[1]);
     const k = sw > 1e-6 ? smooth(remap(pl / sw, ELBOW_READ[0], ELBOW_READ[1])) : 0;
     if (!(k > 0) || !(q > 1e-9)) return v;
-    let x = v[0] / q + (px / pl - v[0] / q) * k, y = v[1] / q + (py / pl - v[1] / q) * k;
-    const l = Math.hypot(x, y);
-    if (l > 1e-9) { x /= l; y /= l; } else { x = px / pl; y = py / pl; }
-    v[0] = x * q; v[1] = y * q;
+    // (Turned by k of the angle between them, so it turns as evenly as k grows.)
+    const x = v[0] / q, y = v[1] / q, a = Math.atan2(x * py - y * px, x * px + y * py) * k, c = Math.cos(a), sn = Math.sin(a);
+    v[0] = (x * c - y * sn) * q; v[1] = (x * sn + y * c) * q;
     return v;
 };
+const FORE_COS = Math.cos((HAND_FORE_DEG * Math.PI) / 180);
 /** A hand's palm in the picture (heights): the longer of its length and its width (HAND_BIG's note). */
 const palmOf = (h, aspect) => Math.max(imgDist(h[0], h[9], aspect), imgDist(h[5], h[17], aspect));
 
@@ -339,21 +341,29 @@ const matchHands = (img, hands, world, aspect, s) => {
         return true;
     };
     const fold = (h, side) => (folded(h, side) ? HAND_FOLD * sw * fr.read * smooth(remap(fr.deg, HAND_FOLD_DEG[0], HAND_FOLD_DEG[1])) : 0);
-    const fits = (h, side) => dist(h, side) <= reach(side)
-        || (folded(h, side) && fr.read === 1 && fr.deg <= HAND_FOLD_DEG[0] && imgDist(hands[h][0], img[POSE[side].elbow], aspect) <= HAND_FORE * sw);
+    const fits = (h, side) => dist(h, side) <= reach(side);
+    // (Hand h on along side's forearm, past its reach: HAND_FOLD's note.)
+    const along = (h, side) => {
+        const e = img[POSE[side].elbow], pw = img[POSE[side].wrist], w = hands[h][0];
+        const px = (pw.x - e.x) * aspect, py = pw.y - e.y, pl = Math.hypot(px, py), qx = (w.x - e.x) * aspect, qy = w.y - e.y, ql = Math.hypot(qx, qy);
+        if (!(pl >= 0.5 * HAND_FOLD_READ * sw) || !(ql > 1e-9) || !(ql <= HAND_FORE * sw)) return false;
+        if (!((px * qx + py * qy) / (pl * ql) >= FORE_COS)) return false;
+        return folded(h, side) && fr.read === 1 && fr.deg <= HAND_FOLD_DEG[0];
+    };
     if (b < 0) {
         // (The nearer wrist's, the one it was on unless the other's is HAND_KEEP of a palm nearer; or the other's where the nearer can't take it.)
         const gl = goesOn(a, -1), gr = goesOn(-1, a), m = HAND_KEEP * palmOf(hands[a], aspect);
         const dl = dist(a, 'l') + fold(a, 'l') - (gl < gr ? m : 0), dr = dist(a, 'r') + fold(a, 'r') - (gr < gl ? m : 0);
         const first = dl <= dr ? 'l' : 'r', second = first === 'l' ? 'r' : 'l';
         if (fits(a, first)) s.side[first].hand = a; else if (fits(a, second)) s.side[second].hand = a;
+        else if (along(a, first)) s.side[first].hand = a; else if (along(a, second)) s.side[second].hand = a;
         return;
     }
     const m = HAND_KEEP * Math.min(palmOf(hands[a], aspect), palmOf(hands[b], aspect)), gab = goesOn(a, b), gba = goesOn(b, a);
     const ab = dist(a, 'l') + dist(b, 'r') + fold(a, 'l') + fold(b, 'r') - (gab < gba ? m : 0), ba = dist(a, 'r') + dist(b, 'l') + fold(a, 'r') + fold(b, 'l') - (gba < gab ? m : 0);
     const [hl, hr] = ab <= ba ? [a, b] : [b, a];
-    if (fits(hl, 'l')) L.hand = hl;
-    if (fits(hr, 'r')) R.hand = hr;
+    if (fits(hl, 'l') || along(hl, 'l')) L.hand = hl;
+    if (fits(hr, 'r') || along(hr, 'r')) R.hand = hr;
 };
 
 /** One finger's bend: the sum of the angles at its knuckle, middle and last joints (degrees), from the hand's world points. */
