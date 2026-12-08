@@ -567,26 +567,45 @@ async function realObs(url, password) {
         // 3. Calibrate: saved, used. Pressed right after the switch (VT-16): the tracker that reads the arms is still loading, or has read no
         // face yet, so it's taken on that tracker's first face (pressed so before VT-16, it was dropped, or saved without the arms' rest: 2 of
         // 6 runs on 2026-12-06).
+        // (VT-25e: a press counts 3 s down over the preview, "Look at the screen", then reads the face alone; nothing around it moves.)
+        const box = () => page.evaluate(() => ['vt-calibrate', 'vt-view', 'vt-state'].map((id) => { const r = document.getElementById(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(','); }).join(' '));
+        const boxBefore = await box();
         const pressAt = Date.now();
         await page.click('#vt-calibrate');
+        const counting = await page.evaluate(() => ({ shown: !document.getElementById('vt-countdown').hidden, n: document.getElementById('vt-countdown-n').textContent,
+            say: document.querySelector('#vt-countdown .vt-countdown__say').textContent, pressed: document.getElementById('vt-calibrate').getAttribute('aria-pressed') }));
+        const boxCounting = await box();
+        await shot('4a-calibrate-counting');
+        check('Calibrate counts down in place over the preview ("Look at the screen"), pressed while it counts; nothing around it moves',
+            counting.shown && /^[123]$/.test(counting.n) && counting.say === 'Look at the screen' && counting.pressed === 'true' && boxCounting === boxBefore, { ...counting, boxBefore, boxCounting });
         const tookAt = await until(async () => (await page.evaluate(() => document.getElementById('vt-calibrate').classList.contains('is-ok'))) && Date.now(), 20000, 20);
         await shot('4-calibrated');
         const cal = await until(() => { const s = settingsNow(); return s.vtuber && s.vtuber.calibration; }, 3000);
         const calTracker = await stats().then((s) => s.landmarker);
         check(`Calibrate right after Arms and Hands are switched: one press, taken by the new tracker (${tookAt ? tookAt - pressAt : '-'
-        } ms after the press), saved on this computer (v1, the head's rest and its eyes; the arms' rest beside it)`,
-        !!tookAt && !!cal && cal.v === 1 && Array.isArray(cal.rot) && cal.rot.length === 9 && !!cal.arms && cal.arms.v === 1 && !!calTracker && !!calTracker.pose && !calTracker.hands,
+        } ms after the press), saved on this computer (v1, the head's rest and its eyes; no arm rest: they rest hanging, VT-25e)`,
+        !!tookAt && !!cal && cal.v === 1 && Array.isArray(cal.rot) && cal.rot.length === 9 && !('arms' in cal) && !!calTracker && !!calTracker.pose && !calTracker.hands,
         cal && { v: cal.v, t: cal.t, arms: cal.arms, took: !!tookAt });
-        // A Calibrate with Arms off reads no arms: the head's rest is taken again, the arms' saved before kept (not lost to a later Arms on).
+        // A Calibrate with Arms off: the head's rest is taken again.
         await page.click('#vt-arms');
         await until(async () => { const l = (await stats()).landmarker; return l && !l.pose && l.frames >= 5; }, 20000, 100);
+        // (Pressed again while it counts: called off.)
+        await page.click('#vt-calibrate');
+        await page.click('#vt-calibrate');
+        const calledOff = await page.evaluate(() => document.getElementById('vt-countdown').hidden && document.getElementById('vt-calibrate').getAttribute('aria-pressed') === 'false');
         await page.click('#vt-calibrate');
         const headOf = (c) => JSON.stringify([c.rot, c.t]);
-        const cal2 = await until(() => { const c = settingsNow().vtuber.calibration; return c && headOf(c) !== headOf(cal) && c; }, 3000);
-        check('…and one with Arms off takes the head\'s rest again and keeps the arms\' rest saved before', !!cal2 && JSON.stringify(cal2.arms) === JSON.stringify(cal.arms),
-            cal2 && { arms: cal2.arms || null });
+        const cal2 = await until(() => { const c = settingsNow().vtuber.calibration; return c && headOf(c) !== headOf(cal) && c; }, 7000);
+        check('…pressed again while it counts, called off; and one with Arms off takes the head\'s rest again',
+            calledOff && !!cal2 && !('arms' in cal2), cal2 && { calledOff, arms: cal2.arms || null });
+        // An arm rest sent with a Calibrate (as v1.3.18 saved one, perhaps raised: a hand on the mouse) isn't kept: the arms rest hanging.
+        const raised = { u: [-0.383, -0.17, 0.908], f: [0.345, 0.824, 0.45] };
+        const back = await page.evaluate((c) => window.lbcbot.vtuber.update({ calibration: c }), { ...cal2, arms: { v: 1, l: null, r: raised } });
         await page.click('#vt-arms');
         await until(async () => { const l = (await stats()).landmarker; return l && l.pose && !l.hands; }, 20000, 100);
+        const savedNow = settingsNow().vtuber.calibration || {};
+        check('an arm rest sent with a Calibrate (a raised one, as v1.3.18 could save) is dropped, the head\'s kept',
+            !!back && !!back.calibration && !('arms' in back.calibration) && !('arms' in savedNow) && headOf(savedNow) === headOf(cal2), { arms: savedNow.arms || null });
 
         // 4. A mood's button, then its shortcut.
         const moodIn = async (key, ms = 3000) => until(() => {

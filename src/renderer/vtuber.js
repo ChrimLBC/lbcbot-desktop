@@ -38,6 +38,9 @@ const READ_FAILS = 30;
 /** A Calibrate the tracker can't take yet (Arms or Hands just switched: the one reading them still loading, or no face read yet) waits for
  *  the next face this long, from the press or from that tracker taking over. */
 const CAL_WAIT_MS = 2000;
+/** Calibrate counts this many seconds down on the preview before it reads your face (VT-25e: read on the press, it read you reaching for
+ *  the button). */
+const CAL_COUNT_S = 3;
 
 const state = {
     ready: false, // init has read the settings and stopped main
@@ -69,6 +72,9 @@ const state = {
     loading: 0,
     /** A Calibrate waiting for the next face: taken on it until then (performance.now()), 0 none. */
     calDue: 0,
+    /** Calibrate's countdown: when it ends (performance.now()), 0 none; and its timer. */
+    calCount: 0,
+    calTimer: 0,
     delegate: '',
     lastFaceAt: -Infinity,
     face: false,
@@ -220,6 +226,7 @@ function release() {
     stopStream(state.stream);
     stopStream(state.opening);
     if (state.tracker) { try { state.tracker.close(); } catch { /* closed */ } }
+    endCount();
     Object.assign(state, { stream: null, opening: null, reader: null, tracker: null, face: false, loading: 0, calDue: 0 });
     const pic = $('vt-pic');
     pic.getContext('2d').clearRect(0, 0, pic.width, pic.height);
@@ -397,14 +404,13 @@ function readingOf(t, vf, inHand, readMs, f) {
         }
         if (world && world.length === POSE_POINTS) {
             for (let i = 0; i < POSE_POINTS; i += 1) { const q = world[i], j = POSE_POINTS * 5 + i * 3; p[j] = q.x; p[j + 1] = q.y; p[j + 2] = q.z; }
-            // Each arm's rest before the gate: its angles from the calibrated rest (hanging if none) and the weight they make, unfloored.
+            // Each arm's rest before the gate: its angles from hanging (the rest every arm has: Calibrate sets the face) and the weight they
+            // make, unfloored.
             const now = armCalibrationOf(pose, world, w > 0 && h > 0 ? w / h : 1, { l: true, r: true });
-            const rest = (state.settings && state.settings.calibration && state.settings.calibration.arms) || null;
             ['l', 'r'].forEach((side, s) => {
                 const c = now[side];
                 if (!c) return;
-                const r = (rest && rest[side]) || HANG;
-                const u = angleDeg(c.u, r.u), fa = angleDeg(c.f, r.f);
+                const u = angleDeg(c.u, HANG.u), fa = angleDeg(c.f, HANG.f);
                 rec.g[s * 3] = u; rec.g[s * 3 + 1] = fa; rec.g[s * 3 + 2] = smooth(remap(Math.max(u, fa), REST_NEAR_DEG, REST_AWAY_DEG));
             });
         }
@@ -486,7 +492,7 @@ async function retrack() {
     try {
         if (run !== state.run || swap !== state.swap || state.phase !== 'on') { try { t.close(); } catch { /* closed */ } return; }
         try {
-            if (state.settings && state.settings.calibration) t.setCalibration(state.settings.calibration);
+            if (state.settings && state.settings.calibration) t.setCalibration(state.settings.calibration); // (the face's alone: main drops a saved arm rest)
             t.setMoods(trackOptions().moods); // (the smile as it is now: switched while this one loaded, it's this one's too)
         } catch {
             try { t.close(); } catch { /* closed */ }
@@ -500,6 +506,40 @@ async function retrack() {
     }
 }
 
+/** Calibrate pressed: counted down in place on the preview ("Look at the screen"), then taken; pressed again while it counts, or Stop, calls it off. */
+function calPress() {
+    if (state.calCount) {
+        endCount();
+        paint();
+        return;
+    }
+    if (state.phase !== 'on' || !state.face) return;
+    state.calCount = performance.now() + CAL_COUNT_S * 1000;
+    tickCount();
+}
+
+function tickCount() {
+    clearTimeout(state.calTimer);
+    if (!state.calCount) return;
+    const left = state.calCount - performance.now();
+    if (left <= 0) {
+        endCount();
+        paint();
+        calibrate().catch(() => { /* not taken: the button didn't flash */ });
+        return;
+    }
+    $('vt-countdown-n').textContent = String(Math.ceil(left / 1000));
+    paint();
+    // (Next when the shown second changes.)
+    state.calTimer = setTimeout(tickCount, left - (Math.ceil(left / 1000) - 1) * 1000 + 5);
+}
+
+function endCount() {
+    clearTimeout(state.calTimer);
+    state.calCount = 0;
+    state.calTimer = 0;
+}
+
 async function calibrate() {
     // (Arms or Hands just switched: the tracker that reads them takes it, on its first face. Pressed with no face in view, the next face.)
     const c = !state.loading && state.tracker && state.tracker.calibrate();
@@ -508,14 +548,12 @@ async function calibrate() {
         return;
     }
     state.calDue = 0;
-    // (A Calibrate that reads no arms (Arms off, or no shoulders in the picture) keeps their rest saved before, not lost. One that sees the
-    // chest: an arm out of the picture rests hanging.)
-    const was = state.settings && state.settings.calibration;
-    if ((!c.arms || (!c.arms.l && !c.arms.r)) && was && was.arms) {
-        c.arms = was.arms;
-        state.tracker.setCalibration(c); // (the running tracker had just set its arms to none: given the kept rest back)
-    }
+    // (The face only: the arms keep the usual hanging rest, as VTube Studio's and Warudo's Calibrate (VT-25e). Arms at rest are mostly out
+    // of the picture or in the lap, and a raised one taken as rest held the avatar's arm down while it was up. The tracker read them too,
+    // so it's given the face back alone.)
+    if (c.arms) { delete c.arms; state.tracker.setCalibration(c); }
     flash($('vt-calibrate'));
+    paint();
     // (Taken at once, so a tracker still loading (Arms or Hands switched) starts with it too.)
     state.settings = { ...(state.settings || {}), calibration: c };
     try {
@@ -652,9 +690,13 @@ function paint() {
     }
     $('vt-camera-name').textContent = !many && state.cameras.length ? state.cameras[0].name : '';
 
-    // Calibrate needs a face in view; it keeps its place while it can't.
-    $('vt-calibrate').classList.toggle('is-away', !(on && state.face));
-    $('vt-calibrate').disabled = !(on && state.face);
+    // Calibrate needs a face in view; it keeps its place while it can't. Counting down, it's pressed (a press calls it off) and the count is
+    // over the preview's middle.
+    const counting = on && !!state.calCount;
+    $('vt-calibrate').classList.toggle('is-away', !(on && (state.face || counting)));
+    $('vt-calibrate').disabled = !(on && (state.face || counting));
+    $('vt-calibrate').setAttribute('aria-pressed', String(counting));
+    $('vt-countdown').hidden = !counting;
 
     // Save the last 2 minutes: while it runs (it keeps its place while it can't); the frame counter beside it in the preview, and where the
     // last save went.
@@ -719,7 +761,7 @@ function paint() {
 function wire() {
     // (Not before init has told main to stop: a Start in that moment would be undone by it.)
     $('vt-go').addEventListener('click', () => { if (state.ready) (state.phase === 'off' ? start() : stop()); });
-    $('vt-calibrate').addEventListener('click', calibrate);
+    $('vt-calibrate').addEventListener('click', calPress);
     $('vt-save').addEventListener('click', saveRecord);
     $('vt-saved').addEventListener('click', () => { if (state.saved && state.saved.ok) api.showRecord(); });
     api.onRecordSaved((r) => { if (r && r.file) { showSaved({ ok: true, ...r }); if (state.phase === 'on') flash($('vt-save')); } });
@@ -734,6 +776,7 @@ function wire() {
     $('vt-camera').addEventListener('change', async (e) => {
         const id = e.target.value;
         const pick = ++state.pick;
+        if (state.calCount) { endCount(); paint(); } // (a Calibrate counting down is called off: it was for the other camera's picture)
         state.settings = await api.update({ cameraId: id });
         if (state.phase !== 'on' || pick !== state.pick) return;
         const run = state.run;

@@ -69,10 +69,11 @@ const validHotkey = (accel) => {
 const ARMS_DEFAULT = true, HANDS_DEFAULT = false;
 
 /**
- * The page's saved settings, read back (or written) checked: what isn't right is dropped. `readCalibration`: faceFrame's; `readArmCalibration`:
- * armFrame's (a Calibrate's arms' rest, kept beside the face's when it reads).
+ * The page's saved settings, read back (or written) checked: what isn't right is dropped. `readCalibration`: faceFrame's. A Calibrate is the
+ * face's alone (VT-25e, as VTube Studio's and Warudo's): an arm rest saved before (perhaps taken with an arm raised) is dropped, the arms rest
+ * hanging.
  */
-const cleanSettings = (raw, readCalibration, readArmCalibration) => {
+const cleanSettings = (raw, readCalibration) => {
     const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const hotkeys = {};
     const given = r.hotkeys && typeof r.hotkeys === 'object' ? r.hotkeys : {};
@@ -81,8 +82,7 @@ const cleanSettings = (raw, readCalibration, readArmCalibration) => {
         hotkeys[m] = k === '' ? '' : validHotkey(k) ? k : DEFAULT_HOTKEYS[m];
     }
     const calibration = (r.calibration && readCalibration && readCalibration(r.calibration)) || null;
-    const arms = calibration && readArmCalibration && r.calibration.arms ? readArmCalibration(r.calibration.arms) : null;
-    if (arms) calibration.arms = arms;
+    if (calibration) delete calibration.arms;
     return {
         cameraId: typeof r.cameraId === 'string' && r.cameraId.length <= 256 ? r.cameraId : '',
         calibration,
@@ -359,15 +359,15 @@ class Vtuber {
 
     /** The saved page settings, checked. */
     async settings() {
-        const { frame, arms } = await this.ready();
-        return cleanSettings(this.load(), frame.readCalibration, arms && arms.readArmCalibration);
+        const { frame } = await this.ready();
+        return cleanSettings(this.load(), frame.readCalibration);
     }
 
     /** Save a change to the page's settings (the camera, a Calibrate, a hotkey, the smile): checked, merged, written. Answers what's saved. */
     async update(patch) {
-        const { frame, arms } = await this.ready();
-        const readCalibration = frame.readCalibration, readArms = arms && arms.readArmCalibration;
-        const now = cleanSettings(this.load(), readCalibration, readArms);
+        const { frame } = await this.ready();
+        const readCalibration = frame.readCalibration;
+        const now = cleanSettings(this.load(), readCalibration);
         const p = patch && typeof patch === 'object' ? patch : {};
         const next = cleanSettings({
             ...now,
@@ -377,7 +377,7 @@ class Vtuber {
             ...(typeof p.arms === 'boolean' ? { arms: p.arms } : {}),
             ...(typeof p.hands === 'boolean' ? { hands: p.hands } : {}),
             hotkeys: { ...now.hotkeys, ...(p.hotkeys && typeof p.hotkeys === 'object' ? p.hotkeys : {}) },
-        }, readCalibration, readArms);
+        }, readCalibration);
         this.save(next);
         if (this.tracking && ['calibration', 'smile', 'arms', 'hands'].some((k) => Object.prototype.hasOwnProperty.call(p, k))) {
             this.ring.event('settings', settingsOf(next), this.mono());

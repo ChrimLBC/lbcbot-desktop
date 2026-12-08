@@ -32,7 +32,9 @@
  *   t.covered             whether a hand was over the face in the last frame (its face then steadied: faceFrame's COVER_TURN_DEG_S)
  * With arms on, a frame with no face but an arm or hand seen is still sent (VT-25a: a hand over the face mustn't stop the arms): its face the last
  * one, held, and `fl` 1, so an overlay holds its face and eases it to its idle as it would with no frame, while the arms go on.
- *   t.calibrate()         also takes the arms' rest (its `arms`); t.timing() also { pose, hands, total }, each model's time
+ *   t.calibrate()         also takes the arms' rest (its `arms`), each arm's only while it hangs (VT-25e: armFrame's REST_HANG_DEG); t.timing()
+ *                         also { pose, hands, total }, each model's time
+ *   t.armsNotHanging()    { l, r }: the arms the last Calibrate, or the saved one given, had not hanging (each rests hanging instead): for a hint
  */
 import { makeFaceFrames, lipGapOf, makeFaceSteady, faceBoxOf, coveredBy } from './faceFrame.js';
 import { makeArmFrames } from './armFrame.js';
@@ -104,6 +106,7 @@ export const makeFaceTracker = async ({ vision, wasm, model, delegate = 'GPU', f
         /** Each hand's handedness as Hand Landmarker read it ([label, score], the picture's, so a camera's unmirrored frames have them swapped), or null: for checks. */
         get handedness() { const h = handR && (handR.handedness || handR.handednesses); return h && h.length ? h.map((c) => (c && c[0] ? [c[0].categoryName, c[0].score] : null)) : null; },
         armsSeen() { return arms ? arms.seen() : { arms: { l: false, r: false }, hands: { l: -1, r: -1 } }; },
+        armsNotHanging() { return arms ? arms.notHanging() : { l: false, r: false }; },
         read(video, nowMs) {
             // (A VideoFrame has its own capture time, in µs, and is always whole: it's the clock too, so frames read in a burst are as far apart
             // as they were taken; a <video>, its currentTime and readyState, on the page's clock.)

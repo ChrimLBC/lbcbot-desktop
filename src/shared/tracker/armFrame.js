@@ -58,6 +58,14 @@ export const ARM_HELD_S = (TRACK_HOLD_MS + TRACK_OUT_MS) / 1000;
 /** An arm within REST_NEAR_DEG of its rest (its upper arm and forearm each) is at rest, `a` 0; past REST_AWAY_DEG, 1; eased between. */
 export const REST_NEAR_DEG = 12, REST_AWAY_DEG = 30;
 /**
+ * A Calibrate takes an arm's rest only while it hangs (VT-25e): its upper arm within REST_HANG_DEG.u of straight down and its forearm within
+ * REST_HANG_DEG.f, the chest's terms. One that isn't keeps the default rest (hanging); a saved one that isn't is ignored, never changed. His
+ * Calibrate, pressed with the mouse, had his right hand on it as "rest" (80° / 145°). Set from his clips' records: an arm hanging in the picture
+ * reads up to 45° / 111° (Pose's world brings a hanging forearm toward the camera), one lowered to the picture's edge 37° / 57°; forearms on
+ * the lap (84°) are a rest, a forearm up or an upper arm forward (elbows on the desk) isn't.
+ */
+export const REST_HANG_DEG = { u: 60, f: 120 };
+/**
  * A hand behind the head (VT-19): its elbow seen up beside the head, at least BEHIND_UP shoulder widths above its shoulder in the picture, its
  * wrist hidden (under ARM_KEEP's to start, ARM_ON's to stay) within BEHIND_NEAR of the head's middle (the ears'), and no Hand Landmarker hand
  * there. Its forearm is sent to a wrist BEHIND_BACK_M (metres) behind the head's middle (behindForearm); the arm is seen while it holds, turning at most BEHIND_DEG_S into and out of the guess, and is read again the moment
@@ -164,6 +172,40 @@ const FINGERS = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [0, 9, 10, 11, 12], [0, 13, 1
 /** The arm keys' filters, One Euro [minCutoff Hz, beta]: the directions steadier than the face's lean (VT-15: 1.5, 1.0 had the drawn wrist shaking 0.84% of the height at p95 holding still; 1.0, 0.5 has 0.64%, and a wave keeps 95% of its swing), the fingers quicker. */
 export const ARM_FILTERS = { dir: [1.0, 0.5], curl: [2.5, 1.5] };
 
+/**
+ * VT-25e (h11, Chris's call 12-07, "ship it so I can try"): an upper arm's or forearm's way filtered as a whole, handed over: at rest slow
+ * (minCutoff Hz); once what's read is past enterDeg from what it sends, quick (moveCutoff Hz) till its turn speed (rad/s, filtered at
+ * dCutoff Hz) has stayed under exitSp for exitS s. Unfed past gapS, it starts again as read. VT-25d's screening on his PC's clip 1 (drawn,
+ * AvatarSample_A): lag 2.35 to 1.34 frames, steadiness at rest 1.79 to 2.52. ARM_FILTERS.vec null: the per-part One Euro (dir) as before.
+ */
+ARM_FILTERS.vec = { minCutoff: 0.5, enterDeg: 8, moveCutoff: 6, dCutoff: 4, exitSp: 1.5, exitS: 0.25 };
+export const dirFilterOf = ({ minCutoff = 0.5, enterDeg = 8, moveCutoff = 6, dCutoff = 4, exitSp = 1.5, exitS = 0.25, gapS = 0.5 } = {}) => {
+    const x = [0, 0, 0], vel = [0, 0, 0], enter = 2 * Math.sin((enterDeg * Math.PI) / 360);
+    let on = false, last = 0, move = false, slowFor = 0;
+    const al = (c, dt) => 1 / (1 + 1 / (2 * Math.PI * c * dt));
+    const f = (v, t) => {
+        if (!on || !(t - last <= gapS)) { x[0] = v[0]; x[1] = v[1]; x[2] = v[2]; vel.fill(0); last = t; on = true; move = false; slowFor = 0; return v; }
+        const dt = t - last;
+        if (dt > 0) {
+            last = t;
+            const ad = al(dCutoff, dt);
+            for (let j = 0; j < 3; j += 1) vel[j] += ad * ((v[j] - x[j]) / dt - vel[j]);
+            if (!move) {
+                if (Math.hypot(v[0] - x[0], v[1] - x[1], v[2] - x[2]) > enter) { move = true; slowFor = 0; }
+            } else {
+                slowFor = Math.hypot(vel[0], vel[1], vel[2]) < exitSp ? slowFor + dt : 0;
+                if (slowFor >= exitS) move = false;
+            }
+            const a = al(move ? moveCutoff : minCutoff, dt);
+            for (let j = 0; j < 3; j += 1) x[j] += a * (v[j] - x[j]);
+        }
+        v[0] = x[0]; v[1] = x[1]; v[2] = x[2];
+        return v;
+    };
+    f.reset = () => { on = false; move = false; slowFor = 0; };
+    return f;
+};
+
 // Each side's keys, in armKeysOf's order: a, u xyz, f xyz, n, h xyz, p xyz, c0..c4 (built once: no string made per frame).
 const K = {};
 for (const s of ARM_SIDES) {
@@ -197,6 +239,9 @@ const weightOf = (u, f, rest, s) => {
     s.b[0] = rest ? rest.f[0] : 0; s.b[1] = rest ? rest.f[1] : -1; s.b[2] = rest ? rest.f[2] : 0;
     return Math.max(ARM_SEEN, smooth(remap(Math.max(angleDeg(u, s.a), angleDeg(f, s.b)), REST_NEAR_DEG, REST_AWAY_DEG)));
 };
+
+/** Whether a Calibrate's side ({ u, f }: units, the chest's terms) hangs: REST_HANG_DEG's note. */
+export const restHangs = (r) => !!r && !!r.u && !!r.f && angleDeg(r.u, HANG.u) <= REST_HANG_DEG.u && angleDeg(r.f, HANG.f) <= REST_HANG_DEG.f;
 
 const sideScratch = () => ({ seen: false, run: 0, hand: -1, lone: -1, behind: false, u: vec(), f: vec(), lx: 0, ly: 0, ago: Infinity, hid: 0 });
 /** The scratch armsOf works in: made once per tracker. */
@@ -577,6 +622,15 @@ export const makeArmFrames = ({ filter = true } = {}) => {
     // back after a frame or two lost was held where it was on the overlay meanwhile, so it turns from there no faster than a frame's worth.)
     let lastT = null;
     let cal = null;
+    // (Which sides the last Calibrate, or the saved one given, had not hanging: left resting hanging, REST_HANG_DEG's note.)
+    const notHanging = { l: false, r: false };
+    const hangingOnly = (c) => {
+        for (const side of ARM_SIDES) {
+            notHanging[side] = !!(c && c[side]) && !restHangs(c[side]);
+            if (notHanging[side]) c[side] = null;
+        }
+        return c;
+    };
     // (When each side was last seen, seconds: one lost longer than ARM_HELD_S comes back as read, not turned from where it was lost (the
     // overlay has eased it to rest meanwhile, and its filters have started again).)
     const seenT = { l: null, r: null };
@@ -596,10 +650,11 @@ export const makeArmFrames = ({ filter = true } = {}) => {
         for (const q of k.c) raw[q] = 0;
         raw[k.a] = 0; raw[k.n] = 0;
     }
+    const fv = ARM_FILTERS.vec ? { l: { u: dirFilterOf(ARM_FILTERS.vec), f: dirFilterOf(ARM_FILTERS.vec) }, r: { u: dirFilterOf(ARM_FILTERS.vec), f: dirFilterOf(ARM_FILTERS.vec) } } : null;
     const held = { ...raw }; // (what an unseen side keeps sending: its last, filtered)
     // (`most`: the most it may turn from what was last sent, radians, or none.)
-    const filterVec = (keys, t, most) => {
-        for (let j = 0; j < 3; j += 1) s.a[j] = f[keys[j]](raw[keys[j]], t);
+    const filterVec = (keys, t, most, vf) => {
+        if (vf) { for (let j = 0; j < 3; j += 1) s.a[j] = raw[keys[j]]; vf(s.a, t); } else for (let j = 0; j < 3; j += 1) s.a[j] = f[keys[j]](raw[keys[j]], t);
         unit(s.a);
         if (most > 0) limitTurn(held, keys, s.a, most, s.b);
         for (let j = 0; j < 3; j += 1) held[keys[j]] = s.a[j];
@@ -621,7 +676,7 @@ export const makeArmFrames = ({ filter = true } = {}) => {
                         wasBehind[ARM_SIDES[i]] = st.behind;
                         const dt = lastT === null || fresh ? 0 : tSec - lastT, most = dt > 0 ? ((turn * Math.PI) / 180) * Math.min(dt, ARM_STEP_MOST_S) : 0;
                         seenT[ARM_SIDES[i]] = tSec;
-                        filterVec(k.u, tSec, most); filterVec(k.f, tSec, most);
+                        filterVec(k.u, tSec, most, fv && fv[ARM_SIDES[i]].u); filterVec(k.f, tSec, most, fv && fv[ARM_SIDES[i]].f);
                         // (Its `a` from the arm filtered, not the raw points: noise of a few degrees near its rest moves a raw one a lot; in the
                         // chest's own terms, as its rest is, filtered there (VT-11: a chest's turn into what's sent isn't taken for a move).)
                         const w = fw[ARM_SIDES[i]];
@@ -648,18 +703,22 @@ export const makeArmFrames = ({ filter = true } = {}) => {
             lastT = filter ? tSec : null;
             return out;
         },
-        /** The arms now taken as resting (returned to save), from a Pose result. */
+        /** The arms now taken as resting (returned to save), from a Pose result: an arm seen not hanging rests hanging (none saved). */
         calibrate(pose, aspect) {
             const img = pose && pose.landmarks && pose.landmarks[0], world = pose && pose.worldLandmarks && pose.worldLandmarks[0];
-            cal = img && world ? armCalibrationOf(img, world, aspect, { l: s.side.l.seen, r: s.side.r.seen }) : { v: 1, l: null, r: null };
+            cal = hangingOnly(img && world ? armCalibrationOf(img, world, aspect, { l: s.side.l.seen, r: s.side.r.seen }) : { v: 1, l: null, r: null });
             return cal;
         },
-        setCalibration(saved) { cal = readArmCalibration(saved); return !!cal; },
+        /** A saved Calibrate used (read afresh: the saved object isn't changed), a side not hanging ignored. */
+        setCalibration(saved) { cal = hangingOnly(readArmCalibration(saved)); return !!cal; },
         get calibrated() { return !!(cal && (cal.l || cal.r)); },
+        /** { l, r }: the sides the last Calibrate, or the saved one given, had not hanging (each resting hanging instead). */
+        notHanging() { return { l: notHanging.l, r: notHanging.r }; },
         /** Which sides were seen in the last frame: { l, r } arms and { l, r } hands (for a preview). */
         seen() { return { arms: { l: s.side.l.seen, r: s.side.r.seen }, hands: { l: s.side.l.hand, r: s.side.r.hand } }; },
         lost() {
             for (const q of Object.keys(f)) f[q].reset();
+            if (fv) for (const side of ARM_SIDES) { fv[side].u.reset(); fv[side].f.reset(); }
             for (const side of ARM_SIDES) { for (const g of fw[side]) g.reset(); s.side[side].seen = false; s.side[side].run = 0; s.side[side].behind = false; s.side[side].ago = Infinity; wasBehind[side] = false; }
             lastT = null; seenT.l = null; seenT.r = null; fin.l.t = null; fin.r.t = null;
             s.turnF.reset();

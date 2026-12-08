@@ -386,21 +386,19 @@ test('the Arms and Hands switches: saved when true or false, anything else leave
     assert.deepEqual([cleanSettings({ arms: 'no', hands: null }, null).arms, cleanSettings({ hands: 'on' }, null).hands], [ARMS_DEFAULT, HANDS_DEFAULT]);
 });
 
-test("a Calibrate's arms' rest: kept beside the face's, checked by armFrame; junk arms dropped and the face's kept", async () => {
+test("a Calibrate is the face's alone (VT-25e): an arm rest sent or saved before (a raised one) is dropped, the face's kept", async () => {
     const { v } = setup();
-    const { frame, arms } = await v.ready();
+    const { frame } = await v.ready();
     const cal = frame.calibrationOf({ jawOpen: 0.05 }, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -45, 1]);
-    const rest = { v: 1, l: { u: [0, -2, 0.5], f: [0, 0, 3] }, r: { u: ['x', 0, 0], f: [0, 1, 0] }, extra: 'x' };
-    const saved = await v.update({ calibration: { ...cal, arms: rest } });
-    assert.deepEqual(saved.calibration.arms, arms.readArmCalibration(rest));
-    assert.equal(saved.calibration.arms.r, null);
-    assert.equal(saved.calibration.arms.extra, undefined);
-    assert.ok(Math.abs(Math.hypot(...saved.calibration.arms.l.f) - 1) < 1e-9, 'directions made unit');
-    assert.deepEqual((await v.settings()).calibration.arms, saved.calibration.arms);
-    const junk = await v.update({ calibration: { ...cal, arms: { v: 9 } } });
-    assert.deepEqual(junk.calibration, frame.readCalibration(cal));
-    assert.equal(junk.calibration.arms, undefined);
-    assert.equal((await v.update({ calibration: { arms: rest } })).calibration, null, 'arms alone are no Calibrate');
+    const raised = { v: 1, l: { u: [0, -1, 0], f: [0, -1, 0] }, r: { u: [0.6, 0.2, 0.77], f: [0, 0.9, 0.43] } };
+    const saved = await v.update({ calibration: { ...cal, arms: raised } });
+    assert.deepEqual(saved.calibration, frame.readCalibration(cal));
+    assert.equal('arms' in saved.calibration, false);
+    const old = setup({ saved: { calibration: { ...cal, arms: raised } } }).v; // (as v1.3.18 saved it)
+    const read = await old.settings();
+    assert.equal(read.calibration && 'arms' in read.calibration, false, 'a rest saved before is not read back');
+    assert.deepEqual(read.calibration, frame.readCalibration(cal));
+    assert.equal((await v.update({ calibration: { arms: raised } })).calibration, null, 'arms alone are no Calibrate');
 });
 
 test('a frame with arms and hands (version 2) goes to OBS as numbers only: directions made unit, curls clamped, a side not seen left out', async () => {
