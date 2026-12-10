@@ -211,17 +211,19 @@ async function bitrateCheck() {
     }
     const tO = await newLaneReader();
     let floor = [], touch = [];
-    // (The models' own floor: a frame with ±1 of 255 added at random to each channel, a change no one can see, read against the frame.)
+    // (The models' own floor: a frame with -1, 0 or +1 of 255 added at random to each channel, a change no one can see, read against
+    // the same frame through the same canvas untouched, so only the touch differs.)
     const touchCanvas = still && job.touch ? new OffscreenCanvas(16, 16) : null;
-    const touched = (vf) => {
+    const touchPair = (vf) => {
         const W = vf.displayWidth, H = vf.displayHeight;
         if (touchCanvas.width !== W) { touchCanvas.width = W; touchCanvas.height = H; }
         const c = touchCanvas.getContext('2d', { willReadFrequently: true });
         c.drawImage(vf, 0, 0);
         const img = c.getImageData(0, 0, W, H), d = img.data;
-        for (let i = 0; i < d.length; i += 4) { const n = (Math.random() * 3) | 0; d[i] += n - 1; d[i + 1] += ((n + 1) % 3) - 1; d[i + 2] += ((n + 2) % 3) - 1; }
+        const ref = new VideoFrame(touchCanvas, { timestamp: vf.timestamp });
+        for (let i = 0; i < d.length; i += 4) { d[i] += ((Math.random() * 3) | 0) - 1; d[i + 1] += ((Math.random() * 3) | 0) - 1; d[i + 2] += ((Math.random() * 3) | 0) - 1; }
         c.putImageData(img, 0, 0);
-        return new VideoFrame(touchCanvas, { timestamp: vf.timestamp });
+        return [ref, new VideoFrame(touchCanvas, { timestamp: vf.timestamp })];
     };
     const lanes = [];
     for (const bitrate of job.rates) {
@@ -257,7 +259,11 @@ async function bitrateCheck() {
         before.set(vf.timestamp, a);
         // (The floor: the first frames read twice, unencoded; in still mode it should be 0.)
         if (still && frames < 30 && a) floor = L.jointDistances(a, joints(tO, vf), floor);
-        if (touchCanvas && a && frames % 2 === 0) { const t = touched(vf), b = joints(tO, t); t.close(); if (b) L.jointDistances(a, b, touch); }
+        if (touchCanvas && a && frames % 2 === 0) {
+            const [r, t] = touchPair(vf), x = joints(tO, r), y = joints(tO, t);
+            r.close(); t.close();
+            if (x && y) L.jointDistances(x, y, touch);
+        }
         for (const lane of lanes) {
             const key = vf.timestamp - lane.lastKey >= 1e6;
             if (key) lane.lastKey = vf.timestamp;

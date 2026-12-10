@@ -144,15 +144,23 @@ function chestOf(track) {
     return xs.map((v) => L.quantile(v, 0.5));
 }
 
-/** Whether `p` (made or not yet) is `root` or inside it, links followed: from p's nearest existing folder. */
-function isUnder(p, root) {
+/**
+ * Whether `p` (made or not yet) is in a git checkout: `root` (this one) or any folder with a .git above it, links followed and the
+ * disk's own letter case (realpath.native) from p's nearest existing folder.
+ */
+function inACheckout(p, root) {
     let at = path.resolve(p), rest = '';
     while (!fs.existsSync(at)) { rest = path.join(path.basename(at), rest); at = path.dirname(at); }
-    const real = path.join(fs.realpathSync(at), rest), top = fs.realpathSync(root);
-    return real === top || real.startsWith(top + path.sep);
+    const real = path.join(fs.realpathSync.native(at), rest), top = fs.realpathSync.native(root);
+    if (real === top || real.startsWith(top + path.sep)) return true;
+    for (let d = fs.realpathSync.native(at); ; d = path.dirname(d)) {
+        if (fs.existsSync(path.join(d, '.git'))) return true;
+        if (path.dirname(d) === d) return false;
+    }
 }
 
 function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7 }) {
+    out = path.resolve(out); // (checked and made as one path)
     if (!(nCams >= 2 && nCams <= 4)) throw new Error('--cams 2 to 4');
     const src = readJson(motionFile);
     let track, motion;
@@ -165,7 +173,7 @@ function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7 }) {
     const cams = PAPER_CAMS.slice(0, nCams).map((c) => S.makeCamera({ ...c, target, jitterMs: 8 }));
     const end = track.t0 + (track.samples.length - 1) * (1000 / track.hz);
     // (A scene made from his records is local only: never inside the repo, where it could be committed.)
-    if (isUnder(out, path.join(__dirname, '..'))) throw new Error('--out is inside the repo: scenes live in the app\'s data');
+    if (inACheckout(out, path.join(__dirname, '..'))) throw new Error('--out is inside a git checkout: scenes live in the app\'s data');
     fs.mkdirSync(path.dirname(out), { recursive: true, mode: 0o700 });
     fs.mkdirSync(out, { mode: 0o700 }); // (EEXIST: never into a scene that's there)
     const readId = `paper-${modelId}-s${seed}`;

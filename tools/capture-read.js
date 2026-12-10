@@ -19,8 +19,8 @@
  *     the bitrate check (risk 5): the same frames read before encoding and after encoding at each rate (Mbps) with the capture window's
  *     encoder settings, the joints' distances (px) as p50 / p99 a rate. Each frame is read on its own (the tracker's pose and hand models in
  *     IMAGE mode), so the distances are the picture's; --video reads as the reader does, where any change to a frame also moves where the
- *     tracker looks next. --touch also reads every other frame with ±1 of 255 added to each channel: the models' own floor, a change no
- *     one can see, to set the compression's numbers against.
+ *     tracker looks next. --touch also reads every other frame with -1, 0 or +1 of 255 added at random to each channel, against the
+ *     same frame through the same canvas untouched: the models' own floor, a change no one can see, to set the compression's against.
  *
  * Run it under the timing lock (lockf -k -t 1800 /private/tmp/claude-501/gamefeel-timing.lock node tools/capture-read.js …).
  */
@@ -34,10 +34,12 @@ if (!process.versions.electron) {
     // (From Node: Electron runs this same file as its main.)
     const { spawn } = require('child_process');
     const electron = require(path.join(ROOT, 'node_modules', 'electron'));
-    const env = { ...process.env };
+    // (Electron's profile in a folder made here and removed after it exits, however it ends.)
+    const home = fs.mkdtempSync(path.join(require('os').tmpdir(), 'capread-'));
+    const env = { ...process.env, CAPREAD_HOME: home };
     delete env.ELECTRON_RUN_AS_NODE;
     const child = spawn(electron, [__filename, ...process.argv.slice(2)], { stdio: 'inherit', env });
-    child.on('exit', (code) => process.exit(code == null ? 1 : code));
+    child.on('exit', (code) => { fs.rmSync(home, { recursive: true, force: true }); process.exit(code == null ? 1 : code); });
     return;
 }
 
@@ -56,7 +58,7 @@ const LIMIT_MS = Number(process.env.CAPTURE_READ_LIMIT_MS || 4 * 3600 * 1000);
 const DELEGATE = opt('delegate', 'CPU') === 'GPU' ? 'GPU' : 'CPU';
 
 const log = (...a) => console.log(...a);
-const fail = (why) => { console.error(`capture-read: ${why}`); app.exit(2); };
+const fail = (why) => { const e = new Error(why); e.exitCode = 2; throw e; };
 
 function trackerBuild(delegate) {
     const source = JSON.parse(fs.readFileSync(path.join(ROOT, 'src/shared/SOURCE.json'), 'utf8')).commit;
@@ -66,11 +68,13 @@ function trackerBuild(delegate) {
     return { id, source, mediapipe, modelsSha, delegate, filter: true, reads: 'face+pose(lite)+hands', models: L.MODEL_FILES };
 }
 
+let jobCount = 0;
 /** One hidden window running `job` (the page: capture-read-page.mjs); resolves with its 'done' message. */
 function runWindow(job, onProgress) {
-    const jobFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'capread-job-')), 'job.json');
-    fs.writeFileSync(jobFile, JSON.stringify(job), { mode: 0o600 });
-    const drop = () => fs.rmSync(path.dirname(jobFile), { recursive: true, force: true });
+    // (In this process's own profile folder (0700), which its maker removes even if the process is killed.)
+    const jobFile = path.join(home, `job-${(jobCount += 1)}.json`);
+    fs.writeFileSync(jobFile, JSON.stringify(job), { mode: 0o600, flag: 'wx' });
+    const drop = () => fs.rmSync(jobFile, { force: true });
     return new Promise((resolve, reject) => {
         const win = new BrowserWindow({
             show: false, width: 320, height: 240, paintWhenInitiallyHidden: true,
@@ -148,7 +152,8 @@ function runPart(job, onProgress) {
         const resultFile = path.join(job.out, `.part-${job.k}-${job.part}.bin`);
         const env = { ...process.env };
         delete env.ELECTRON_RUN_AS_NODE;
-        const child = spawn(process.execPath, [__filename, '--part', Buffer.from(JSON.stringify({ ...job, resultFile })).toString('base64')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+        const partHome = fs.mkdtempSync(path.join(os.tmpdir(), 'capread-part-'));
+        const child = spawn(process.execPath, [__filename, '--part', Buffer.from(JSON.stringify({ ...job, resultFile, home: partHome })).toString('base64')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
         partProcs.add(child);
         const tail = [];
         const keep = (text) => { for (const l of String(text).split('\n')) if (l.trim()) { tail.push(l); if (tail.length > 30) tail.shift(); } };
@@ -166,6 +171,7 @@ function runPart(job, onProgress) {
         child.on('exit', (code, sig) => {
             clearTimeout(timer);
             partProcs.delete(child);
+            fs.rmSync(partHome, { recursive: true, force: true });
             try {
                 if (code !== 0) throw new Error(`part ${job.k}.${job.part} ended (${code == null ? sig : code}): ${tail.filter((l) => /capture-read|Error/.test(l)).slice(-3).join(' | ')}`);
                 resolve(v8.deserialize(fs.readFileSync(resultFile)));
@@ -291,11 +297,14 @@ async function bitrateCheck() {
 }
 
 app.dock && app.dock.hide();
-// (Each process keeps its Chromium profile apart (the app's and the other parts'), and removes it at the end.)
-const home = fs.mkdtempSync(path.join(os.tmpdir(), opt('part') ? 'capread-part-' : 'capread-'));
+// (Each process keeps its Chromium profile apart (the app's and the other parts'), in a folder its maker made and removes: the Node
+// wrapper for the main process, the main process for a part.)
+const partJob = opt('part') ? JSON.parse(Buffer.from(opt('part'), 'base64').toString('utf8')) : null;
+const ownHome = !partJob && !process.env.CAPREAD_HOME;
+const home = partJob ? partJob.home : process.env.CAPREAD_HOME || fs.mkdtempSync(path.join(os.tmpdir(), 'capread-'));
 app.setPath('userData', home);
 async function runOnePart() {
-    const job = JSON.parse(Buffer.from(opt('part'), 'base64').toString('utf8'));
+    const job = partJob;
     const m = await runWindow(job, (p) => process.stdout.write(`CAPREAD ${JSON.stringify(p)}\n`));
     fs.writeFileSync(job.resultFile, v8.serialize(m), { mode: 0o600, flag: 'wx' });
 }
@@ -303,12 +312,12 @@ async function runOnePart() {
 app.on('window-all-closed', () => {});
 app.whenReady().then(async () => {
     try {
-        if (opt('part')) await runOnePart(); else if (flag('bitrate') || opt('bitrate')) await bitrateCheck(); else await readSession();
-        fs.rmSync(home, { recursive: true, force: true });
+        if (partJob) await runOnePart(); else if (flag('bitrate') || opt('bitrate')) await bitrateCheck(); else await readSession();
+        if (ownHome) fs.rmSync(home, { recursive: true, force: true });
         app.exit(0);
     } catch (e) {
-        console.error(e && e.stack || e);
-        fs.rmSync(home, { recursive: true, force: true });
-        app.exit(1);
+        console.error(e && e.exitCode ? `capture-read: ${e.message}` : (e && e.stack) || e);
+        if (ownHome) fs.rmSync(home, { recursive: true, force: true });
+        app.exit((e && e.exitCode) || 1);
     }
 });
