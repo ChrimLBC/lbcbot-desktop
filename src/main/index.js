@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, shell, screen, session, desktopCapturer, systemPreferences, globalShortcut, webContents } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, screen, session, desktopCapturer, systemPreferences, globalShortcut, webContents, MessageChannelMain, powerSaveBlocker } = require('electron');
 const path = require('node:path');
 const store = require('./store');
 const sites = require('./sites');
@@ -16,6 +16,7 @@ const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
 const { RECORD_DIR } = require('./vtuberRecord');
+const { VtuberCapture, CAPTURE_DIR } = require('./vtuberCapture');
 const {
     DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview, guestMayLoad, otherMayUse,
 } = require('./capturePolicy');
@@ -86,6 +87,8 @@ let mainWindow = null;
 let lbcbot = null;
 /** The VTuber page's main half (vtuber.js): its frames to OBS, its hotkeys, its saved settings. */
 let vtuber = null;
+/** VTuber capture's recording engine (vtuberCapture.js): one session at a time, in its own hidden window. CAP-2's card drives it from main. */
+let capture = null;
 /** The record the VTuber page saved last (its "Show it" opens the folder there). */
 let lastRecord = null;
 let testRunDone = false;
@@ -166,6 +169,8 @@ function createWindow() {
     mainWindow.webContents.on('render-process-gone', () => { if (vtuber) vtuber.stop(); });
     mainWindow.on('closed', () => {
         mainWindow = null;
+        // (A capture session goes with the app's window: its hidden window would keep the app open.)
+        if (capture) capture.stop('main window closed');
         // (The page's camera went with it: its hotkeys and OBS listeners go too.)
         if (vtuber) vtuber.stop();
     });
@@ -425,14 +430,16 @@ function registerPickerIpc() {
 function applyMainWindowCameraPolicy() {
     const own = (contents) => !!mainWindow && !mainWindow.isDestroyed() && contents === mainWindow.webContents
         && contents.getURL().startsWith('file://');
+    // (The one widening, CAP-1: the capture window, only while main holds a session it started. Video only, as for the page.)
+    const capturing = (contents) => !!capture && capture.holds(contents);
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
         if (!CAPTURE_PERMISSIONS.has(permission)) return callback(true);
         const types = (details && details.mediaTypes) || [];
-        const ok = own(contents) && permission === 'media' && types.length > 0 && types.every((t) => t === 'video');
-        if (!ok) log(`Denied ${permission}: only the VTuber page may use a camera, and only the camera`);
+        const ok = (own(contents) || capturing(contents)) && permission === 'media' && types.length > 0 && types.every((t) => t === 'video');
+        if (!ok) log(`Denied ${permission}: only the VTuber page (or a capture session) may use a camera, and only the camera`);
         callback(ok);
     });
-    session.defaultSession.setPermissionCheckHandler((contents, permission) => !CAPTURE_PERMISSIONS.has(permission) || own(contents));
+    session.defaultSession.setPermissionCheckHandler((contents, permission) => !CAPTURE_PERMISSIONS.has(permission) || own(contents) || capturing(contents));
 }
 
 /**
@@ -1979,6 +1986,22 @@ app.whenReady().then(async () => {
     applySessionUserAgent();
     // Same timing requirement, same reason: a handler set after a WebContents exists does not govern it.
     applyPermissionPolicy();
+    capture = new VtuberCapture({
+        root: path.join(app.getPath('userData'), CAPTURE_DIR),
+        app: { name: 'LBCBot', version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, arch: process.arch, electron: process.versions.electron, chrome: process.versions.chrome },
+        BrowserWindow, MessageChannelMain, powerSaveBlocker, log,
+        html: path.join(__dirname, '..', 'renderer', 'vtuberCapture.html'),
+        preload: path.join(__dirname, '..', 'preload', 'vtuberCapture.js'),
+        // (Stand-in cameras, and the check's hooks, only in a hidden test run from source.)
+        allowStandins: TEST.hidden,
+    });
+    if (TEST.hidden) {
+        global.__vtuberCapture = {
+            start: (o) => capture.start(o), stop: () => capture.stop(), status: () => capture.status(),
+            setFree: (n) => { capture.testFree = n; },
+            pid: () => (capture.s && capture.s.win && !capture.s.win.isDestroyed() ? capture.s.win.webContents.getOSProcessId() : null),
+        };
+    }
     applyMainWindowCameraPolicy();
     // Before any window can load Twitch: one signed-out page is enough to lock a dashboard behind a Windows dialog.
     applyTwitchPasskeyPolicy(session.fromPartition(DASHBOARD_PARTITION));
@@ -2046,8 +2069,13 @@ app.on('web-contents-created', (_event, contents) => {
 
 // Distinguishes "the user closed this dashboard" from "the app is shutting down with it open" — the two mean
 // opposite things for whether it should come back next launch. See the window's close handler.
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
     isQuitting = true;
+    // (A capture session running: its files closed first, then the quit goes on.)
+    if (capture && capture.running) {
+        event.preventDefault();
+        capture.stop('quit').finally(() => app.quit());
+    }
 });
 
 // (The VTuber page's hotkeys are the system's while it tracks: given back on the way out, whatever stopped it.)
