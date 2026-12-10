@@ -36,7 +36,7 @@ test('a camera file only for a camera number in range', async () => {
 
 test('start options: only cameras by device id, 30 or 60 fps, a bitrate in range; stand-ins only in a check', () => {
     const ok = C.cleanStart({ cameras: [{ deviceId: 'a', fps: 60, path: '/etc/passwd' }, { deviceId: 'b' }] });
-    assert.deepEqual(ok, { cameras: [{ k: 0, deviceId: 'a', fps: 60 }, { k: 1, deviceId: 'b' }], bitrate: C.BITRATE.default });
+    assert.deepEqual(ok, { cameras: [{ k: 0, deviceId: 'a', fps: 60 }, { k: 1, deviceId: 'b' }], bitrate: C.BITRATE.default, front: null, pageOrigin: null });
     const no = (o, why, allowStandins = false) => assert.ok(C.cleanStart(o, { allowStandins }).why, why);
     no(null, 'nothing');
     no({ cameras: [] }, 'no camera');

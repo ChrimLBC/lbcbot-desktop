@@ -142,6 +142,7 @@ async function pump(cam) {
             cam.encoder.configure(conf);
             Object.assign(cam, { conf, codec: conf.codec, cfgW: meta.w, cfgH: meta.h, forceKey: true });
         }
+        thumb(cam, f);
         const key = cam.forceKey || cam.lastKey === null || f.timestamp - cam.lastKey >= cfg.keyEveryUs || f.timestamp < cam.lastKey;
         if (key) { cam.lastKey = f.timestamp; cam.forceKey = false; }
         try {
@@ -153,6 +154,32 @@ async function pump(cam) {
         }
         f.close();
     }
+}
+
+/**
+ * The card's preview (CAP-2): twice a second, the frame being recorded as a 160 px wide JPEG, to main as a copy (never a transfer list).
+ * From a clone of the frame, so the encoder's own is closed as before; one at a time a camera, skipped while the last is still being made.
+ */
+const THUMB_W = 160, THUMB_EVERY_MS = 500;
+function thumb(cam, f) {
+    const now = performance.now();
+    if (cam.thumbBusy || now - (cam.thumbAt || -Infinity) < THUMB_EVERY_MS || !f.displayWidth || !f.displayHeight) return;
+    cam.thumbBusy = true;
+    cam.thumbAt = now;
+    const h = Math.max(2, Math.round((THUMB_W * f.displayHeight) / f.displayWidth));
+    const copy = f.clone();
+    createImageBitmap(copy, { resizeWidth: THUMB_W, resizeHeight: h, resizeQuality: 'low' })
+        .then((bmp) => {
+            copy.close(); // (the camera's frame back to its pool at once)
+            if (!cam.thumbCanvas || cam.thumbCanvas.height !== h) cam.thumbCanvas = new OffscreenCanvas(THUMB_W, h);
+            cam.thumbCanvas.getContext('2d').drawImage(bmp, 0, 0);
+            bmp.close();
+            return cam.thumbCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.6 });
+        })
+        .then((blob) => blob.arrayBuffer())
+        .then((data) => { if (!stopping && !cam.dead) send({ type: 'thumb', k: cam.k, data }); })
+        .catch(() => { /* no preview this time */ })
+        .finally(() => { copy.close(); cam.thumbBusy = false; });
 }
 
 /** A camera that can't go on (gone, or its encoder failed): what it held goes out as dropped; the others go on. */

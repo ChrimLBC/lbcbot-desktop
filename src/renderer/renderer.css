@@ -1633,3 +1633,54 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .vt-view__state.pill--on { background: linear-gradient(rgba(52, 211, 153, 0.16), rgba(52, 211, 153, 0.16)), rgba(10, 12, 18, 0.78); }
 .vt-view__state.pill--warn { background: linear-gradient(rgba(251, 191, 36, 0.16), rgba(251, 191, 36, 0.16)), rgba(10, 12, 18, 0.78); }
 .vt-view__state.pill--off { background: linear-gradient(rgba(107, 114, 128, 0.2), rgba(107, 114, 128, 0.2)), rgba(10, 12, 18, 0.78); }
+
+/* ---- The Capture card (test tools, CAP-2) -------------------------------------------------------------------------------------- */
+/* Recording, shown on every pane: a red dot and the time on the VTuber nav item. */
+.nav__rec { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; padding: 1px 7px; border-radius: 999px; background: rgba(248, 113, 113, 0.16); color: var(--bad); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.nav__rec[hidden] { display: none; }
+.nav__rec-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--bad); animation: vt-cap-blink 1.2s steps(2, start) infinite; }
+@keyframes vt-cap-blink { to { visibility: hidden; } }
+
+.vt-cap__disk { opacity: 1; color: var(--muted); }
+.vt-cap__disk.is-bad { color: var(--bad); }
+.vt-cap__cams { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+.vt-cap__cam { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.vt-cap__pic { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 8px; background: #0d0e12; }
+.vt-cap__pic video, .vt-cap__pic canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
+.vt-cap__pic video { transform: scaleX(-1); }
+.vt-cap__cam.is-out .vt-cap__pic { opacity: 0.45; }
+.vt-cap__rate { position: absolute; right: 6px; bottom: 6px; height: 20px; padding: 0 7px; border-radius: 999px; background: rgba(15, 17, 22, 0.78); color: var(--ink); font-size: 11.5px; line-height: 20px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vt-cap__rate.is-bad { color: var(--bad); }
+.vt-cap__rate[hidden], .vt-cap__why[hidden] { display: none; }
+.vt-cap__why { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; margin: 0; padding: 8px 12px; background: rgba(13, 14, 18, 0.82); color: var(--bad); font-size: 12.5px; text-align: center; }
+.vt-cap__row { display: flex; align-items: center; gap: 8px; min-width: 0; height: 24px; padding: 0 2px; }
+.vt-cap__inc { display: flex; flex: 1 1 auto; align-items: center; gap: 7px; min-width: 0; color: var(--ink); font-size: 13px; cursor: pointer; }
+.vt-cap__inc span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.vt-cap__inc input, .vt-cap__front input { flex: 0 0 auto; width: 15px; height: 15px; margin: 0; accent-color: var(--brand); }
+.vt-cap__front { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.vt-cap__front:has(input:checked) { color: var(--accent); }
+.vt-cap__front.is-away { visibility: hidden; }
+.vt-cap__none { margin: 2px 0 0; padding: 18px 12px; border-radius: 8px; background: #0d0e12; color: var(--muted); font-size: 13px; text-align: center; }
+.vt-cap__none[hidden], .vt-cap__prompt[hidden], .vt-cap__time[hidden], .vt-cap__step[hidden] { display: none; }
+
+.vt-cap__prompt { margin-top: 12px; padding: 10px 14px 12px; border-radius: 8px; background: rgba(var(--accent-rgb), 0.07); }
+.vt-cap__now { display: flex; align-items: baseline; gap: 10px; color: var(--ink); font-size: 17px; line-height: 1.35; }
+.vt-cap__n { flex: 0 0 auto; color: var(--accent); font-size: 13px; font-variant-numeric: tabular-nums; }
+.vt-cap__next { min-height: 18px; margin-top: 6px; overflow: hidden; color: var(--muted); font-size: 12.5px; white-space: nowrap; text-overflow: ellipsis; }
+.vt-cap__left { height: 3px; margin-top: 9px; overflow: hidden; border-radius: 2px; background: rgba(255, 255, 255, 0.08); }
+.vt-cap__left span { display: block; width: 0; height: 100%; background: var(--accent); }
+.vt-cap__prompt.is-paused .vt-cap__left span { background: var(--faint); }
+
+.vt-cap__bar { gap: 8px; margin: 12px 0 0; }
+.vt-cap__bar .icon-btn { flex: 0 0 auto; margin-left: 0; }
+.vt-cap__rec { color: var(--bad); }
+.vt-cap__rec svg { width: 16px; height: 16px; }
+.vt-cap__rec .vt-cap__stop-icon, .vt-cap__rec.is-running .vt-cap__rec-icon { display: none; }
+.vt-cap__rec.is-running .vt-cap__stop-icon { display: block; }
+.vt-cap__rec.is-running { color: var(--ink); border-color: rgba(248, 113, 113, 0.6); }
+.vt-cap__time { min-width: 44px; color: var(--bad); font-size: 13px; font-variant-numeric: tabular-nums; }
+.vt-cap__pause .vt-cap__play-icon, .vt-cap__step[aria-pressed="true"] .vt-cap__pause-icon { display: none; }
+.vt-cap__step[aria-pressed="true"] .vt-cap__play-icon { display: block; }
+.vt-cap__step .vt-cap__play-icon { display: none; }
+.vt-cap__msg { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--muted); font-size: 12.5px; white-space: nowrap; text-overflow: ellipsis; }
+.vt-cap__msg.is-bad { color: var(--bad); }

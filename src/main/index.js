@@ -16,7 +16,9 @@ const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
 const { RECORD_DIR } = require('./vtuberRecord');
-const { VtuberCapture, CAPTURE_DIR } = require('./vtuberCapture');
+const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage } = require('./vtuberCapture');
+const { MOVES, MOVES_ID } = require('./vtuberCaptureMoves');
+const { pathToFileURL } = require('node:url');
 const {
     DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview, guestMayLoad, otherMayUse,
 } = require('./capturePolicy');
@@ -44,10 +46,14 @@ const TEST = !app.isPackaged ? {
     camera: process.env.LBCBOT_TEST_CAMERA || '',
     hidden: process.env.LBCBOT_TEST_HIDDEN === '1',
     following: process.env.LBCBOT_TEST_FOLLOWING || '',
-} : { camera: '', hidden: false, following: '' };
+    // (The Capture card's checks: this many of Chromium's pattern cameras, 0 to 8, and no file camera.)
+    fakeCameras: /^[0-8]$/.test(process.env.LBCBOT_TEST_FAKE_CAMERAS || '') ? Number(process.env.LBCBOT_TEST_FAKE_CAMERAS) : null,
+} : { camera: '', hidden: false, following: '', fakeCameras: null };
 if (TEST.camera) {
     app.commandLine.appendSwitch('use-fake-device-for-media-stream');
     app.commandLine.appendSwitch('use-file-for-fake-video-capture', TEST.camera);
+} else if (TEST.fakeCameras !== null) {
+    app.commandLine.appendSwitch('use-fake-device-for-media-stream', `device-count=${TEST.fakeCameras}`);
 }
 
 /**
@@ -89,6 +95,8 @@ let lbcbot = null;
 let vtuber = null;
 /** VTuber capture's recording engine (vtuberCapture.js): one session at a time, in its own hidden window. CAP-2's card drives it from main. */
 let capture = null, quitAfterCapture = false;
+/** The app window's own page, the one place the Capture card's calls are taken from. */
+const MAIN_PAGE_URL = pathToFileURL(path.join(__dirname, '..', 'renderer', 'index.html')).href;
 /** The record the VTuber page saved last (its "Show it" opens the folder there). */
 let lastRecord = null;
 let testRunDone = false;
@@ -166,7 +174,17 @@ function createWindow() {
     mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
     mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     // (A page that crashed has no camera: its hotkeys and OBS listeners let go, as on close. Loaded again, it starts stopped.)
-    mainWindow.webContents.on('render-process-gone', () => { if (vtuber) vtuber.stop(); });
+    mainWindow.webContents.on('render-process-gone', () => {
+        if (vtuber) vtuber.stop();
+        // (A capture session is shown only by this page: with it gone, the session stops (CAP-2).)
+        if (capture && capture.s) capture.stop('the app window crashed');
+    });
+    // (Loaded again (a reload): the page that showed the session is gone, so the session stops.)
+    mainWindow.webContents.on('did-start-navigation', (e, url, inPlace, isMain) => {
+        const main = e && typeof e.isMainFrame === 'boolean' ? e.isMainFrame : isMain;
+        const same = e && typeof e.isSameDocument === 'boolean' ? e.isSameDocument : inPlace;
+        if (main && !same && capture && capture.s) capture.stop('the app window reloaded');
+    });
     mainWindow.on('closed', () => {
         mainWindow = null;
         // (A capture session goes with the app's window: its hidden window would keep the app open.)
@@ -462,7 +480,7 @@ function testShortcuts() {
  */
 async function cameraAllowed() {
     // (A test run has only Chromium's fake camera: nothing to ask the system for.)
-    if (TEST.camera || TEST_RUN) return { ok: true };
+    if (TEST.camera || TEST_RUN || TEST.fakeCameras !== null) return { ok: true };
     if (process.platform !== 'darwin' && process.platform !== 'win32') return { ok: true };
     let status = 'granted';
     try { status = systemPreferences.getMediaAccessStatus('camera'); } catch { return { ok: true }; }
@@ -1920,6 +1938,38 @@ function registerIpc() {
         if (fromOwnWindow(event) && url) await shell.openExternal(url);
     });
 
+    /*
+     * The Capture card (CAP-2): only from the app window's own page (its top frame, at its own file:// URL), only with the test tools on.
+     * Every argument is checked here and again in vtuberCapture.js; the page names no file and no folder. The session's status goes back to
+     * that page each second (it shows the recording on every pane), and a session stops if that page goes away (createWindow).
+     */
+    const fromMainPage = (event) => !!mainWindow && !mainWindow.isDestroyed() && fromPage(event, mainWindow.webContents, MAIN_PAGE_URL);
+    const fromCardPage = (event) => fromMainPage(event) && store.settings().testTools === true;
+    ipcMain.handle('vtuber-capture-get', async (event, cameras) => {
+        if (!fromMainPage(event)) return null;
+        // (Test tools off: the card stays hidden, unless a session still runs, which it always shows.)
+        if (!store.settings().testTools && !capture.s) return { on: false };
+        const n = Number.isInteger(cameras) ? cameras : 1;
+        return {
+            on: true, status: capture.status(), moves: MOVES, standins: capture.offered.map((x, i) => ({ i, fps: x.fps })), disk: await capture.room(n),
+        };
+    });
+    ipcMain.handle('vtuber-capture-start', async (event, raw) => {
+        if (!fromCardPage(event)) return { ok: false, why: 'Not allowed.' };
+        const card = cleanCardStart(raw, capture.offered);
+        if (card.why) return { ok: false, why: card.why };
+        if (card.cameras.some((c) => c.deviceId)) {
+            const camera = await cameraAllowed();
+            if (!camera.ok) return { ok: false, why: "LBCBot isn't allowed to use the camera.", blocked: true };
+        }
+        if (!fromCardPage(event)) return { ok: false, why: 'Not allowed.' };
+        return capture.start(card);
+    });
+    // (Stop is taken from the page with the tools off too: a session can always be stopped from where it's shown.)
+    ipcMain.handle('vtuber-capture-stop', async (event) => (fromMainPage(event) ? capture.stop('stopped') : null));
+    // (A mark too: only a running session takes one, and only one started with the tools on can run.)
+    ipcMain.handle('vtuber-capture-mark', async (event, move, at, by) => (fromMainPage(event) ? capture.mark(move === null ? null : move, at, by) : { ok: false, why: 'Not allowed.' }));
+
     /**
      * One-click overlay setup: mint a scoped overlay key, build the component-view URL, and hand it straight to OBS.
      * The URL is never shown or copied anywhere.
@@ -1994,9 +2044,19 @@ app.whenReady().then(async () => {
         preload: path.join(__dirname, '..', 'preload', 'vtuberCapture.js'),
         // (Stand-in cameras, and the check's hooks, only in a hidden test run from source.)
         allowStandins: TEST.hidden,
+        moves: MOVES, movesId: MOVES_ID,
+        // (The card's page, while it's there: the status each second, and each camera's preview as a small JPEG, copied.)
+        onStatus: (status) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtuber-capture-status', status); },
+        onThumb: (k, data) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtuber-capture-thumb', k, new Uint8Array(data)); },
     });
+    // The stand-ins a check run's card offers (none otherwise).
+    capture.offered = [];
+    // The VTuber page's readings go on into a running session's live record (vtuber.js keeps them for its own 2 minutes as well).
+    vtuber.tap = { frame: (entry, names) => capture.live(entry, names), event: (kind, data, at) => capture.liveEvent(kind, data, at) };
     if (TEST.hidden) {
         global.__vtuberCapture = {
+            offerStandins: (list) => { capture.offered = (Array.isArray(list) ? list : []).slice(0, 8); },
+            mark: (move, at, by) => capture.mark(move, at, by),
             start: (o) => capture.start(o), stop: () => capture.stop(), status: () => capture.status(),
             setFree: (n) => { capture.testFree = n; },
             pid: () => (capture.s && capture.s.win && !capture.s.win.isDestroyed() ? capture.s.win.webContents.getOSProcessId() : null),

@@ -381,6 +381,7 @@ class Vtuber {
         this.save(next);
         if (this.tracking && ['calibration', 'smile', 'arms', 'hands'].some((k) => Object.prototype.hasOwnProperty.call(p, k))) {
             this.ring.event('settings', settingsOf(next), this.mono());
+            this.tapEvent('settings', settingsOf(next));
         }
         if (this.tracking && p.hotkeys) this.registerHotkeys(next.hotkeys);
         this.publish();
@@ -395,6 +396,7 @@ class Vtuber {
         this.tracking = true;
         this.ring.clear();
         this.ring.event('start', settingsOf(settings), this.mono());
+        this.tapEvent('start', settingsOf(settings));
         this.rate.reset();
         this.moods.clear();
         this.registerHotkeys(hotkeys);
@@ -413,8 +415,14 @@ class Vtuber {
         this.inFlight = new Map();
         this.moods.clear();
         this.ring.clear();
+        this.tapEvent('stop', {});
         this.publish();
         return this.status;
+    }
+
+    /** A tracker event into a capture session's live record, when one is tapping (index.js sets `tap`: { frame, event }). */
+    tapEvent(kind, data) {
+        if (this.tap) { try { this.tap.event(kind, data, this.mono()); } catch { /* not kept */ } }
     }
 
     /**
@@ -489,7 +497,12 @@ class Vtuber {
         if (r && reading.names !== undefined) { const names = cleanNames(reading.names); if (names) this.ring.names = names; }
         const kept = r ? { ...r, at: this.mono(), result: '', frame: null, rtt: null } : null;
         const result = this.send(raw, kept);
-        if (kept) { kept.result = result; this.ring.push(kept); }
+        if (kept) {
+            kept.result = result;
+            this.ring.push(kept);
+            // (A capture session running: the same reading into its live record, for the session's whole length (CAP-2).)
+            if (this.tap) { try { this.tap.frame(kept, this.ring.names); } catch { /* the session's own to count */ } }
+        }
         return result;
     }
 

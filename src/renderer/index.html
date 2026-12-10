@@ -43,7 +43,7 @@
             <button type="button" class="nav__item" data-pane="templates"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span>Stream Planner</span></button>
             <button type="button" class="nav__item is-active" data-pane="dashboards"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg><span>Dashboards</span></button>
             <button type="button" class="nav__item" data-pane="overlays"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>Overlays</span></button>
-            <button type="button" class="nav__item" data-pane="vtuber"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg><span>VTuber</span></button>
+            <button type="button" class="nav__item" data-pane="vtuber"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg><span>VTuber</span><span class="nav__rec" id="nav-rec" title="Recording a capture session" hidden><span class="nav__rec-dot"></span><span id="nav-rec-time">0:00</span></span></button>
             <button type="button" class="nav__item" data-pane="activity"><svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg><span>Activity</span></button>
         </nav>
 
@@ -434,6 +434,10 @@
                     <button type="button" id="check-updates">Check for updates</button>
                     <button type="button" id="restart-update" class="primary" hidden>Restart to update</button>
                 </div>
+                <div class="row row--after-hint">
+                    <label for="test-tools" title="Adds the Capture card to the VTuber page, for recording test sessions">Test tools</label>
+                    <input id="test-tools" type="checkbox" />
+                </div>
             </section>
         
             </div>
@@ -483,6 +487,31 @@
                     <span class="vt-obs__text" id="vt-obs-text"></span>
                     <button type="button" class="obs-link vt-obs__go" id="vt-obs-go" hidden>OBS settings</button>
                     <button type="button" class="icon-btn vt-obs__refresh" id="vt-refresh" title="Look again" aria-label="Look again" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></button>
+                </div>
+            </section>
+
+            <!-- The Capture card (test tools, CAP-2): record every camera at once for the depth model's sessions. Each camera with a preview, a
+                 check to include it and the Front pick; Record and Stop; while it records the time, each camera's frames a second and drops,
+                 the disk left and the move prompter (→ next, ← back, Space pause). main/vtuberCapture.js records; vtuberCaptureCard.js. -->
+            <section class="card vt-cap" id="vt-cap" hidden>
+                <div class="card__head">
+                    <h3>Capture</h3>
+                    <span class="card__meta vt-cap__disk" id="vt-cap-disk"></span>
+                </div>
+                <div class="vt-cap__cams" id="vt-cap-cams"></div>
+                <p class="vt-cap__none" id="vt-cap-none" hidden>No camera found. Plug one in and it shows here.</p>
+                <div class="vt-cap__prompt" id="vt-cap-prompt" hidden>
+                    <div class="vt-cap__now"><span class="vt-cap__n" id="vt-cap-n"></span><span class="vt-cap__move" id="vt-cap-move"></span></div>
+                    <div class="vt-cap__next" id="vt-cap-next"></div>
+                    <div class="vt-cap__left"><span id="vt-cap-left"></span></div>
+                </div>
+                <div class="row vt-cap__bar">
+                    <button type="button" class="icon-btn vt-cap__rec" id="vt-cap-rec" title="Record" aria-label="Record"><svg class="vt-cap__rec-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="12" cy="12" r="7"/></svg><svg class="vt-cap__stop-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg></button>
+                    <span class="vt-cap__time" id="vt-cap-time" hidden>0:00</span>
+                    <button type="button" class="icon-btn vt-cap__step" id="vt-cap-back" title="Back a move (←)" aria-label="Back a move" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg></button>
+                    <button type="button" class="icon-btn vt-cap__step" id="vt-cap-pause" title="Pause the moves (Space)" aria-label="Pause the moves" aria-pressed="false" hidden><svg class="vt-cap__pause-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg><svg class="vt-cap__play-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg></button>
+                    <button type="button" class="icon-btn vt-cap__step" id="vt-cap-next-btn" title="Next move (→)" aria-label="Next move" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg></button>
+                    <span class="vt-cap__msg" id="vt-cap-msg" role="status"></span>
                 </div>
             </section>
 

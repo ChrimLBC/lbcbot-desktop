@@ -80,6 +80,8 @@ const DEFAULTS = {
      * through saveVtuber.
      */
     vtuber: {},
+    /** The app's test tools (CAP-2): the VTuber page's Capture card. Off until switched on in Settings, on this machine. */
+    testTools: false,
 };
 
 /** Keys only this module writes: a renderer's settings patch never reaches them, and `settings()` never answers them. */

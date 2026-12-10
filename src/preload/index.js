@@ -74,6 +74,23 @@ contextBridge.exposeInMainWorld('lbcbot', {
         // (With each frame read, sent or not, the reading it was made from: kept by main for "Save the last 2 minutes", numbers only.)
         frame: (frame, reading) => ipcRenderer.send('vtuber-frame', frame, reading),
         saveRecord: () => ipcRenderer.invoke('vtuber-save-record'),
+        // The Capture card (test tools): main checks every argument and names every file; the page gets the status and previews back.
+        capture: {
+            get: (cameras) => ipcRenderer.invoke('vtuber-capture-get', cameras),
+            start: (request) => ipcRenderer.invoke('vtuber-capture-start', request),
+            stop: () => ipcRenderer.invoke('vtuber-capture-stop'),
+            mark: (move, at, by) => ipcRenderer.invoke('vtuber-capture-mark', move, at, by),
+            onStatus: (handler) => {
+                const listener = (_event, status) => handler(status);
+                ipcRenderer.on('vtuber-capture-status', listener);
+                return () => ipcRenderer.removeListener('vtuber-capture-status', listener);
+            },
+            onThumb: (handler) => {
+                const listener = (_event, k, data) => handler(k, data);
+                ipcRenderer.on('vtuber-capture-thumb', listener);
+                return () => ipcRenderer.removeListener('vtuber-capture-thumb', listener);
+            },
+        },
         showRecord: () => ipcRenderer.invoke('vtuber-show-record'),
         testRunDone: (result) => ipcRenderer.invoke('vtuber-test-run-done', result),
         onStatus: (handler) => {

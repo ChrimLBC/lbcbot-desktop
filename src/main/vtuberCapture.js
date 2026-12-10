@@ -5,16 +5,19 @@ const path = require('path');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const { DROP } = require('../renderer/vtuberCaptureQueue');
+const { openLiveRecord, LIVE_FILE, LIVE_KIND } = require('./vtuberLive');
 
 /**
  * VTuber capture's recording engine (HANDOFF-vtuber-capture CAP-1, capture-plan.md §2.1, §2.9, §2.11): main's half. A session opens one
  * hidden capture window (renderer/vtuberCapture.js) that pumps and encodes every camera; main makes the session's id and folder and writes
- * every file. Nothing here has IPC: CAP-2's card calls start / stop / status from main.
+ * every file. Nothing here has IPC: CAP-2's card reaches start / stop / mark / status through main/index.js, which checks the page.
  *
  * <p>The session folder: `<userData>/vtuber-capture/<id>/` (0700), never named by a page. In it (each 0600):
  * - `cam-<k>.h264`: the camera's H.264 as an Annex-B stream (ffmpeg reads it as it is);
  * - `cam-<k>.idx`: one tab-separated row a frame the camera handed over, kept or dropped (INDEX_COLUMNS), flushed each second;
- * - `session.json`: kind `lbcbot-capture` v1: the app, the cameras (label, the mode asked and got), the clock, start, stop and `marks`.
+ * - `session.json`: kind `lbcbot-capture` v1: the app, the cameras (label, the mode asked and got), the clock, start, stop, the front
+ *   camera, the move list and `marks` (each move's start and end, session ms, from the card's prompter);
+ * - `live.jsonl.gz`: the VTuber page's tracker readings for the whole session (vtuberLive.js), on the same clock through its page's origin.
  * Files stay readable after a stop, a crashed window, a full disk or a quit: the index never names bytes that aren't written, and
  * session.json is written at the start (stop null) and again at the stop.
  *
@@ -44,6 +47,12 @@ const OPEN_MS = 20000, STOP_MS = 5000;
 const INDEX_COLUMNS = Object.freeze(['n', 'offset', 'size', 'key', 'ts_us', 'in_hand_ms', 'capture_ms', 'wall_ms', 'w', 'h', 'dropped']);
 const INDEX_HEAD = `# lbcbot-capture index v1: dropped 0 kept, 1 encoder queue full, 2 encoder gave none, 3 main's write queue full, 4 stopping\n${INDEX_COLUMNS.join('\t')}\n`;
 const ID_RE = /^\d{8}-\d{6}-[0-9a-f]{6}$/;
+/** A thumbnail from the capture window (a JPEG for the card's preview): its most bytes, and the least time between two of a camera's. */
+const THUMB_MAX = 64 * 1024, THUMB_EVERY_MS = 200;
+/** The most marks a session keeps (the list is 48 moves; back, pause and again make more). */
+const MARKS_MAX = 5000;
+/** A page clock (timeOrigin + now, ms since 1970) this far from main's wall clock is not believed. */
+const CLOCK_SLACK_MS = 24 * 3600 * 1000;
 
 /* ---- Names and paths ------------------------------------------------------------------------------------------------------------------ */
 
@@ -66,10 +75,11 @@ const camFile = (dir, k, ext) => {
 /* ---- What may come in ----------------------------------------------------------------------------------------------------------------- */
 
 /**
- * start()'s options checked: { cameras, bitrate } or { why }. A camera is { deviceId, fps? (30 or 60; unset: 60 where offered) }, or, only
- * when `allowStandins` (a check run), { standin: { fps, offsetMs, jitterMs } }.
+ * start()'s options checked: { cameras, bitrate, front, pageOrigin } or { why }. A camera is { deviceId, fps? (30 or 60; unset: 60 where
+ * offered) }, or, only when `allowStandins` (a check run), { standin: { fps, offsetMs, jitterMs } }. `front`: the index of the camera the
+ * model's input comes from, or null. `pageOrigin`: the VTuber page's performance.timeOrigin (its readings' clock), or null.
  */
-function cleanStart(opts, { allowStandins = false } = {}) {
+function cleanStart(opts, { allowStandins = false, now = Date.now() } = {}) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const list = Array.isArray(o.cameras) ? o.cameras : null;
     if (!list || !list.length || list.length > MAX_CAMERAS) return { why: `1 to ${MAX_CAMERAS} cameras` };
@@ -93,7 +103,11 @@ function cleanStart(opts, { allowStandins = false } = {}) {
         seen.add(c.deviceId);
         cameras.push({ k: cameras.length, deviceId: c.deviceId, ...(c.fps ? { fps: c.fps } : {}) });
     }
-    return { cameras, bitrate };
+    const front = o.front == null ? null : o.front;
+    if (front !== null && !int(front, 0, cameras.length - 1)) return { why: 'not a front camera' };
+    const pageOrigin = o.pageOrigin == null ? null : o.pageOrigin;
+    if (pageOrigin !== null && !(fin(pageOrigin) && Math.abs(pageOrigin - now) < CLOCK_SLACK_MS)) return { why: 'not a page clock' };
+    return { cameras, bitrate, front, pageOrigin };
 }
 
 const fin = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -114,6 +128,41 @@ function cleanRow(m, cameraCount) {
         if (data.length > CHUNK_MAX) { data = null; dropped = DROP.main; }
     }
     return { k: m.k, n: m.n, ts: Math.round(m.ts), inHand: m.inHand, capture: m.capture, wall: m.wall, w: m.w, h: m.h, key: m.key === true, dropped, data };
+}
+
+/**
+ * An IPC call from `webContents`' own page: its top frame (no parent), at `url` (a hash allowed, nothing else). Not a page it navigated to,
+ * not a frame inside it.
+ */
+function fromPage(event, webContents, url) {
+    if (!event || !webContents || event.sender !== webContents) return false;
+    const frame = event.senderFrame;
+    return !!frame && !frame.parent && typeof frame.url === 'string' && frame.url.split('#')[0] === url;
+}
+
+/**
+ * The card's Record, as it comes from the page (index.js's 'vtuber-capture-start'), checked and turned into start()'s options: { cameras,
+ * front, pageOrigin } or { why }. A camera is { deviceId } (a string the page listed), or { standin: i }, the i-th of `offered`, the stand-ins
+ * a check run offers (none otherwise). Nothing else of the page's is passed on: no bitrate, no fps, no stand-in's own numbers.
+ */
+function cleanCardStart(raw, offered = []) {
+    const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+    if (!o || !Array.isArray(o.cameras) || !o.cameras.length || o.cameras.length > MAX_CAMERAS) return { why: 'Pick a camera.' };
+    const cameras = [];
+    for (const c of o.cameras) {
+        if (!c || typeof c !== 'object') return { why: 'not a camera' };
+        if (c.standin !== undefined) {
+            if (!int(c.standin, 0, offered.length - 1)) return { why: 'not a camera' };
+            cameras.push({ standin: { ...offered[c.standin] } });
+        } else if (typeof c.deviceId === 'string' && c.deviceId && c.deviceId.length <= 512 && !/[\0-\x1f]/.test(c.deviceId)) {
+            cameras.push({ deviceId: c.deviceId });
+        } else {
+            return { why: 'not a camera' };
+        }
+    }
+    if (o.front != null && !int(o.front, 0, cameras.length - 1)) return { why: 'not a front camera' };
+    if (o.pageOrigin != null && !fin(o.pageOrigin)) return { why: 'not a page clock' };
+    return { cameras, front: o.front == null ? null : o.front, pageOrigin: o.pageOrigin == null ? null : o.pageOrigin };
 }
 
 /* ---- The index ------------------------------------------------------------------------------------------------------------------------ */
@@ -310,7 +359,7 @@ class VtuberCapture {
         if (this.s) return { ok: false, why: 'A session is running.' };
         const clean = cleanStart(opts, { allowStandins: this.deps.allowStandins });
         if (clean.why) return { ok: false, why: clean.why };
-        const { cameras, bitrate } = clean;
+        const { cameras, bitrate, front, pageOrigin } = clean;
         const need = hourBytes(cameras, bitrate);
         let free;
         try { await fs.promises.mkdir(this.deps.root, { recursive: true, mode: 0o700 }); free = await this.free(); } catch (e) { return { ok: false, why: `The disk can't be read: ${e.code || e.message}` }; }
@@ -325,12 +374,13 @@ class VtuberCapture {
                 files: null, fit: makeFit(), frames: 0, kept: 0, drops: [0, 0, 0, 0, 0], lost: 0, prevTs: null, excess: 0, lastFrames: 0, fps: 0,
             })),
             origin: null, start: null, stop: null, win: null, port: null, timer: null, ending: null, bad: 0, made: null, free,
-            opened: null, stopped: null,
+            opened: null, stopped: null, front, pageOrigin, marks: [], live: null,
         };
         try {
             await fs.promises.mkdir(dir, { mode: 0o700 });
             const pendingMax = Math.floor(PENDING_MAX / s.cameras.length);
             for (const c of s.cameras) c.files = await openCameraFiles(dir, c.k, { pendingMax });
+            s.live = await openLiveRecord(dir, { id, pageOrigin, app: this.deps.app || null });
             s.start = { wall: new Date().toISOString() };
             await this.writeJson(s);
         } catch (e) {
@@ -425,6 +475,17 @@ class VtuberCapture {
                 return;
             case 'ready':
                 return;
+            case 'thumb': {
+                // (The card's preview of what's recorded: a small JPEG, at most every THUMB_EVERY_MS a camera, straight on to the page.)
+                const c = cam(m.k);
+                const data = bytesOf(m.data);
+                const now = Date.now();
+                if (!c || c.state !== 'on' || !data || data.length < 4 || data.length > THUMB_MAX || data[0] !== 0xff || data[1] !== 0xd8) { s.bad += 1; return; }
+                if (now - (c.thumbAt || 0) < THUMB_EVERY_MS) return;
+                c.thumbAt = now;
+                if (this.deps.onThumb) this.deps.onThumb(c.k, data);
+                return;
+            }
             case 'error':
                 s.errors = (s.errors || 0) + 1;
                 this.deps.log(`Capture window: ${typeof m.why === 'string' ? m.why.slice(0, 200) : 'error'}`);
@@ -479,6 +540,7 @@ class VtuberCapture {
             for (const c of s.cameras) { c.fps = Math.round((c.frames - c.lastFrames) / sec); c.lastFrames = c.frames; }
             try {
                 for (const c of s.cameras) await c.files.flush();
+                if (s.live) await s.live.flush();
             } catch (e) {
                 s.ticking = false;
                 this.stop(`write failed: ${e.code || e.message}`);
@@ -488,6 +550,7 @@ class VtuberCapture {
             try { free = await this.free(); } catch { /* unknown: go on */ }
             s.free = free;
             if (free !== null && !roomToGoOn(free, this.deps.floor)) { s.ticking = false; this.stop('disk nearly full'); return; }
+            this.tell();
         } finally {
             s.ticking = false;
         }
@@ -530,6 +593,10 @@ class VtuberCapture {
             await c.files.flush().catch(() => {});
             await c.files.close();
         }
+        if (s.live) await s.live.close().catch(() => {});
+        // (A move still open when the session ended without the card's last mark: its end is unknown, and says why.)
+        const open = s.marks[s.marks.length - 1];
+        if (open && open.end === null) open.cut = why;
         s.stop = { wall: new Date().toISOString(), why };
         await this.writeJson(s).catch((e) => this.deps.log(`Capture: session.json not written: ${e.code || e.message}`));
         const out = this.status();
@@ -538,7 +605,61 @@ class VtuberCapture {
         this.last = out;
         this.s = null;
         this.deps.log(`Capture ${s.id} stopped: ${why}`);
+        this.tell();
         return out;
+    }
+
+    /** The status to whoever shows it (the card), each second and at the end. */
+    tell() {
+        if (!this.deps.onStatus) return;
+        try { this.deps.onStatus(this.status()); } catch (e) { this.deps.log(`Capture: status not shown: ${e.message}`); }
+    }
+
+    /** A reading the VTuber page's tracker handed main (vtuber.js's kept frame), into the session's live record. */
+    live(entry, names) {
+        const s = this.s;
+        if (!s || s.ending || !s.live) return false;
+        return s.live.add(entry, names);
+    }
+
+    /** The tracker's start, stop or settings, into the live record. */
+    liveEvent(kind, data, at) {
+        const s = this.s;
+        if (!s || s.ending || !s.live) return false;
+        return s.live.event(kind, data, at);
+    }
+
+    /**
+     * The prompter's mark: `move` (a number on the list, 1 to the list's length) starts at `at` (session ms, the page's timeOrigin + now),
+     * ending the one before; `move` null ends the one open (a pause, the list done, a Stop). Answers { ok, marks, open } or { ok: false, why }.
+     */
+    mark(move, at, by = 'key') {
+        const s = this.s;
+        if (!s || s.ending) return { ok: false, why: 'not recording' };
+        const moves = this.deps.moves || [];
+        if (move !== null && !int(move, 1, moves.length)) return { ok: false, why: 'not a move' };
+        if (!fin(at) || Math.abs(at - Date.now()) > CLOCK_SLACK_MS) return { ok: false, why: 'not a time' };
+        const how = ['key', 'timer', 'button', 'back', 'pause', 'stop', 'done'].includes(by) ? by : 'key';
+        const last = s.marks[s.marks.length - 1];
+        if (last && at < (last.end === null ? last.start : last.end)) return { ok: false, why: 'before the last mark' };
+        if (last && last.end === null) { last.end = at; last.endBy = how; }
+        if (move !== null) {
+            if (s.marks.length >= MARKS_MAX) return { ok: false, why: 'too many marks' };
+            s.marks.push({ move, start: at, end: null, by: how });
+        }
+        this.writeJson(s).catch((e) => this.deps.log(`Capture: session.json not written: ${e.code || e.message}`));
+        const now = s.marks[s.marks.length - 1];
+        return { ok: true, marks: s.marks.length, open: now && now.end === null ? now.move : null };
+    }
+
+    /** The disk where sessions go: { free, floor, hour (bytes an hour for `cameras` at 30 fps), hours (room above the floor) }. */
+    async room(cameras = 1, bitrate = BITRATE.default) {
+        const n = Math.max(1, Math.min(MAX_CAMERAS, cameras | 0));
+        const hour = hourBytes(Array.from({ length: n }, () => ({ fps: 30 })), bitrate);
+        let free = null;
+        try { await fs.promises.mkdir(this.deps.root, { recursive: true, mode: 0o700 }); free = await this.free(); } catch { /* unknown */ }
+        const floor = this.deps.floor;
+        return { free, floor, hour, hours: free === null ? null : Math.max(0, (free - floor) / hour), canStart: free !== null && roomToStart(free, hour, floor) };
     }
 
     /** session.json, one write after another (two at once would share its temporary file). */
@@ -564,7 +685,12 @@ class VtuberCapture {
             })),
             ...(s.made ? { standinsMade: s.made } : {}),
             orphans: s.orphans || 0, errors: s.errors || 0, bad: s.bad,
-            start: s.start, stop: s.stop, marks: [],
+            front: s.front,
+            live: { file: LIVE_FILE, kind: LIVE_KIND, pageOrigin: s.pageOrigin, frames: s.live ? s.live.frames : 0, lost: s.live ? s.live.lost : 0 },
+            moves: { id: this.deps.movesId || null, list: (this.deps.moves || []).map((m) => ({ n: m.n, text: m.text })) },
+            start: s.start, stop: s.stop,
+            marks: s.marks.map((m) => ({ move: m.move, start: m.start, end: m.end, by: m.by, ...(m.endBy ? { endBy: m.endBy } : {}), ...(m.cut ? { cut: m.cut } : {}) })),
+            marksClock: 'session ms (the VTuber page\'s timeOrigin + now); end null: the session ended first (cut says why)',
             index: { columns: INDEX_COLUMNS, times: 'ts_us the camera\'s own; in_hand_ms, capture_ms (- when none) session ms; wall_ms since 1970' },
         };
     }
@@ -582,12 +708,14 @@ class VtuberCapture {
                 bytes: c.files ? c.files.bytes : 0, pending: c.files ? c.files.pending : 0, rowsLost: c.files ? c.files.rowsLost : 0, fitMs: c.fit.offsetMs, waitMs: Math.round(c.excess * 1000) / 1000,
             })),
             disk: { free: s.free, floor: this.deps.floor, hour: s.need }, bad: s.bad, errors: s.errors || 0, orphans: s.orphans || 0,
+            front: s.front, marks: s.marks.length, open: (() => { const m = s.marks[s.marks.length - 1]; return m && m.end === null ? m.move : null; })(),
+            live: s.live ? { frames: s.live.frames, lost: s.live.lost, bytes: s.live.bytes } : null,
         };
     }
 }
 
 module.exports = {
-    CAPTURE_DIR, SESSION_KIND, SESSION_V, MAX_CAMERAS, BITRATE, FLOOR_BYTES, PENDING_MAX, INDEX_COLUMNS, DROP,
-    VtuberCapture, sessionId, sessionDir, cleanStart, cleanRow, indexRow, parseIndex, makeFit, hourBytes, freeBytes, roomToStart, roomToGoOn,
+    CAPTURE_DIR, SESSION_KIND, SESSION_V, MAX_CAMERAS, BITRATE, FLOOR_BYTES, PENDING_MAX, INDEX_COLUMNS, DROP, THUMB_MAX, MARKS_MAX,
+    VtuberCapture, sessionId, sessionDir, cleanStart, cleanCardStart, fromPage, cleanRow, indexRow, parseIndex, makeFit, hourBytes, freeBytes, roomToStart, roomToGoOn,
     openCameraFiles, writeSessionJson,
 };

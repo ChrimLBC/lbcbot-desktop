@@ -16,6 +16,7 @@
 import { makeFaceTracker } from '../shared/tracker/faceTracker.js';
 import { armCalibrationOf, REST_NEAR_DEG, REST_AWAY_DEG } from '../shared/tracker/armFrame.js';
 import { remap, faceBoxOf } from '../shared/tracker/faceFrame.js';
+import { initCaptureCard } from './vtuberCaptureCard.js';
 
 const api = window.lbcbot.vtuber;
 const $ = (id) => document.getElementById(id);
@@ -166,7 +167,8 @@ async function listCameras() {
 
 /* ---- Start, Stop ------------------------------------------------------------------------------------------------------------------ */
 
-async function start() {
+/** `cameraId`: this camera for this run only (the Capture card's Front camera), the saved one kept; otherwise the saved one. */
+async function start(cameraId = null) {
     const run = ++state.run;
     Object.assign(state, { phase: 'starting', why: '', blocked: false, lastFaceAt: -Infinity, face: false, namesSent: '', saved: null, counted: -1 });
     state.stats = { frames: 0, faces: 0, sent: 0, lat: [], rec: [] };
@@ -180,7 +182,7 @@ async function start() {
     }
     let stream;
     try {
-        stream = await openCamera(state.settings && state.settings.cameraId);
+        stream = await openCamera(cameraId || (state.settings && state.settings.cameraId));
     } catch (e) {
         fail(run, cameraWhy(e));
         return;
@@ -847,6 +849,7 @@ window.vtuberStats = () => {
     state.ready = true;
     paint();
     listCameras();
+    initCaptureCard({ on: () => state.phase !== 'off', start: (id) => start(id), stop: () => stop(), onScreen });
     if (got && got.testRun) testRun(got.testRun.seconds);
 })();
 

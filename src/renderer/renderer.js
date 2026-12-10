@@ -1273,6 +1273,9 @@ function applyState(state) {
         };
         el('forward-events').checked = state.settings.forwardObsEvents !== false;
         el('auto-connect').checked = state.settings.autoConnectObs !== false;
+        el('test-tools').checked = state.settings.testTools === true;
+        // (The VTuber page's Capture card follows the test tools switch.)
+        window.dispatchEvent(new CustomEvent('lbcbot:test-tools', { detail: state.settings.testTools === true }));
         assign(el('gs-port'), state.settings.greensplitLivesplitPort);
         el('gs-port').dataset.saved = state.settings.greensplitLivesplitPort ?? '';
         el('gs-forward').checked = state.settings.forwardGreensplitEvents !== false;
@@ -2914,8 +2917,9 @@ function wire() {
         autoConnectObs: el('auto-connect').checked,
         forwardGreensplitEvents: el('gs-forward').checked,
         autoConnectGreensplit: el('gs-auto-connect').checked,
+        testTools: el('test-tools').checked,
     });
-    ['forward-events', 'auto-connect', 'gs-forward', 'gs-auto-connect']
+    ['forward-events', 'auto-connect', 'gs-forward', 'gs-auto-connect', 'test-tools']
         .forEach((id) => el(id).addEventListener('change', persist));
 
     el('check-updates').addEventListener('click', async () => {
