@@ -75,7 +75,8 @@ test("a row from the capture window: checked, its chunk's bytes taken, everythin
     no(rowOf(0), 'a kept row without bytes');
     no({ ...rowOf(0), data: new ArrayBuffer(0) }, 'a kept row with no bytes');
     no({ ...rowOf(0), data: 'AAAA' }, 'bytes as a string');
-    no({ ...rowOf(0), data: new ArrayBuffer(32 * 1024 * 1024 + 1) }, 'a chunk past 32 MB');
+    const big = C.cleanRow({ ...rowOf(0), data: new ArrayBuffer(32 * 1024 * 1024 + 1) }, 1);
+    assert.deepEqual([big.dropped, big.data], [Q.DROP.main, null], 'a chunk past 32 MB: its row stays, dropped by main');
     no(null, 'nothing');
 });
 
@@ -136,15 +137,43 @@ test("a failed write (a full disk): the index never names the video that didn't 
     assert.equal(fs.statSync(path.join(dir, 'cam-0.h264')).size, 3);
 });
 
-test("main's write queue: past its ceiling a chunk is dropped and its row says so; nothing waits", async () => {
+test("main's write queue: past its ceiling a chunk is dropped, and so is every chunk after it up to a keyframe; nothing waits", async () => {
     const dir = tmp();
-    const w = await C.openCameraFiles(dir, 0);
-    // (Stand-ins for big chunks: add() only measures them; nothing is flushed here.)
-    assert.equal(w.add(rowOf(0), { length: C.PENDING_MAX - 1 }), Q.DROP.kept);
+    const w = await C.openCameraFiles(dir, 0, { pendingMax: 100 });
+    assert.equal(w.add(rowOf(0), Buffer.alloc(99)), Q.DROP.kept);
     const r = rowOf(1);
-    assert.equal(w.add(r, { length: 2 }), Q.DROP.main);
+    assert.equal(w.add(r, Buffer.alloc(2)), Q.DROP.main);
     assert.equal(r.offset, -1);
-    assert.equal(w.add(rowOf(2), { length: 1 }), Q.DROP.kept, 'a chunk that fits still goes');
+    assert.equal(w.add(rowOf(2), Buffer.alloc(1)), Q.DROP.main, 'a P-frame that fits, but its reference is gone');
+    assert.equal(w.add(rowOf(3, { dropped: Q.DROP.queue }), null), Q.DROP.queue);
+    const flushing = w.flush();
+    assert.equal(w.pending, 99, 'bytes being written still count');
+    assert.equal(w.add(rowOf(4), Buffer.alloc(2)), Q.DROP.main);
+    await flushing;
+    assert.equal(w.pending, 0);
+    assert.equal(w.add(rowOf(5), Buffer.alloc(1)), Q.DROP.main, 'still no keyframe');
+    assert.equal(w.add(rowOf(6, { key: true }), Buffer.alloc(3)), Q.DROP.kept, 'a keyframe that fits starts it again');
+    assert.equal(w.add(rowOf(7), Buffer.alloc(1)), Q.DROP.kept);
+    const after = await C.openCameraFiles(dir, 1, { pendingMax: 100 });
+    assert.equal(after.add(rowOf(0, { k: 1, dropped: Q.DROP.main }), null), Q.DROP.main, "the window's own drop by main (a chunk too big)");
+    assert.equal(after.add(rowOf(1, { k: 1 }), Buffer.alloc(1)), Q.DROP.main);
+    await Promise.all([w.flush(), after.close()]);
+    const rows = C.parseIndex(fs.readFileSync(path.join(dir, 'cam-0.idx'), 'utf8'));
+    assert.deepEqual(rows.map((x) => x.dropped), [0, 3, 3, 1, 3, 3, 0, 0]);
+    assert.deepEqual(rows.filter((x) => !x.dropped).map((x) => [x.offset, x.size]), [[0, 99], [99, 3], [102, 1]]);
+    await w.close();
+});
+
+test('a disk that has stalled: past the rows ceiling a row is counted, not kept, and the stream waits for a keyframe', async () => {
+    const dir = tmp();
+    const w = await C.openCameraFiles(dir, 0, { rowsMax: 2 });
+    w.add(rowOf(0), Buffer.alloc(1));
+    w.add(rowOf(1), Buffer.alloc(1));
+    assert.equal(w.add(rowOf(2), Buffer.alloc(1)), Q.DROP.main);
+    assert.equal(w.rowsLost, 1);
+    await w.flush();
+    assert.equal(w.add(rowOf(3), Buffer.alloc(1)), Q.DROP.main);
+    assert.equal(w.add(rowOf(4, { key: true }), Buffer.alloc(1)), Q.DROP.kept);
     await w.close();
 });
 
@@ -156,13 +185,17 @@ test("an index cut short (a crash mid-line) reads back without its last part-row
     assert.equal(C.parseIndex('# head\n').length, 0);
 });
 
-test('session.json is written whole (beside, then renamed over), 0600', async () => {
+test('session.json is written whole (beside, then renamed over), 0600, never through a link left at its temporary name', async () => {
     const dir = tmp();
+    const target = path.join(tmp(), 'elsewhere');
+    fs.writeFileSync(target, 'untouched');
+    fs.symlinkSync(target, path.join(dir, 'session.json.tmp'));
     await C.writeSessionJson(dir, { kind: C.SESSION_KIND, v: C.SESSION_V, marks: [] });
     await C.writeSessionJson(dir, { kind: C.SESSION_KIND, v: C.SESSION_V, marks: [], stop: { why: 'stopped' } });
     assert.deepEqual(fs.readdirSync(dir), ['session.json']);
     assert.equal(modeOf(path.join(dir, 'session.json')), '600');
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'session.json'), 'utf8')).stop.why, 'stopped');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'untouched');
 });
 
 /* ---- The clock fit ------------------------------------------------------------------------------------------------------------------ */

@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { pathToFileURL } = require('url');
 const { DROP } = require('../renderer/vtuberCaptureQueue');
 
 /**
@@ -32,8 +33,11 @@ const FLUSH_MS = 1000;
 const FLOOR_BYTES = 2 * 1024 ** 3;
 /** An hour's bytes: the bitrate with room for variable rate, and an index row a frame. */
 const HOUR_MARGIN = 1.25, INDEX_ROW_BYTES = 100;
-/** Main's write queue: past this many bytes not yet on disk, a frame's chunk is dropped (DROP.main), never held. */
-const PENDING_MAX = 256 * 1024 * 1024;
+/**
+ * Main's write queue, for the whole session (shared out between its cameras): past this many bytes not yet on disk, a frame's chunk is
+ * dropped (DROP.main), never held; and past ROWS_MAX rows waiting a camera's rows are counted, not kept (a disk that has stalled).
+ */
+const PENDING_MAX = 256 * 1024 * 1024, ROWS_MAX = 65536;
 /** One chunk's ceiling (a 4K keyframe at a high bitrate is a few MB). */
 const CHUNK_MAX = 32 * 1024 * 1024;
 const OPEN_MS = 20000, STOP_MS = 5000;
@@ -102,12 +106,14 @@ function cleanRow(m, cameraCount) {
     if (!int(m.k, 0, cameraCount - 1) || !int(m.n, 0, 2 ** 31) || !fin(m.ts) || Math.abs(m.ts) > Number.MAX_SAFE_INTEGER) return null;
     if (!fin(m.inHand) || !fin(m.wall) || !(m.capture === null || fin(m.capture)) || !int(m.w, 0, 16384) || !int(m.h, 0, 16384)) return null;
     if (!int(m.dropped, 0, 4)) return null;
-    let data = null;
-    if (m.dropped === DROP.kept) {
+    let data = null, dropped = m.dropped;
+    if (dropped === DROP.kept) {
         data = bytesOf(m.data);
-        if (!data || !data.length || data.length > CHUNK_MAX) return null;
+        if (!data || !data.length) return null;
+        // (A chunk too big to take: the frame's row stays, dropped by main, so the frames after it wait for a keyframe.)
+        if (data.length > CHUNK_MAX) { data = null; dropped = DROP.main; }
     }
-    return { k: m.k, n: m.n, ts: Math.round(m.ts), inHand: m.inHand, capture: m.capture, wall: m.wall, w: m.w, h: m.h, key: m.key === true, dropped: m.dropped, data };
+    return { k: m.k, n: m.n, ts: Math.round(m.ts), inHand: m.inHand, capture: m.capture, wall: m.wall, w: m.w, h: m.h, key: m.key === true, dropped, data };
 }
 
 /* ---- The index ------------------------------------------------------------------------------------------------------------------------ */
@@ -171,9 +177,10 @@ const roomToGoOn = (free, floor = FLOOR_BYTES) => free >= floor;
 
 /**
  * A camera's writer: chunks and rows wait in memory and go to disk each second (flush), the video first, then the rows that name it, so
- * the index never names bytes that aren't written. Past PENDING_MAX bytes waiting, a chunk is dropped (its row says so).
+ * the index never names bytes that aren't written. Past `pendingMax` bytes waiting or being written, a chunk is dropped (its row says
+ * so), and so is every chunk after it up to the next keyframe: a P-frame whose reference is gone decodes as garbage.
  */
-async function openCameraFiles(dir, k, { fsp = fs.promises } = {}) {
+async function openCameraFiles(dir, k, { fsp = fs.promises, pendingMax = PENDING_MAX, rowsMax = ROWS_MAX } = {}) {
     const video = await fsp.open(camFile(dir, k, 'h264'), 'wx', 0o600);
     let index;
     try {
@@ -184,16 +191,21 @@ async function openCameraFiles(dir, k, { fsp = fs.promises } = {}) {
         if (index) await index.close().catch(() => {});
         throw e;
     }
-    let bytes = 0, written = 0, rowsWritten = 0, pendingBytes = 0, bufs = [], rows = [], closed = false, failed = null, chain = Promise.resolve();
+    let bytes = 0, written = 0, rowsWritten = 0, rowsLost = 0, pendingBytes = 0, bufs = [], rows = [], closed = false, failed = null, chain = Promise.resolve();
+    let broken = false;
     return {
         get bytes() { return written; },
         get rows() { return rowsWritten; },
+        get rowsLost() { return rowsLost; },
         get pending() { return pendingBytes; },
         get failed() { return failed; },
         /** A row, with its chunk's bytes (a Buffer) or none. Returns the row's drop code (DROP.main when the queue is full). */
         add(row, data) {
             if (closed) return row.dropped || DROP.stop;
-            if (data && pendingBytes + data.length > PENDING_MAX) { data = null; row.dropped = DROP.main; }
+            if (rows.length >= rowsMax) { rowsLost += 1; broken = true; return DROP.main; }
+            if (row.dropped === DROP.main) broken = true;
+            if (data && (pendingBytes + data.length > pendingMax || (broken && !row.key))) { data = null; row.dropped = DROP.main; broken = true; }
+            if (data) broken = false;
             if (data) {
                 row.offset = bytes; row.size = data.length;
                 bytes += data.length; pendingBytes += data.length;
@@ -220,8 +232,8 @@ async function openCameraFiles(dir, k, { fsp = fs.promises } = {}) {
     async function flushNow() {
             if (failed) throw failed;
             if (!bufs.length && !rows.length) return;
-            const b = bufs, r = rows, size = pendingBytes;
-            bufs = []; rows = []; pendingBytes = 0;
+            const b = bufs, r = rows;
+            bufs = []; rows = [];
             try {
                 if (b.length) {
                     let done = 0;
@@ -237,14 +249,19 @@ async function openCameraFiles(dir, k, { fsp = fs.promises } = {}) {
                         }
                     }
                     written += total;
+                    pendingBytes -= total;
                 }
                 if (r.length) {
-                    await index.write(r.join(''));
+                    const text = Buffer.from(r.join(''));
+                    for (let at = 0; at < text.length;) {
+                        const { bytesWritten: w } = await index.write(text, at, text.length - at, null);
+                        if (!w) throw Object.assign(new Error('nothing written'), { code: 'EIO' });
+                        at += w;
+                    }
                     rowsWritten += r.length;
                 }
             } catch (e) {
                 failed = e;
-                pendingBytes += size;
                 throw e;
             }
     }
@@ -253,7 +270,9 @@ async function openCameraFiles(dir, k, { fsp = fs.promises } = {}) {
 /** session.json, whole each time: written beside and renamed over, so a reader never sees half of one. */
 async function writeSessionJson(dir, doc, { fsp = fs.promises } = {}) {
     const file = path.join(dir, 'session.json'), tmp = `${file}.tmp`;
-    await fsp.writeFile(tmp, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    // (A new file each time: 'wx' never follows a link left at its name.)
+    await fsp.rm(tmp, { force: true });
+    await fsp.writeFile(tmp, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
     await fsp.rename(tmp, file);
 }
 
@@ -268,6 +287,7 @@ class VtuberCapture {
         this.deps = { statfs: fs.promises.statfs, log: () => {}, allowStandins: false, floor: FLOOR_BYTES, flushMs: FLUSH_MS, ...deps };
         this.s = null;
         this.last = null;
+        this.pageUrl = this.deps.html ? pathToFileURL(this.deps.html).href : null;
     }
 
     get running() { return !!this.s && !this.s.ending; }
@@ -276,8 +296,7 @@ class VtuberCapture {
     holds(contents) {
         const s = this.s;
         if (!s || s.ending || !s.win || s.win.isDestroyed() || contents !== s.win.webContents) return false;
-        const url = contents.getURL();
-        return url.startsWith('file://') && url.endsWith('/vtuberCapture.html');
+        return !!this.pageUrl && contents.getURL() === this.pageUrl;
     }
 
     /** Free bytes where sessions go (the test hook's number when a check set one). */
@@ -310,12 +329,17 @@ class VtuberCapture {
         };
         try {
             await fs.promises.mkdir(dir, { mode: 0o700 });
-            for (const c of s.cameras) c.files = await openCameraFiles(dir, c.k);
+            const pendingMax = Math.floor(PENDING_MAX / s.cameras.length);
+            for (const c of s.cameras) c.files = await openCameraFiles(dir, c.k, { pendingMax });
             s.start = { wall: new Date().toISOString() };
-            await this.writeJson();
+            await this.writeJson(s);
         } catch (e) {
-            await this.finish(`couldn't write: ${e.code || e.message}`);
-            return { ok: false, why: `Couldn't write the session: ${e.code || e.message}` };
+            if (this.s === s && !s.ending) await this.finish(`couldn't write: ${e.code || e.message}`);
+        }
+        // (A stop that came while the files were being made: what was opened is closed, and nothing more starts.)
+        if (this.s !== s || s.ending) {
+            for (const c of s.cameras) if (c.files) await c.files.close();
+            return { ok: false, why: (this.last && this.last.why && `The session ended: ${this.last.why}.`) || "Couldn't write the session." };
         }
 
         let opened;
@@ -332,13 +356,20 @@ class VtuberCapture {
         if (this.deps.powerSaveBlocker) s.blocker = this.deps.powerSaveBlocker.start('prevent-app-suspension');
         const done = await Promise.race([s.opened, new Promise((r) => setTimeout(() => r('timeout'), OPEN_MS))]);
         if (this.s !== s || s.ending) return { ok: false, why: (this.last && this.last.why) || 'The session ended.' };
-        if (done === 'timeout') s.cameras.forEach((c) => { if (c.state === 'opening') { c.state = 'failed'; c.why = 'no answer'; } });
+        if (done === 'timeout') {
+            s.cameras.forEach((c) => {
+                if (c.state !== 'opening') return;
+                c.state = 'failed'; c.why = 'no answer';
+                // (The window lets that camera go: it records nothing after main called it failed.)
+                try { s.port.postMessage({ type: 'drop', k: c.k }); } catch { /* gone */ }
+            });
+        }
         if (!s.cameras.some((c) => c.state === 'on')) {
             const why = s.cameras.map((c) => c.why).filter(Boolean)[0] || 'no camera opened';
             await this.stop(`no camera: ${why}`);
             return { ok: false, why: `No camera opened (${why}).` };
         }
-        await this.writeJson().catch(() => {});
+        await this.writeJson(s).catch(() => {});
         return { ok: true, id, dir, cameras: s.cameras.map((c) => ({ k: c.k, state: c.state, label: c.label, got: c.got, why: c.why })) };
     }
 
@@ -360,6 +391,7 @@ class VtuberCapture {
         win.loadFile(this.deps.html).then(() => {
             if (this.s !== s || s.ending || win.isDestroyed()) return;
             win.webContents.postMessage('vtuber-capture-port', null, [port2]);
+            s.portSent = true;
             port1.postMessage({ type: 'start', bitrate: s.bitrate, keyEveryUs: KEY_EVERY_US, cap: 8, cameras });
         }).catch((e) => { if (this.s === s) this.stop(`window didn't load: ${e.message}`); });
     }
@@ -372,6 +404,8 @@ class VtuberCapture {
                 const r = cleanRow(m, s.cameras.length);
                 if (!r) { s.bad += 1; return; }
                 const c = s.cameras[r.k];
+                // (Only a camera that's on: one main called failed (no answer in time) was told to stop.)
+                if (c.state !== 'on') { s.bad += 1; return; }
                 c.frames += 1;
                 const code = c.files.add(r, r.data);
                 if (code) c.drops[code] += 1; else c.kept += 1;
@@ -389,6 +423,12 @@ class VtuberCapture {
             case 'hello':
                 if (fin(m.origin)) s.origin = m.origin;
                 return;
+            case 'ready':
+                return;
+            case 'error':
+                s.errors = (s.errors || 0) + 1;
+                this.deps.log(`Capture window: ${typeof m.why === 'string' ? m.why.slice(0, 200) : 'error'}`);
+                return;
             case 'opened': {
                 const c = cam(m.k);
                 if (!c || c.state !== 'opening') { s.bad += 1; return; }
@@ -404,6 +444,7 @@ class VtuberCapture {
             case 'failed': case 'ended': {
                 const c = cam(m.k);
                 if (!c) { s.bad += 1; return; }
+                if (c.state === 'failed') return;
                 c.why = typeof m.why === 'string' ? m.why.slice(0, 200) : m.type;
                 c.state = m.type;
                 this.deps.log(`Capture: camera ${c.k} ${m.type}: ${c.why}`);
@@ -412,7 +453,9 @@ class VtuberCapture {
                 return;
             }
             case 'stopped':
-                s.made = Array.isArray(m.standins) ? m.standins.filter((x) => x && int(x.k, 0, 7) && int(x.made, 0, 2 ** 31)).map((x) => ({ k: x.k, made: x.made, drawMs: fin(x.drawMs) ? Math.round(x.drawMs) : null, floorMs: fin(x.floorMs) ? Math.round(x.floorMs * 1000) / 1000 : null })) : null;
+                if (int(m.orphans, 0, 2 ** 31)) s.orphans = m.orphans;
+                // (Stand-ins' own counts: a check's session only.)
+                s.made = s.cameras.some((c) => c.ask.standin) && Array.isArray(m.standins) ? m.standins.slice(0, s.cameras.length).filter((x) => x && int(x.k, 0, 7) && int(x.made, 0, 2 ** 31)).map((x) => ({ k: x.k, made: x.made, drawMs: fin(x.drawMs) ? Math.round(x.drawMs) : null, floorMs: fin(x.floorMs) ? Math.round(x.floorMs * 1000) / 1000 : null })) : null;
                 if (s.stopped) s.stopped();
                 return;
             default:
@@ -430,7 +473,10 @@ class VtuberCapture {
         if (!s || s.ending || s.ticking) return;
         s.ticking = true;
         try {
-            for (const c of s.cameras) { c.fps = c.frames - c.lastFrames; c.lastFrames = c.frames; }
+            // (Frames a second over the time since the last tick: a tick held up by a slow flush doesn't double it.)
+            const now = Date.now(), sec = s.lastTick ? Math.max(0.001, (now - s.lastTick) / 1000) : this.deps.flushMs / 1000;
+            s.lastTick = now;
+            for (const c of s.cameras) { c.fps = Math.round((c.frames - c.lastFrames) / sec); c.lastFrames = c.frames; }
             try {
                 for (const c of s.cameras) await c.files.flush();
             } catch (e) {
@@ -458,8 +504,10 @@ class VtuberCapture {
 
     async end(s, why) {
         clearInterval(s.timer);
+        // (start() waiting on its cameras answers now.)
+        if (s.openedDone) s.openedDone('stopped');
         // (A window still there flushes its encoders first, so the last frames are in the files.)
-        if (s.win && !s.win.isDestroyed() && !s.win.webContents.isCrashed() && s.port) {
+        if (s.win && !s.win.isDestroyed() && !s.win.webContents.isCrashed() && s.port && s.portSent) {
             const said = new Promise((r) => { s.stopped = r; });
             try { s.port.postMessage({ type: 'stop' }); } catch { /* gone */ }
             await Promise.race([said, new Promise((r) => setTimeout(r, STOP_MS))]);
@@ -483,7 +531,7 @@ class VtuberCapture {
             await c.files.close();
         }
         s.stop = { wall: new Date().toISOString(), why };
-        await this.writeJson().catch((e) => this.deps.log(`Capture: session.json not written: ${e.code || e.message}`));
+        await this.writeJson(s).catch((e) => this.deps.log(`Capture: session.json not written: ${e.code || e.message}`));
         const out = this.status();
         out.running = false;
         out.why = why;
@@ -493,9 +541,11 @@ class VtuberCapture {
         return out;
     }
 
-    async writeJson() {
-        const s = this.s;
-        await writeSessionJson(s.dir, this.session(s));
+    /** session.json, one write after another (two at once would share its temporary file). */
+    writeJson(s) {
+        const next = (s.json || Promise.resolve()).catch(() => {}).then(() => writeSessionJson(s.dir, this.session(s)));
+        s.json = next;
+        return next;
     }
 
     /** session.json's content. */
@@ -513,6 +563,7 @@ class VtuberCapture {
                 fit: { offsetMs: c.fit.offsetMs, frames: c.fit.count },
             })),
             ...(s.made ? { standinsMade: s.made } : {}),
+            orphans: s.orphans || 0, errors: s.errors || 0, bad: s.bad,
             start: s.start, stop: s.stop, marks: [],
             index: { columns: INDEX_COLUMNS, times: 'ts_us the camera\'s own; in_hand_ms, capture_ms (- when none) session ms; wall_ms since 1970' },
         };
@@ -528,9 +579,9 @@ class VtuberCapture {
             cameras: s.cameras.map((c) => ({
                 k: c.k, state: c.state, why: c.why, label: c.label, got: c.got, codec: c.codec, hardware: c.hw, frames: c.frames, kept: c.kept, fps: c.fps,
                 dropped: { queue: c.drops[DROP.queue], encoder: c.drops[DROP.encoder], main: c.drops[DROP.main], stop: c.drops[DROP.stop] }, lost: c.lost,
-                bytes: c.files ? c.files.bytes : 0, pending: c.files ? c.files.pending : 0, fitMs: c.fit.offsetMs, waitMs: Math.round(c.excess * 1000) / 1000,
+                bytes: c.files ? c.files.bytes : 0, pending: c.files ? c.files.pending : 0, rowsLost: c.files ? c.files.rowsLost : 0, fitMs: c.fit.offsetMs, waitMs: Math.round(c.excess * 1000) / 1000,
             })),
-            disk: { free: s.free, floor: this.deps.floor, hour: s.need }, bad: s.bad,
+            disk: { free: s.free, floor: this.deps.floor, hour: s.need }, bad: s.bad, errors: s.errors || 0, orphans: s.orphans || 0,
         };
     }
 }

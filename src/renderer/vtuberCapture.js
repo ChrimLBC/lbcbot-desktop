@@ -41,6 +41,10 @@ async function onMain(m) {
         send({ type: 'ready' });
     } else if (m.type === 'stop') {
         await stopAll();
+    } else if (m.type === 'drop') {
+        // (Main gave up waiting for this camera: it records nothing more.)
+        const cam = cams.find((c) => c.k === m.k);
+        if (cam) endCam(cam, 'no answer in time');
     }
 }
 
@@ -64,7 +68,7 @@ async function openCam(c) {
                 video: { deviceId: { exact: c.deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: c.fps || 30 } }, audio: false,
             });
             cam.track = stream.getVideoTracks()[0];
-            if (stopping) { cam.track.stop(); return; }
+            if (stopping || cam.dead) { cam.track.stop(); return; }
             // 60 where the camera offers it at the same size (main's `fps` unset), else 30.
             const caps = cam.track.getCapabilities ? cam.track.getCapabilities() : {};
             if (!c.fps && caps.frameRate && caps.frameRate.max >= 59) {
@@ -81,6 +85,7 @@ async function openCam(c) {
         }
         cam.fps = Math.round(got.frameRate) || 30;
         await configure(cam, got.width, got.height);
+        if (stopping || cam.dead) { cam.track.stop(); if (cam.standin) cam.standin.stop(); return; }
         send({ type: 'opened', k: cam.k, label: String(label || '').slice(0, 200), asked, got, codec: cam.codec, hw: cam.hw, standin: cam.standin ? cam.standin.info : null });
         pump(cam);
         if (cam.standin) cam.standin.begin();
@@ -166,7 +171,12 @@ async function stopAll() {
     stopping = true;
     await Promise.all(cams.map(async (cam) => {
         // (A stand-in's last frames read before its pump stops.)
-        if (cam.standin) { cam.standin.stop(true); await new Promise((r) => setTimeout(r, 100)); }
+        // (A stand-in's frames already handed over reach the pump before its track ends: until each is read, 500 ms at most.)
+        if (cam.standin) {
+            cam.standin.stop(true);
+            const t0 = performance.now();
+            while (cam.n < cam.standin.made() && performance.now() - t0 < 500) await new Promise((r) => setTimeout(r, 4));
+        }
         if (cam.reader) await cam.reader.cancel().catch(() => {});
         if (cam.track) cam.track.stop();
         if (cam.standin) cam.standin.stop();

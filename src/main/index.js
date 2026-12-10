@@ -88,7 +88,7 @@ let lbcbot = null;
 /** The VTuber page's main half (vtuber.js): its frames to OBS, its hotkeys, its saved settings. */
 let vtuber = null;
 /** VTuber capture's recording engine (vtuberCapture.js): one session at a time, in its own hidden window. CAP-2's card drives it from main. */
-let capture = null;
+let capture = null, quitAfterCapture = false;
 /** The record the VTuber page saved last (its "Show it" opens the folder there). */
 let lastRecord = null;
 let testRunDone = false;
@@ -435,7 +435,7 @@ function applyMainWindowCameraPolicy() {
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
         if (!CAPTURE_PERMISSIONS.has(permission)) return callback(true);
         const types = (details && details.mediaTypes) || [];
-        const ok = (own(contents) || capturing(contents)) && permission === 'media' && types.length > 0 && types.every((t) => t === 'video');
+        const ok = (own(contents) || (capturing(contents) && (!details || details.isMainFrame !== false))) && permission === 'media' && types.length > 0 && types.every((t) => t === 'video');
         if (!ok) log(`Denied ${permission}: only the VTuber page (or a capture session) may use a camera, and only the camera`);
         callback(ok);
     });
@@ -2071,10 +2071,11 @@ app.on('web-contents-created', (_event, contents) => {
 // opposite things for whether it should come back next launch. See the window's close handler.
 app.on('before-quit', (event) => {
     isQuitting = true;
-    // (A capture session running: its files closed first, then the quit goes on.)
-    if (capture && capture.running) {
+    // (A capture session running or stopping: its files closed first (10 s at most), then the quit goes on.)
+    if (capture && capture.s && !quitAfterCapture) {
         event.preventDefault();
-        capture.stop('quit').finally(() => app.quit());
+        quitAfterCapture = true;
+        Promise.race([capture.stop('quit'), new Promise((r) => setTimeout(r, 10000))]).finally(() => app.quit());
     }
 });
 

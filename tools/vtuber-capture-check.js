@@ -181,6 +181,8 @@ async function readSession(dir, { barcodes = true } = {}) {
         const cap = (fn, arg) => app.evaluate(fn, arg);
         const status = () => cap(() => global.__vtuberCapture.status());
         const stats = () => page.evaluate(() => window.vtuberStats());
+        // (Until the session's first camera has kept n frames: about n/30 s of recording, 20 s at most.)
+        const recorded = (n) => until(async () => { const st = await status(); return !st.running || st.cameras[0].kept >= n; }, 20000);
         // Each process's CPU seconds since it started (Electron's cumulativeCPUUsage), and the tracker's frames, at a moment.
         const mark = async () => ({ at: Date.now(), frames: (await stats()).frames,
             m: await app.evaluate(({ app: a }) => a.getAppMetrics().map((m) => ({ pid: m.pid, type: m.type, cpu: m.cpu.cumulativeCPUUsage }))) });
@@ -251,7 +253,7 @@ async function readSession(dir, { barcodes = true } = {}) {
 
         // A killed window: the session ends, its files stay readable.
         const kill = await session('killed', [{ standin: { fps: 30, offsetMs: 0, jitterMs: 2 } }], 0, async () => {
-            await wait(6000);
+            await recorded(180);
             const pid = await cap(() => global.__vtuberCapture.pid());
             process.kill(pid, 'SIGKILL');
             await until(async () => !(await status()).running, 10000);
@@ -265,7 +267,7 @@ async function readSession(dir, { barcodes = true } = {}) {
         check('a disk without room for an hour: refused', refused && !refused.ok && /room/.test(refused.why), refused);
         await cap(() => global.__vtuberCapture.setFree(NaN));
         const full = await session('full disk', [{ standin: { fps: 30, offsetMs: 0, jitterMs: 2 } }], 0, async () => {
-            await wait(5000);
+            await recorded(150);
             await cap(() => global.__vtuberCapture.setFree(1e9));
             await until(async () => !(await status()).running, 10000);
         });
@@ -276,7 +278,7 @@ async function readSession(dir, { barcodes = true } = {}) {
         // A quit while recording: the files are closed before the app goes.
         const quitStart = await cap(() => global.__vtuberCapture.start({ cameras: [{ standin: { fps: 30, offsetMs: 0, jitterMs: 2 } }] }));
         sessions.quit = quitStart && quitStart.dir;
-        await wait(5000);
+        await recorded(150);
         check('no page errors', errors.length === 0, errors.slice(0, 5));
         const gone = new Promise((r) => app.process().once('exit', r));
         await app.evaluate(({ app: a }) => { setTimeout(() => a.quit(), 10); }).catch(() => {});
