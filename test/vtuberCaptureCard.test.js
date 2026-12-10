@@ -253,13 +253,18 @@ test('the live record never hangs: a write error, or a disk that stops taking wr
     assert.equal(a.add(entryOf(0), null), false, 'nothing taken after');
     // (An output that never finishes a write: each wait gives up after waitMs.)
     const stuck = new Writable({ write() { /* never calls back */ } });
-    const b = await L.openLiveRecord('/nowhere', { id: 'y' }, { fsp: { open: async () => ({ createWriteStream: () => stuck }) }, waitMs: 150, level: 0 });
+    const b = await L.openLiveRecord('/nowhere', { id: 'y' }, { fsp: { open: async () => ({ createWriteStream: () => stuck }) }, waitMs: 150, closeWaitMs: 300, level: 0 });
     for (let i = 0; i < 20; i += 1) b.event('x', { pad: 'z'.repeat(20000) + i }, i);
     t = Date.now();
     await b.flush();
+    assert.equal(b.slow, 1, 'a slow flush is counted');
+    assert.equal(b.failed, null, 'a slow flush never ends the record (review CAP-3 step 0)');
+    assert.equal(b.event('x', {}, 99), true, 'still taking lines');
+    await b.flush();
+    assert.equal(b.slow, 1, 'a flush while one runs returns at once');
     await b.close();
     assert.ok(Date.now() - t < 1500, `flush and close gave up (${Date.now() - t} ms)`);
-    assert.ok(b.failed, 'said so');
+    assert.ok(b.failed, 'the close said so');
 });
 
 /* ---- The move list and the disk ------------------------------------------------------------------------------------------------------- */

@@ -14,9 +14,8 @@
  * until the new one takes over (the camera isn't stopped).
  */
 import { makeFaceTracker } from '../shared/tracker/faceTracker.js';
-import { armCalibrationOf, REST_NEAR_DEG, REST_AWAY_DEG } from '../shared/tracker/armFrame.js';
-import { remap, faceBoxOf } from '../shared/tracker/faceFrame.js';
 import { initCaptureCard } from './vtuberCaptureCard.js';
+import { readingOf } from './vtuberReading.js';
 
 const api = window.lbcbot.vtuber;
 const $ = (id) => document.getElementById(id);
@@ -285,7 +284,7 @@ async function pump(run, reader) {
             // (Every frame read goes to main with its reading, sent or not: main keeps the last 2 minutes for "Save the last 2 minutes".
             // The reading on its own: whatever it meets, the frame still goes.)
             let reading = null;
-            try { reading = readingOf(state.tracker, vf, inHand, now - inHand, f); } catch { /* the frame alone */ }
+            try { reading = readingOf(state.tracker, vf, inHand, now - inHand, f, readCtx()); } catch { /* the frame alone */ }
             api.frame(f, reading);
             state.stats.rec.push(performance.now() - now);
             if (state.stats.rec.length > 300) state.stats.rec.shift();
@@ -308,7 +307,7 @@ async function pump(run, reader) {
         } catch {
             // (One bad frame is skipped; the next is read. Every one failing is a reader that stopped working.)
             fails += 1;
-            try { api.frame(null, readingOf(null, vf, inHand, performance.now() - inHand, null)); } catch { /* not kept */ }
+            try { api.frame(null, readingOf(null, vf, inHand, performance.now() - inHand, null, readCtx())); } catch { /* not kept */ }
         } finally {
             vf.close();
         }
@@ -364,75 +363,8 @@ function draw(vf, points, pose, hands) {
 
 /* ---- The record ("Save the last 2 minutes") ----------------------------------------------------------------------------------------- */
 
-const POSE_POINTS = 33, HAND_POINTS = 21, HAND_LEN = HAND_POINTS * 6 + 2;
-const HANG = { u: [0, -1, 0], f: [0, -1, 0] };
-const smooth = (x) => x * x * (3 - 2 * x);
-const angleDeg = (a, b) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))) * (180 / Math.PI);
-const orNone = (v) => (typeof v === 'number' ? v : -1);
-
-/**
- * What main keeps of a frame read (main's vtuberRecord.js says each field): its times, the tracker's state, each arm's rest before the gate,
- * and MediaPipe's reading (face, pose, hands) as typed arrays. `t` null: the read failed (only the times, and `err`).
- */
-function readingOf(t, vf, inHand, readMs, f) {
-    const w = vf.displayWidth || vf.codedWidth, h = vf.displayHeight || vf.codedHeight;
-    const st = new Int8Array(12);
-    const rec = { n: state.stats.frames, t: Float64Array.of(inHand, vf.timestamp / 1000, Date.now(), readMs, w, h), st, g: new Float32Array(6).fill(NaN), fr: null, p: null, h: null };
-    if (!t) { st[10] = 1; return rec; }
-    const reads = t.reads || {}, seen = t.armsSeen ? t.armsSeen() : null;
-    st[0] = t.face ? 1 : 0; st[1] = t.covered ? 1 : 0;
-    st[2] = seen && seen.arms.l ? 1 : 0; st[3] = seen && seen.arms.r ? 1 : 0;
-    st[4] = seen ? seen.hands.l : -1; st[5] = seen ? seen.hands.r : -1;
-    st[6] = reads.arms ? 1 : 0; st[7] = reads.hands ? 1 : 0; st[8] = reads.gpu ? 1 : 0;
-    st[9] = trackOptions().moods === 'smile' ? 1 : 0; st[11] = f ? 1 : 0;
-    const raw = t.face ? t.raw : null;
-    if (raw) {
-        const names = Object.keys(raw.shapes), key = names.join(',');
-        if (key !== state.namesSent) { rec.names = names; state.namesSent = key; }
-        const k = names.length, fr = new Float32Array(k + 21).fill(NaN);
-        names.forEach((name, i) => { fr[i] = raw.shapes[name]; });
-        for (let i = 0; i < 16; i += 1) fr[k + i] = raw.matrix[i];
-        if (typeof raw.lip === 'number') fr[k + 16] = raw.lip;
-        const box = faceBoxOf(t.landmarks);
-        if (box) fr.set(box, k + 17);
-        rec.fr = fr;
-    }
-    const pose = t.pose, world = t.poseWorld;
-    if (pose && pose.length === POSE_POINTS) {
-        const p = new Float32Array(POSE_POINTS * 8).fill(NaN);
-        for (let i = 0; i < POSE_POINTS; i += 1) {
-            const q = pose[i];
-            p[i * 5] = q.x; p[i * 5 + 1] = q.y; p[i * 5 + 2] = q.z; p[i * 5 + 3] = orNone(q.visibility); p[i * 5 + 4] = orNone(q.presence);
-        }
-        if (world && world.length === POSE_POINTS) {
-            for (let i = 0; i < POSE_POINTS; i += 1) { const q = world[i], j = POSE_POINTS * 5 + i * 3; p[j] = q.x; p[j + 1] = q.y; p[j + 2] = q.z; }
-            // Each arm's rest before the gate: its angles from hanging (the rest every arm has: Calibrate sets the face) and the weight they
-            // make, unfloored.
-            const now = armCalibrationOf(pose, world, w > 0 && h > 0 ? w / h : 1, { l: true, r: true });
-            ['l', 'r'].forEach((side, s) => {
-                const c = now[side];
-                if (!c) return;
-                const u = angleDeg(c.u, HANG.u), fa = angleDeg(c.f, HANG.f);
-                rec.g[s * 3] = u; rec.g[s * 3 + 1] = fa; rec.g[s * 3 + 2] = smooth(remap(Math.max(u, fa), REST_NEAR_DEG, REST_AWAY_DEG));
-            });
-        }
-        rec.p = p;
-    }
-    const hands = t.hands, hw = t.handsWorld, handed = t.handedness;
-    if (hands && hands.length) {
-        const k = Math.min(2, hands.length), hb = new Float32Array(HAND_LEN * k).fill(NaN);
-        for (let j = 0; j < k; j += 1) {
-            const o = j * HAND_LEN, img = hands[j], wd = hw && hw[j];
-            for (let i = 0; i < HAND_POINTS && img && i < img.length; i += 1) { hb[o + i * 3] = img[i].x; hb[o + i * 3 + 1] = img[i].y; hb[o + i * 3 + 2] = img[i].z; }
-            for (let i = 0; i < HAND_POINTS && wd && i < wd.length; i += 1) { const x = o + HAND_POINTS * 3 + i * 3; hb[x] = wd[i].x; hb[x + 1] = wd[i].y; hb[x + 2] = wd[i].z; }
-            const c = handed && handed[j];
-            hb[o + HAND_LEN - 2] = c && c[0] === 'Right' ? 1 : 0;
-            hb[o + HAND_LEN - 1] = c ? c[1] : NaN;
-        }
-        rec.h = hb;
-    }
-    return rec;
-}
+/** What a reading needs from the page (vtuberReading.js's readingOf): the frame's number, the smile, the names last sent. */
+const readCtx = () => ({ n: state.stats.frames, smile: trackOptions().moods === 'smile', memo: state });
 
 /** The frame counter in the preview's corner: the number a saved record gives this frame. */
 function count() {

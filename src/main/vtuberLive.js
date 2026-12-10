@@ -21,31 +21,33 @@ const { frameOut, STATE_KEYS, GATE_KEYS } = require('./vtuberRecord');
 const LIVE_FILE = 'live.jsonl.gz';
 const LIVE_KIND = 'lbcbot-capture-live', LIVE_V = 1;
 const PENDING_MAX = 16 * 1024 * 1024;
-/** How long a flush or the close may wait on the disk before it's given up on (a stuck disk never holds up a tick or a Stop). */
+/**
+ * How long a tick's flush may wait on the disk (a slow disk never holds up a tick: the flush is left to finish, the next tick skips its
+ * own, and nothing is lost), and how long the close waits for the last bytes before the record is let go (a stuck disk never holds a Stop).
+ */
 const WAIT_MS = 5000;
+const CLOSE_WAIT_MS = 20000;
 
-async function openLiveRecord(dir, header, { fsp = fs.promises, level = 4, pendingMax = PENDING_MAX, waitMs = WAIT_MS } = {}) {
+async function openLiveRecord(dir, header, { fsp = fs.promises, level = 4, pendingMax = PENDING_MAX, waitMs = WAIT_MS, closeWaitMs = CLOSE_WAIT_MS } = {}) {
     const file = path.join(dir, LIVE_FILE);
     const handle = await fsp.open(file, 'wx', 0o600);
     const gz = zlib.createGzip({ level });
     const out = handle.createWriteStream();
-    let failed = null, frames = 0, lost = 0, events = 0, names = null, closed = false;
+    let failed = null, frames = 0, lost = 0, events = 0, names = null, closed = false, slow = 0, flushing = null;
     const fail = (e) => { if (!failed) failed = e || new Error('failed'); };
     // (Every way the pair ends, written out, failed or cut off, settles `done`: a write error destroys both, and nothing waits on an
     // event that already fired.)
     const done = new Promise((resolve) => pipeline(gz, out, (e) => { if (e) fail(e); resolve(); }));
-    gz.on('error', fail);
-    out.on('error', fail);
     const settled = () => failed || closed;
-    const within = (p) => new Promise((resolve) => {
-        const t = setTimeout(() => resolve(false), waitMs);
+    const within = (p, ms = waitMs) => new Promise((resolve) => {
+        const t = setTimeout(() => resolve(false), ms);
         p.then(() => { clearTimeout(t); resolve(true); });
     });
     const pending = () => gz.writableLength + out.writableLength;
     const line = (o) => gz.write(`${JSON.stringify(o)}\n`);
     line({
         kind: LIVE_KIND, v: LIVE_V, ...header,
-        clock: 'a frame\'s session ms = pageOrigin + page; main\'s `at` is main\'s own clock (ms), not the session\'s',
+        clock: 'a frame\'s session ms = pageOrigin + page + session.json clock.page.offsetMs (pageOrigin: this header\'s, the page\'s timeOrigin); main\'s `at` is main\'s own clock (ms), not the session\'s',
         fields: {
             frame: 'n, at, page / camera / wall (ms) / readMs / w / h, result, frame (as sent; as made when not sent), state, gate, face, pose, hands (as the VTuber page\'s saved record writes them)',
             state: STATE_KEYS, gate: `{ l, r }: ${GATE_KEYS.join(', ')}`,
@@ -59,6 +61,8 @@ async function openLiveRecord(dir, header, { fsp = fs.promises, level = 4, pendi
         get events() { return events; },
         get failed() { return failed; },
         get bytes() { return out.bytesWritten; },
+        /** Ticks whose flush the disk didn't finish within waitMs (left to finish; nothing lost). */
+        get slow() { return slow; },
         /** A frame main kept (vtuber.js's), with the face's blendshape names in force. False when it wasn't kept. */
         add(entry, faceNames) {
             if (closed || failed) return false;
@@ -74,19 +78,26 @@ async function openLiveRecord(dir, header, { fsp = fs.promises, level = 4, pendi
             events += 1;
             return true;
         },
-        /** What's written so far, readable to the end (a sync flush); never waits past waitMs, nor on a record that failed. */
+        /**
+         * What's written so far, readable to the end (a sync flush); never waits past waitMs, nor on a record that failed. A flush the
+         * disk is slow to finish is left running (counted in `slow`), and a flush while one runs returns at once: a slow disk only delays
+         * what's readable after a crash, and the record goes on (only a write error ends it).
+         */
         async flush() {
             if (settled()) return;
-            const ok = await within(Promise.race([new Promise((resolve) => gz.flush(zlib.constants.Z_SYNC_FLUSH, () => resolve())), done]));
-            if (!ok) fail(new Error('the disk stopped taking writes'));
+            if (!flushing) {
+                flushing = Promise.race([new Promise((resolve) => gz.flush(zlib.constants.Z_SYNC_FLUSH, () => resolve())), done])
+                    .then(() => { flushing = null; });
+            } else return;
+            if (!(await within(flushing))) slow += 1;
         },
-        /** Written out and closed; a record that failed (or a disk that won't finish within waitMs) is let go, its file as far as it got. */
-        async close() {
-            if (closed) { await within(done); return; }
+        /** Written out and closed; a record that failed (or a disk that won't finish within closeWaitMs) is let go, its file as far as it got. */
+        async close(waitMs = closeWaitMs) {
+            if (closed) { await within(done, waitMs); return; }
             closed = true;
             if (!failed) {
                 gz.end();
-                if (await within(done)) return;
+                if (await within(done, waitMs)) return;
                 fail(new Error('the disk stopped taking writes'));
             }
             gz.destroy();
@@ -113,4 +124,4 @@ function readLive(buf) {
     return { header, frames, events };
 }
 
-module.exports = { LIVE_FILE, LIVE_KIND, LIVE_V, PENDING_MAX, WAIT_MS, openLiveRecord, readLive };
+module.exports = { LIVE_FILE, LIVE_KIND, LIVE_V, PENDING_MAX, WAIT_MS, CLOSE_WAIT_MS, openLiveRecord, readLive };

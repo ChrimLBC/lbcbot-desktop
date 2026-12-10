@@ -22,9 +22,11 @@ const card = {
     cams: [], front: null, picks: new Map(),
     moves: [], disk: null, status: null, msg: '', bad: false,
     p: { i: -1, paused: false, done: false, due: 0, len: 1 }, t0: 0, timer: null,
-    /** The tracker as the session found it: started (or moved to the Front camera) by Record, put back at the end. */
-    startedTracker: false, trackerWasOn: false, trackerStarting: false,
+    /** The tracker as this session found it: { started, wasOn, starting, held (the last session's wasOn, while it still had the tracker) }, one per session (a late start of the last never touches the next's). */
+    tk: null,
 };
+/** How long Record waits on a preview still opening (a camera prompt left open, a hung camera) before it goes on without it. */
+const OPEN_WAIT_MS = 2000;
 let tracker = null;
 
 /** `t`: the VTuber page's tracker: { on(), start(cameraId|null), stop(), onScreen() }. */
@@ -132,6 +134,8 @@ async function openPreview(c) {
         c.why = name === 'NotReadableError' || name === 'AbortError' ? 'Another app is using this camera.' : "This camera won't open.";
     }
     c.opening = false;
+    // (A session started meanwhile owns the cameras and their picks: a late failure changes nothing.)
+    if (!stream && (card.starting || card.running)) return;
     if (!stream) {
         // (A camera that won't open is left out, unless it was picked by hand: a Record would only get a session without it.)
         if (!card.picks.has(c.key)) {
@@ -159,20 +163,26 @@ function closePreview(c) {
 /* ---- Record and Stop ----------------------------------------------------------------------------------------------------------------- */
 
 async function record() {
-    const picks = included();
-    if (!picks.length || card.running || card.starting) return;
+    if (!included().length || card.running || card.starting) return;
     if (card.disk && card.disk.canStart === false) return;
     card.starting = true;
     card.msg = 'Opening the cameras…'; card.bad = false;
-    card.startedTracker = false;
+    // (A last session's tracker still starting hasn't been put back: this session puts it back to how that one found it.)
+    const prev = card.tk;
+    const tk = { started: false, wasOn: false, starting: false, held: prev && prev.started ? prev.wasOn : null };
+    card.tk = tk;
     paint();
-    // (A preview still opening lets its camera go as it lands: each is waited for, so the capture window finds every camera free.)
-    await Promise.all(card.cams.map((c) => c.openP));
+    // (A preview still opening lets its camera go as it lands: each is waited for, so the capture window finds every camera free, but
+    // never past OPEN_WAIT_MS: a stream that lands later stops itself, as the card is starting.)
+    await Promise.race([Promise.all(card.cams.map((c) => c.openP)), new Promise((r) => setTimeout(r, OPEN_WAIT_MS))]);
+    // (The picks taken after the wait: a preview that failed meanwhile has left its camera out.)
+    const picks = included();
     card.cams.forEach((c) => { c.k = null; c.why = c.kind === 'device' ? '' : c.why; closePreview(c); });
+    if (!picks.length) { card.starting = false; card.msg = "The recording didn't start: no camera opened."; card.bad = true; syncPreviews(); paint(); return; }
     paint();
     // (The live tracker lets its camera go too, so the capture window is first to open each camera, at its full size.)
-    const wasOn = tracker.on();
-    if (wasOn && picks.some((c) => c.kind === 'device')) await tracker.stop();
+    const wasOn = tk.held != null ? tk.held : tracker.on();
+    if (tracker.on() && picks.some((c) => c.kind === 'device')) await tracker.stop();
     const front = picks.findIndex((c) => c.key === card.front);
     const r = await api.start({
         cameras: picks.map((c) => (c.kind === 'device' ? { deviceId: c.id } : { standin: c.i })),
@@ -193,15 +203,17 @@ async function record() {
     paint();
     // The tracker on the Front camera (a stand-in front: its own camera), for the session's live record.
     const fc = picks[front];
-    if (!tracker.on() || (fc && fc.kind === 'device')) {
+    if (!tracker.on() || (fc && fc.kind === 'device') || tk.held != null) {
         // (Marked before the wait: a session that ends while the tracker starts still puts it back as it was.)
-        card.startedTracker = true; card.trackerWasOn = wasOn; card.trackerStarting = true;
+        tk.started = true; tk.wasOn = wasOn; tk.starting = true;
         try {
             if (tracker.on()) await tracker.stop();
             await tracker.start(fc && fc.kind === 'device' ? fc.id : null);
         } catch { /* said below: it isn't on */ }
-        card.trackerStarting = false;
-        if (!card.running) { putTrackerBack(); return; }
+        tk.starting = false;
+        // (A newer session has the tracker now, and puts it back as this one found it: not stopped under it.)
+        if (card.tk !== tk && (card.running || card.starting)) { tk.started = false; return; }
+        if (!card.running || card.tk !== tk) { putTrackerBack(tk); return; }
         if (!tracker.on()) { card.msg = "The face reader didn't start: only the video is recorded."; card.bad = true; }
     }
     if (!card.running) return;
@@ -220,10 +232,10 @@ async function stopRec() {
 }
 
 /** The tracker as it was before Record: off, or on its own saved camera (not the Front camera it was moved to). */
-function putTrackerBack() {
-    if (!card.startedTracker) return;
-    card.startedTracker = false;
-    const wasOn = card.trackerWasOn;
+function putTrackerBack(tk) {
+    if (!tk || !tk.started) return;
+    tk.started = false;
+    const wasOn = tk.wasOn;
     Promise.resolve(tracker.stop()).then(() => (wasOn && !card.running && !card.starting ? tracker.start(null) : null)).catch(() => {});
 }
 
@@ -237,7 +249,7 @@ function ended(r, byItself) {
     const n = r && Array.isArray(r.cameras) ? r.cameras.length : 0;
     card.msg = byItself && r && r.why ? `Stopped: ${r.why}. Saved ${clock(secs)}.` : `Saved ${clock(secs)} from ${n} camera${n === 1 ? '' : 's'}.`;
     card.bad = !!(byItself && r && r.why && r.why !== 'stopped');
-    if (!card.trackerStarting) putTrackerBack();
+    if (card.tk && !card.tk.starting) putTrackerBack(card.tk);
     // (A stand-in's tile back to its picture: the last thumb drawn over it was the session's.)
     card.cams.forEach((c) => { if (c.kind === 'device') c.why = ''; else if (c.el) standinPicture(c); });
     syncPreviews();
@@ -420,6 +432,8 @@ function wire() {
         const c = card.cams.find((x) => x.k === k);
         if (!card.running || !c || !c.el || !tracker.onScreen()) return;
         createImageBitmap(new Blob([data], { type: 'image/jpeg' })).then((bmp) => {
+            // (A thumb still decoding when the session ended never paints over the tile's own picture.)
+            if (!card.running || c.k !== k) { bmp.close(); return; }
             const cv = c.el.canvas;
             if (cv.width !== bmp.width || cv.height !== bmp.height) { cv.width = bmp.width; cv.height = bmp.height; }
             cv.getContext('2d').drawImage(bmp, 0, 0);

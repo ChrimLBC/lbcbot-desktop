@@ -1,0 +1,299 @@
+/**
+ * The offline reader's hidden page (tools/capture-read.js starts it, one a part): decode by the index, read every frame with the shipped
+ * trackers, write the readings. Or the bitrate check: the same frames read before and after the capture window's encoder at each rate.
+ */
+const nodeRequire = globalThis.require;
+const fs = nodeRequire('fs');
+const path = nodeRequire('path');
+const zlib = nodeRequire('zlib');
+const { ipcRenderer } = nodeRequire('electron');
+
+const arg = process.argv.find((a) => a.startsWith('--capread='));
+// (The job comes in a file main wrote (0600) and removes: a long job on the command line overflowed the renderer's start-up.)
+const job = JSON.parse(fs.readFileSync(arg.slice('--capread='.length), 'utf8'));
+const ROOT = job.root;
+const L = nodeRequire(path.join(ROOT, 'tools/captureReadLib.js'));
+const { parseIndex } = nodeRequire(path.join(ROOT, 'src/main/vtuberCapture.js'));
+const { frameOut } = nodeRequire(path.join(ROOT, 'src/main/vtuberRecord.js'));
+const Q = nodeRequire(path.join(ROOT, 'src/renderer/vtuberCaptureQueue.js'));
+
+const send = (m) => ipcRenderer.send('capread', m);
+const yieldNow = () => new Promise((r) => setTimeout(r, 0));
+
+async function makeTracker(delegate) {
+    const { makeFaceTracker } = await import(new URL('../src/shared/tracker/faceTracker.js', location.href).href);
+    const vision = await import(new URL('../node_modules/@mediapipe/tasks-vision/vision_bundle.mjs', location.href).href);
+    const wasm = new URL('../node_modules/@mediapipe/tasks-vision/wasm', location.href).href;
+    const bytes = (f) => new Uint8Array(fs.readFileSync(path.join(ROOT, 'src/assets/vtuber', f)));
+    // (As the VTuber page makes it with Arms and Hands on: the same options, the models as bytes (a page on file:// can't fetch).)
+    const t = await makeFaceTracker({ vision, wasm, model: bytes(L.MODEL_FILES.face), delegate, moods: 'none', pose: bytes(L.MODEL_FILES.pose), hands: bytes(L.MODEL_FILES.hands) });
+    t.reads = { arms: true, hands: true, gpu: delegate === 'GPU' };
+    return t;
+}
+
+/** The encoded chunks of a camera, in index order: { row, i, data } for each kept row (main's rows: a dropped row has no video). */
+function* chunksOf(dir, video, rows, from = 0, to = rows.length) {
+    const fd = fs.openSync(path.join(dir, video), 'r');
+    try {
+        for (let i = from; i < to; i += 1) {
+            const r = rows[i];
+            if (r.dropped || !(r.size > 0)) continue;
+            const data = Buffer.allocUnsafe(r.size);
+            if (fs.readSync(fd, data, 0, r.size, r.offset) !== r.size) throw new Error(`short read at row ${r.n}`);
+            yield { row: r, i, data };
+        }
+    } finally { fs.closeSync(fd); }
+}
+
+/** A decoder fed from `chunks`, each frame handed to `onFrame` (awaited, in order), never more than a few frames ahead. */
+async function decodeAll(codec, chunks, onFrame) {
+    const ready = [];
+    let error = null, wake = null;
+    const dec = new VideoDecoder({ output: (vf) => { ready.push(vf); if (wake) { wake(); wake = null; } }, error: (e) => { error = e; if (wake) { wake(); wake = null; } } });
+    dec.configure({ codec, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true });
+    const drain = async () => { while (ready.length) await onFrame(ready.shift()); };
+    for (const c of chunks) {
+        if (error) throw error;
+        dec.decode(new EncodedVideoChunk({ type: c.row.key ? 'key' : 'delta', timestamp: c.row.ts, data: c.data }));
+        await drain();
+        // (Held to a few frames in flight: the decoder runs while the tracker reads the frame before.)
+        for (let spin = 0; dec.decodeQueueSize > 3 && spin < 2000; spin += 1) { await new Promise((r) => { wake = r; setTimeout(r, 5); }); await drain(); }
+    }
+    await dec.flush();
+    await drain();
+    dec.close();
+    if (error) throw error;
+}
+
+function gzLines(file) {
+    const fd = fs.openSync(file, 'wx', 0o600);
+    const out = fs.createWriteStream(null, { fd });
+    const gz = zlib.createGzip({ level: 6 });
+    gz.pipe(out);
+    let bytesIn = 0;
+    return {
+        async line(o) { const s = `${JSON.stringify(o)}\n`; bytesIn += s.length; if (!gz.write(s)) await new Promise((r) => gz.once('drain', r)); },
+        async close() { await new Promise((resolve, reject) => { out.on('finish', resolve); out.on('error', reject); gz.end(); }); return { bytesIn, bytes: fs.statSync(file).size }; },
+    };
+}
+
+/* ---- Read a camera ------------------------------------------------------------------------------------------------------------------ */
+
+async function readCamera() {
+    const { readingOf } = await import(new URL('../src/renderer/vtuberReading.js', location.href).href);
+    const rows = parseIndex(fs.readFileSync(path.join(job.dir, job.index), 'utf8'));
+    const times = L.sessionTimes(rows);
+    const t = await makeTracker(job.build.delegate);
+    // (A part of the camera: rows [from, to) written, read from `warm` (a keyframe a little before `from`) so the tracker has settled by `from`.)
+    const from = job.from || 0, to = job.to == null ? rows.length : job.to, warm = job.warm == null ? from : job.warm;
+    const file = path.join(job.out, `cam-${job.k}.part-${job.part || 0}.jsonl.gz`);
+    const w = gzLines(file);
+    if (!job.part) await w.line(L.readHeader({ id: job.build.id, reader: job.build, session: job.session, camera: { k: job.k, codec: job.codec, video: job.video, index: job.index, front: job.front } }));
+    const memo = { namesSent: '' };
+    let names = null;
+    const entries = [];
+    const s = { k: job.k, rows: rows.length, frames: 0, read: 0, face: 0, pose: 0, handsAny: 0, hands2: 0, errors: 0, readMs: [], first: null, last: null };
+    const t0 = performance.now();
+    let lastSaid = t0;
+    const byTs = new Map();
+    const chunks = (function* () { for (const c of chunksOf(job.dir, job.video, rows, warm, to)) { byTs.set(c.row.ts, c.i); yield c; } }());
+    await decodeAll(job.codec, chunks, async (vf) => {
+        const i = byTs.get(vf.timestamp);
+        byTs.delete(vf.timestamp);
+        const row = rows[i], at = times[i] ? times[i].session : NaN;
+        const r0 = performance.now();
+        let f = null, ok = true;
+        try { f = t.read(vf); } catch { ok = false; s.errors += 1; }
+        const readMs = performance.now() - r0;
+        let rec;
+        try { rec = readingOf(ok ? t : null, vf, at, readMs, f, { n: row.n, smile: false, memo }); } finally { vf.close(); }
+        if (i < from) { memo.namesSent = ''; return; } // (the warm-up: read, not written)
+        rec.t[0] = at; rec.t[1] = row.ts / 1000; rec.t[2] = row.wall;
+        s.frames += 1;
+        s.readMs.push(readMs);
+        if (rec.st[0]) s.face += 1;
+        if (rec.p) s.pose += 1;
+        if (rec.h) { s.handsAny += 1; if (rec.h.length > 128) s.hands2 += 1; }
+        if (ok) s.read += 1;
+        if (s.first == null) s.first = at;
+        s.last = at;
+        if (rec.names) { names = rec.names; await w.line({ ev: 'names', at, names }); }
+        const entry = { n: row.n, at, t: rec.t, st: rec.st, g: rec.g, fr: rec.fr, p: rec.p, h: rec.h, result: 'read', frame: f || null };
+        await w.line({ ...frameOut(entry, names ? names.length : -1), row: row.n, inHand: row.inHand });
+        if (job.front) entries.push(entry);
+        const now = performance.now();
+        if (now - lastSaid > 5000) { lastSaid = now; send({ type: 'progress', k: job.k, frames: s.frames, speed: Math.round(((s.last - s.first) / (now - t0)) * 100) / 100 }); }
+    });
+    const wallMs = performance.now() - t0;
+    const written = await w.close();
+    t.close();
+    const sorted = s.readMs.sort((a, b) => a - b);
+    const videoS = s.frames > 1 ? (s.last - s.first) / 1000 : 0;
+    const stats = {
+        k: job.k, rows: s.rows, frames: s.frames, read: s.read, errors: s.errors, face: s.face, pose: s.pose, handsAny: s.handsAny, hands2: s.hands2,
+        videoS: Math.round(videoS * 100) / 100, wallS: Math.round(wallMs) / 1000, speed: Math.round((videoS / (wallMs / 1000)) * 100) / 100,
+        fps: Math.round((s.frames / (wallMs / 1000)) * 10) / 10,
+        readMs: { p50: Math.round(L.quantile(sorted, 0.5) * 10) / 10, p95: Math.round(L.quantile(sorted, 0.95) * 10) / 10 },
+        file: path.basename(file), bytes: written.bytes, startMs: performance.timeOrigin + t0, endMs: performance.timeOrigin + t0 + wallMs, readSum: s.readMs.reduce((a, b) => a + b, 0),
+    };
+    send({ type: 'done', stats, entries: job.front ? entries : null, names });
+}
+
+/* ---- The bitrate check -------------------------------------------------------------------------------------------------------------- */
+
+/** The originals: { timestamp, frame } in order, 1920×1080, from a recorded camera (decoded) or a y4m (letterboxed into 1920×1080). */
+async function originals(src, seconds, onFrame) {
+    if (src.kind === 'h264') {
+        const first = src.rows[0].ts, rows = src.rows.filter((r) => r.ts - first < seconds * 1e6);
+        await decodeAll(src.codec, chunksOf(src.dir, src.video, rows), onFrame);
+        return src.fps || 30;
+    }
+    const fd = fs.openSync(src.file, 'r');
+    const head = Buffer.alloc(256);
+    fs.readSync(fd, head, 0, 256, 0);
+    const nl = head.indexOf(10);
+    const tokens = head.slice(0, nl).toString().split(' ');
+    const W = Number(tokens.find((x) => x[0] === 'W').slice(1)), H = Number(tokens.find((x) => x[0] === 'H').slice(1));
+    const [fn, fdn] = (tokens.find((x) => x[0] === 'F') || 'F30:1').slice(1).split(':').map(Number);
+    const fps = fn / fdn, size = W * H * 1.5;
+    const canvas = new OffscreenCanvas(1920, 1080), ctx = canvas.getContext('2d');
+    const dw = Math.round(1080 * (W / H)), dx = Math.round((1920 - dw) / 2);
+    let pos = nl + 1;
+    const buf = Buffer.alloc(size), line = Buffer.alloc(64);
+    for (let i = 0; i < seconds * fps; i += 1) {
+        if (fs.readSync(fd, line, 0, 64, pos) < 6) break;
+        const e = line.indexOf(10);
+        pos += e + 1;
+        if (fs.readSync(fd, buf, 0, size, pos) !== size) break;
+        pos += size;
+        const ts = Math.round((i * 1e6) / fps);
+        const raw = new VideoFrame(buf, { format: 'I420', codedWidth: W, codedHeight: H, timestamp: ts });
+        ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, 1920, 1080);
+        ctx.drawImage(raw, dx, 0, dw, 1080);
+        raw.close();
+        await onFrame(new VideoFrame(canvas, { timestamp: ts }));
+    }
+    fs.closeSync(fd);
+    return fps;
+}
+
+/**
+ * The tracker's pose and hand models as it makes them (its own options), but in IMAGE mode: each frame read on its own, with no tracking
+ * from the frame before and no smoothing, so two readings of one frame differ only by its picture. One reads every lane (it keeps no state).
+ */
+async function makeStill(delegate) {
+    const T = await import(new URL('../src/shared/tracker/faceTracker.js', location.href).href);
+    const vision = await import(new URL('../node_modules/@mediapipe/tasks-vision/vision_bundle.mjs', location.href).href);
+    const fileset = await vision.FilesetResolver.forVisionTasks(new URL('../node_modules/@mediapipe/tasks-vision/wasm', location.href).href);
+    const bytes = (f) => new Uint8Array(fs.readFileSync(path.join(ROOT, 'src/assets/vtuber', f)));
+    const pose = await vision.PoseLandmarker.createFromOptions(fileset, { ...T.poseOptions(bytes(L.MODEL_FILES.pose), delegate), runningMode: 'IMAGE' });
+    const hands = await vision.HandLandmarker.createFromOptions(fileset, { ...T.handOptions(bytes(L.MODEL_FILES.hands), delegate), runningMode: 'IMAGE' });
+    return { read: (vf) => L.jointsOfResults(pose.detect(vf), hands.detect(vf), vf.displayWidth, vf.displayHeight) };
+}
+
+async function bitrateCheck() {
+    // (Still: each frame on its own, which is what compression does to a reading. Video: the reader as it reads, where any change to a
+    // picture also moves where the tracker looks next, so its numbers carry the tracker's own path as well; --video picks it.)
+    const delegate = job.build.delegate;
+    let joints, still = null, newLaneReader;
+    if (job.video) {
+        const { readingOf } = await import(new URL('../src/renderer/vtuberReading.js', location.href).href);
+        joints = (t, vf) => {
+            let f = null;
+            try { f = t.read(vf); } catch { return null; }
+            return L.jointsOf(readingOf(t, vf, 0, 0, f, { n: 0, smile: false, memo: { namesSent: '' } }), vf.displayWidth, vf.displayHeight);
+        };
+        newLaneReader = () => makeTracker(delegate);
+    } else {
+        still = await makeStill(delegate);
+        joints = (t, vf) => { try { return t.read(vf); } catch { return null; } };
+        newLaneReader = async () => still;
+    }
+    const tO = await newLaneReader();
+    let floor = [], touch = [];
+    // (The models' own floor: a frame with ±1 of 255 added at random to each channel, a change no one can see, read against the frame.)
+    const touchCanvas = still && job.touch ? new OffscreenCanvas(16, 16) : null;
+    const touched = (vf) => {
+        const W = vf.displayWidth, H = vf.displayHeight;
+        if (touchCanvas.width !== W) { touchCanvas.width = W; touchCanvas.height = H; }
+        const c = touchCanvas.getContext('2d', { willReadFrequently: true });
+        c.drawImage(vf, 0, 0);
+        const img = c.getImageData(0, 0, W, H), d = img.data;
+        for (let i = 0; i < d.length; i += 4) { const n = (Math.random() * 3) | 0; d[i] += n - 1; d[i + 1] += ((n + 1) % 3) - 1; d[i + 2] += ((n + 2) % 3) - 1; }
+        c.putImageData(img, 0, 0);
+        return new VideoFrame(touchCanvas, { timestamp: vf.timestamp });
+    };
+    const lanes = [];
+    for (const bitrate of job.rates) {
+        const lane = { bitrate, t: await newLaneReader(), got: new Map(), lastKey: -Infinity, enc: null, dec: null, error: null, chunks: 0, bytes: 0 };
+        lane.dec = new VideoDecoder({ output: (vf) => { lane.got.set(vf.timestamp, joints(lane.t, vf)); vf.close(); }, error: (e) => { lane.error = e; } });
+        lane.enc = new VideoEncoder({
+            output: (chunk, meta) => {
+                if (meta && meta.decoderConfig && lane.dec.state === 'unconfigured') lane.dec.configure({ codec: meta.decoderConfig.codec, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true });
+                lane.chunks += 1; lane.bytes += chunk.byteLength;
+                lane.dec.decode(chunk);
+            },
+            error: (e) => { lane.error = e; },
+        });
+        lanes.push(lane);
+    }
+    const before = new Map();
+    let configured = false, frames = 0, w = 0, h = 0;
+    const fps = await originals(job.src, job.seconds, async (vf) => {
+        if (!configured) {
+            w = vf.displayWidth; h = vf.displayHeight;
+            for (const lane of lanes) {
+                // (The capture window's settings (renderer/vtuberCapture.js configure), at this lane's rate.)
+                const base = { codec: Q.codecFor(w, h, job.src.fps || 30), width: w, height: h, bitrate: lane.bitrate, framerate: job.src.fps || 30, latencyMode: job.latency || 'realtime', avc: { format: 'annexb' }, ...(job.bitrateMode ? { bitrateMode: job.bitrateMode } : {}) };
+                // (job.src.fps: the session's camera rate, or the y4m header's, which main reads.)
+                let conf = { ...base, hardwareAcceleration: 'prefer-hardware' };
+                if (!(await VideoEncoder.isConfigSupported(conf)).supported) conf = { ...base, hardwareAcceleration: 'no-preference' };
+                lane.enc.configure(conf);
+                lane.conf = conf;
+            }
+            configured = true;
+        }
+        const a = joints(tO, vf);
+        before.set(vf.timestamp, a);
+        // (The floor: the first frames read twice, unencoded; in still mode it should be 0.)
+        if (still && frames < 30 && a) floor = L.jointDistances(a, joints(tO, vf), floor);
+        if (touchCanvas && a && frames % 2 === 0) { const t = touched(vf), b = joints(tO, t); t.close(); if (b) L.jointDistances(a, b, touch); }
+        for (const lane of lanes) {
+            const key = vf.timestamp - lane.lastKey >= 1e6;
+            if (key) lane.lastKey = vf.timestamp;
+            lane.enc.encode(vf, { keyFrame: key });
+        }
+        vf.close();
+        frames += 1;
+        if (frames % 150 === 0) send({ type: 'progress', frames });
+        for (let spin = 0; lanes.some((l) => l.enc.encodeQueueSize > 2 || l.dec.decodeQueueSize > 2) && spin < 2000; spin += 1) await new Promise((r) => setTimeout(r, 2));
+    });
+    for (const lane of lanes) { await lane.enc.flush(); if (lane.dec.state === 'configured') await lane.dec.flush(); }
+    const results = lanes.map((lane) => {
+        const d = [];
+        let compared = 0, missing = 0;
+        for (const [ts, a] of before) {
+            const b = lane.got.get(ts);
+            if (!b || !a) { missing += 1; continue; }
+            compared += 1;
+            L.jointDistances(a, b, d);
+        }
+        const r2 = (x) => (x == null ? null : Math.round(x * 1000) / 1000);
+        return {
+            bitrate: lane.bitrate, frames, compared, missing, joints: d.length, p50: r2(L.quantile(d, 0.5)), p90: r2(L.quantile(d, 0.9)), p99: r2(L.quantile(d, 0.99)),
+            max: r2(d.length ? Math.max(...d) : null), mbps: Math.round(((lane.bytes * 8) / (frames / fps)) / 1e4) / 100, hw: lane.conf && lane.conf.hardwareAcceleration,
+            codec: lane.conf && lane.conf.codec, error: lane.error ? String(lane.error.message || lane.error) : null,
+        };
+    });
+    const seen = [...before.values()].filter((a) => a && a.pose).length;
+    send({ type: 'done', result: { w, h, fps, mode: job.video ? 'video' : 'still', delegate, framesWithPose: seen, floorPx: floor.length ? Math.max(...floor) : null,
+        touch: touch.length ? { joints: touch.length, p50: Math.round(L.quantile(touch, 0.5) * 1000) / 1000, p90: Math.round(L.quantile(touch, 0.9) * 1000) / 1000, p99: Math.round(L.quantile(touch, 0.99) * 1000) / 1000 } : null, results } });
+}
+
+(async () => {
+    try {
+        if (job.mode === 'bitrate') await bitrateCheck(); else await readCamera();
+    } catch (e) {
+        send({ type: 'error', why: String((e && e.stack) || e) });
+    }
+})();

@@ -1965,7 +1965,9 @@ function registerIpc() {
             const camera = await cameraAllowed();
             if (!camera.ok) return { ok: false, why: "LBCBot isn't allowed to use the camera.", blocked: true };
         }
+        // (Checked again after the camera prompt: a window hidden or minimized while it was open never starts a recording.)
         if (!fromCardPage(event)) return { ok: false, why: 'Not allowed.' };
+        if (!TEST.hidden && !(mainWindow.isVisible() && !mainWindow.isMinimized())) return { ok: false, why: 'Not allowed.' };
         return capture.start(card);
     });
     // (Stop is taken from the page with the tools off too: a session can always be stopped from where it's shown.)

@@ -44,6 +44,8 @@ const PENDING_MAX = 256 * 1024 * 1024, ROWS_MAX = 65536;
 /** One chunk's ceiling (a 4K keyframe at a high bitrate is a few MB). */
 const CHUNK_MAX = 32 * 1024 * 1024;
 const OPEN_MS = 20000, STOP_MS = 5000;
+/** On the way out of the app the live record's last bytes get this long (the quit waits 10 s for the whole stop). */
+const QUIT_CLOSE_MS = 2000;
 const INDEX_COLUMNS = Object.freeze(['n', 'offset', 'size', 'key', 'ts_us', 'in_hand_ms', 'capture_ms', 'wall_ms', 'w', 'h', 'dropped']);
 const INDEX_HEAD = `# lbcbot-capture index v1: dropped 0 kept, 1 encoder queue full, 2 encoder gave none, 3 main's write queue full, 4 stopping\n${INDEX_COLUMNS.join('\t')}\n`;
 const ID_RE = /^\d{8}-\d{6}-[0-9a-f]{6}$/;
@@ -617,7 +619,7 @@ class VtuberCapture {
             await c.files.flush().catch(() => {});
             await c.files.close();
         }
-        if (s.live) await s.live.close().catch(() => {});
+        if (s.live) await s.live.close(why === 'quit' ? QUIT_CLOSE_MS : undefined).catch(() => {});
         // (A move still open when the session ended without the card's last mark: its end is unknown, and says why.)
         const open = s.marks[s.marks.length - 1];
         if (open && open.end === null) open.cut = why;
@@ -663,6 +665,8 @@ class VtuberCapture {
         const moves = this.deps.moves || [];
         if (move !== null && !int(move, 1, moves.length)) return { ok: false, why: 'not a move' };
         if (!pageTime(at, Date.now())) return { ok: false, why: 'not a time' };
+        // (Never before the page's own start: a page time is its timeOrigin + now.)
+        if (fin(s.pageOrigin) && at < s.pageOrigin) return { ok: false, why: 'not a time' };
         const how = ['key', 'timer', 'button', 'back', 'pause', 'stop', 'done'].includes(by) ? by : 'key';
         const last = s.marks[s.marks.length - 1];
         if (move === null && !(last && last.end === null)) return { ok: true, marks: s.marks.length, open: null };
@@ -720,6 +724,7 @@ class VtuberCapture {
             front: s.front,
             live: {
                 file: LIVE_FILE, kind: LIVE_KIND, pageOrigin: s.pageOrigin, frames: s.live ? s.live.frames : 0, lost: s.live ? s.live.lost : 0,
+                ...(s.live && s.live.slow ? { slow: s.live.slow } : {}),
                 ...(s.live && s.live.failed ? { failed: String(s.live.failed.code || s.live.failed.message) } : {}),
             },
             moves: { id: this.deps.movesId || null, list: (this.deps.moves || []).map((m) => ({ n: m.n, text: m.text })) },
