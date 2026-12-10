@@ -36,7 +36,7 @@ async function onMain(m) {
     if (!m || typeof m !== 'object') return;
     if (m.type === 'start' && !cfg && !stopping) {
         cfg = m;
-        send({ type: 'hello', origin: performance.timeOrigin });
+        send({ type: 'hello', origin: performance.timeOrigin, now: performance.timeOrigin + performance.now() });
         await Promise.all(m.cameras.map(openCam));
         send({ type: 'ready' });
     } else if (m.type === 'stop') {
@@ -264,7 +264,8 @@ function makeStandIn(k, o) {
             drawPicture(i);
             // Its exposure is set from the moment it's handed over: exactly offsetMs + its jitter before now, so a late timer here isn't
             // counted as the camera's delay (a real camera's exposure time comes from the camera, whenever the frame arrives).
-            const e = Math.max(performance.now() - o.offsetMs - jit, lastE + period / 2);
+            const asIs = performance.now() - o.offsetMs - jit;
+            const e = Math.max(asIs, lastE + period / 2);
             lastE = e;
             const eUs = Math.round(e * 1000);
             drawBarcode(eUs, i);
@@ -272,7 +273,8 @@ function makeStandIn(k, o) {
             const vf = new VideoFrame(canvas, { timestamp: ts });
             // (Its hand-over without the jitter it was given: the least delay from there to in hand (the barcode, the frame's making,
             // Chrome's delivery) is the stand-in's own constant delay, which the check's truth adds like the offset.)
-            handedAt.set(ts, performance.timeOrigin + e + o.offsetMs + jit);
+            // (Not a frame whose exposure was moved on, its tick so late it came on the heels of the last: its hand-over isn't that.)
+            if (e === asIs) handedAt.set(ts, performance.timeOrigin + e + o.offsetMs + jit);
             if (handedAt.size > 256) handedAt.delete(handedAt.keys().next().value);
             writer.write(vf).then(() => vf.close(), () => vf.close());
             i += 1;

@@ -205,6 +205,11 @@ function countFrames(file) {
         const first = Math.min(...times), last = Math.max(...times);
         out.live = { frames: live.frames.length, seconds: r2((last - first) / 1000), events: live.events.map((e) => e.ev), lost: session.live.lost, firstAfterStartS: r2((first - t0) / 1000), lastBeforeStopS: r2((t1 - last) / 1000) };
         check('the live record: its header holds the page clock', live.header && live.header.pageOrigin === pageOrigin && live.header.id === session.id);
+        // (Page and capture window started together here, neither asleep since: their clocks agree to the few ms the two hand-overs take.)
+        const off = session.clock && session.clock.page && session.clock.page.offsetMs;
+        out.clockOffsetMs = off;
+        check("session.json: the page clock's gap to the session's measured, within 5 ms", Number.isFinite(off) && Math.abs(off) < 5, off);
+        check('session.json: the live record says it never failed', !session.live.failed, session.live.failed || null);
         check('the live record runs past the 120 s ring, inside the session', (last - first) / 1000 > 120 && first >= t0 - 1000 && last <= t1 + 1000 && session.live.frames === live.frames.length, out.live);
 
         // The marks.

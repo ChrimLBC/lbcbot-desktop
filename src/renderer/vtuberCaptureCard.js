@@ -21,7 +21,9 @@ const card = {
     /** { key, kind 'device' | 'standin', id, i, name, include, k (its number in the session, or null), stream, opening, why, el } */
     cams: [], front: null, picks: new Map(),
     moves: [], disk: null, status: null, msg: '', bad: false,
-    p: { i: -1, paused: false, done: false, due: 0, len: 1 }, t0: 0, timer: null, startedTracker: false,
+    p: { i: -1, paused: false, done: false, due: 0, len: 1 }, t0: 0, timer: null,
+    /** The tracker as the session found it: started (or moved to the Front camera) by Record, put back at the end. */
+    startedTracker: false, trackerWasOn: false, trackerStarting: false,
 };
 let tracker = null;
 
@@ -115,7 +117,7 @@ function syncPreviews() {
     const want = wantPreviews();
     for (const c of card.cams) {
         if (c.kind !== 'device') continue;
-        if (want && !c.stream && !c.opening && !c.why) openPreview(c);
+        if (want && !c.stream && !c.opening && !c.why) c.openP = openPreview(c);
         else if (!want) closePreview(c);
     }
 }
@@ -162,6 +164,10 @@ async function record() {
     if (card.disk && card.disk.canStart === false) return;
     card.starting = true;
     card.msg = 'Opening the cameras…'; card.bad = false;
+    card.startedTracker = false;
+    paint();
+    // (A preview still opening lets its camera go as it lands: each is waited for, so the capture window finds every camera free.)
+    await Promise.all(card.cams.map((c) => c.openP));
     card.cams.forEach((c) => { c.k = null; c.why = c.kind === 'device' ? '' : c.why; closePreview(c); });
     paint();
     // (The live tracker lets its camera go too, so the capture window is first to open each camera, at its full size.)
@@ -170,7 +176,7 @@ async function record() {
     const front = picks.findIndex((c) => c.key === card.front);
     const r = await api.start({
         cameras: picks.map((c) => (c.kind === 'device' ? { deviceId: c.id } : { standin: c.i })),
-        front: front >= 0 ? front : null, pageOrigin: performance.timeOrigin,
+        front: front >= 0 ? front : null, pageOrigin: performance.timeOrigin, pageNow: sessionNow(),
     }).catch((e) => ({ ok: false, why: String((e && e.message) || e) }));
     card.starting = false;
     if (!r || !r.ok) {
@@ -188,10 +194,15 @@ async function record() {
     // The tracker on the Front camera (a stand-in front: its own camera), for the session's live record.
     const fc = picks[front];
     if (!tracker.on() || (fc && fc.kind === 'device')) {
-        if (tracker.on()) await tracker.stop();
-        await tracker.start(fc && fc.kind === 'device' ? fc.id : null);
-        card.startedTracker = !wasOn;
-        if (!tracker.on() && card.running) { card.msg = "The face reader didn't start: only the video is recorded."; card.bad = true; }
+        // (Marked before the wait: a session that ends while the tracker starts still puts it back as it was.)
+        card.startedTracker = true; card.trackerWasOn = wasOn; card.trackerStarting = true;
+        try {
+            if (tracker.on()) await tracker.stop();
+            await tracker.start(fc && fc.kind === 'device' ? fc.id : null);
+        } catch { /* said below: it isn't on */ }
+        card.trackerStarting = false;
+        if (!card.running) { putTrackerBack(); return; }
+        if (!tracker.on()) { card.msg = "The face reader didn't start: only the video is recorded."; card.bad = true; }
     }
     if (!card.running) return;
     goTo(0, 'button');
@@ -208,6 +219,14 @@ async function stopRec() {
     ended(r, false);
 }
 
+/** The tracker as it was before Record: off, or on its own saved camera (not the Front camera it was moved to). */
+function putTrackerBack() {
+    if (!card.startedTracker) return;
+    card.startedTracker = false;
+    const wasOn = card.trackerWasOn;
+    Promise.resolve(tracker.stop()).then(() => (wasOn && !card.running && !card.starting ? tracker.start(null) : null)).catch(() => {});
+}
+
 /** The session over (Stop, or main stopped it: a full disk, a camera gone). */
 function ended(r, byItself) {
     clearInterval(card.timer);
@@ -218,8 +237,9 @@ function ended(r, byItself) {
     const n = r && Array.isArray(r.cameras) ? r.cameras.length : 0;
     card.msg = byItself && r && r.why ? `Stopped: ${r.why}. Saved ${clock(secs)}.` : `Saved ${clock(secs)} from ${n} camera${n === 1 ? '' : 's'}.`;
     card.bad = !!(byItself && r && r.why && r.why !== 'stopped');
-    if (card.startedTracker) { card.startedTracker = false; tracker.stop(); }
-    card.cams.forEach((c) => { if (c.kind === 'device') c.why = ''; });
+    if (!card.trackerStarting) putTrackerBack();
+    // (A stand-in's tile back to its picture: the last thumb drawn over it was the session's.)
+    card.cams.forEach((c) => { if (c.kind === 'device') c.why = ''; else if (c.el) standinPicture(c); });
     syncPreviews();
     refreshDisk();
     paint();
@@ -241,7 +261,7 @@ function goTo(i, by) {
 }
 
 function next(by) {
-    if (!card.running || card.p.done) return;
+    if (!card.running || card.p.done || card.p.i < 0) return;
     if (card.p.paused) { goTo(Math.min(card.p.i + 1, card.moves.length - 1), by); return; }
     if (card.p.i < card.moves.length - 1) { goTo(card.p.i + 1, by); return; }
     mark(null, 'done');
@@ -250,12 +270,12 @@ function next(by) {
 }
 
 function back() {
-    if (!card.running) return;
+    if (!card.running || card.p.i < 0) return;
     goTo(card.p.done ? card.moves.length - 1 : Math.max(0, card.p.i - 1), 'back');
 }
 
 function pause() {
-    if (!card.running || card.p.done) return;
+    if (!card.running || card.p.done || card.p.i < 0) return;
     // (Again: the move from its start, a new mark.)
     if (card.p.paused) { goTo(card.p.i, 'button'); return; }
     mark(null, 'pause');
@@ -276,7 +296,8 @@ function onKey(e) {
     const act = { ArrowRight: () => next('key'), ArrowLeft: back, ' ': pause }[e.key];
     if (!act) return;
     e.preventDefault();
-    act();
+    // (A key held down moves one step, not one a repeat.)
+    if (!e.repeat) act();
 }
 
 /* ---- Drawing -------------------------------------------------------------------------------------------------------------------------- */

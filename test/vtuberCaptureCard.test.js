@@ -20,29 +20,37 @@ test.after(() => made.forEach((d) => fs.rmSync(d, { recursive: true, force: true
 /* ---- Who may ask ---------------------------------------------------------------------------------------------------------------------- */
 
 test("only the window's own page asks: its top frame at its own file URL", () => {
-    const url = 'file:///app/src/renderer/index.html';
+    const page = '/app/src/renderer/index.html', url = `file://${page}`;
     const wc = { id: 1 };
     const ev = (over = {}) => ({ sender: wc, senderFrame: { parent: null, url }, ...over });
-    assert.equal(C.fromPage(ev(), wc, url), true);
-    assert.equal(C.fromPage(ev({ senderFrame: { parent: null, url: `${url}#vtuber` } }), wc, url), true, 'a hash is the same page');
-    assert.equal(C.fromPage(ev({ sender: { id: 2 } }), wc, url), false, 'another window');
-    assert.equal(C.fromPage(ev({ senderFrame: { parent: {}, url } }), wc, url), false, 'a frame inside the page');
-    assert.equal(C.fromPage(ev({ senderFrame: { parent: null, url: 'https://example.com/' } }), wc, url), false, 'navigated away');
-    assert.equal(C.fromPage(ev({ senderFrame: { parent: null, url: `${url}?x=1` } }), wc, url), false, 'a query is another page');
-    assert.equal(C.fromPage(ev({ senderFrame: { parent: null, url: 'file:///app/src/renderer/vtuberCapture.html' } }), wc, url), false, 'another file');
-    assert.equal(C.fromPage(ev({ senderFrame: null }), wc, url), false, 'a frame gone');
-    assert.equal(C.fromPage(null, wc, url), false);
-    assert.equal(C.fromPage(ev(), null, url), false);
+    const at = (u) => C.fromPage(ev({ senderFrame: { parent: null, url: u } }), wc, page);
+    assert.equal(C.fromPage(ev(), wc, page), true);
+    assert.equal(at('file:///app/src/renderer/index%2Ehtml'), true, 'the same file, its name escaped');
+    assert.equal(at('file://evil.example/app/src/renderer/index.html'), false, 'a file URL with a host');
+    assert.equal(at('file:///app/src/renderer/index.html.evil'), false, 'a name it starts');
+    assert.equal(at('not a url'), false);
+    assert.equal(C.fromPage(ev({ senderFrame: { parent: null, url: `${url}#vtuber` } }), wc, page), true, 'a hash is the same page');
+    assert.equal(C.fromPage(ev({ sender: { id: 2 } }), wc, page), false, 'another window');
+    assert.equal(C.fromPage(ev({ senderFrame: { parent: {}, url } }), wc, page), false, 'a frame inside the page');
+    assert.equal(C.fromPage(ev({ senderFrame: { parent: null, url: 'https://example.com/' } }), wc, page), false, 'navigated away');
+    assert.equal(C.fromPage(ev({ senderFrame: { parent: null, url: `${url}?x=1` } }), wc, page), false, 'a query is another page');
+    assert.equal(C.fromPage(ev({ senderFrame: { parent: null, url: 'file:///app/src/renderer/vtuberCapture.html' } }), wc, page), false, 'another file');
+    assert.equal(C.fromPage(ev({ senderFrame: null }), wc, page), false, 'a frame gone');
+    assert.equal(C.fromPage(null, wc, page), false);
+    assert.equal(C.fromPage(ev(), null, page), false);
 });
 
 /* ---- Record from the card ------------------------------------------------------------------------------------------------------------- */
 
 test("the card's Record: devices by id or offered stand-ins by number; nothing else of the page's is kept", () => {
     const offered = [{ fps: 30, offsetMs: 0, jitterMs: 1 }, { fps: 60, offsetMs: 40, jitterMs: 4 }];
-    const ok = C.cleanCardStart({ cameras: [{ deviceId: 'abc', fps: 60, path: '/etc' }, { standin: 1, fps: 5 }], front: 0, pageOrigin: 1.7e12, bitrate: 1, dir: '/x' }, offered);
-    assert.deepEqual(ok, { cameras: [{ deviceId: 'abc' }, { standin: { fps: 60, offsetMs: 40, jitterMs: 4 } }], front: 0, pageOrigin: 1.7e12 });
+    const t0 = Date.now();
+    const ok = C.cleanCardStart({ cameras: [{ deviceId: 'abc', fps: 60, path: '/etc' }, { standin: 1, fps: 5 }], front: 0, pageOrigin: 1.7e12, pageNow: 1.7e12 + 5, bitrate: 1, dir: '/x' }, offered);
+    const wall = ok.pageClock && ok.pageClock.wall;
+    assert.ok(wall >= t0 && wall <= Date.now(), "the page's clock stamped with main's as it came");
+    assert.deepEqual(ok, { cameras: [{ deviceId: 'abc' }, { standin: { fps: 60, offsetMs: 40, jitterMs: 4 } }], front: 0, pageOrigin: 1.7e12, pageClock: { now: 1.7e12 + 5, wall } });
     assert.notEqual(ok.cameras[1].standin, offered[1], 'a copy, not the offered object');
-    assert.deepEqual(C.cleanCardStart({ cameras: [{ deviceId: 'a' }] }), { cameras: [{ deviceId: 'a' }], front: null, pageOrigin: null });
+    assert.deepEqual(C.cleanCardStart({ cameras: [{ deviceId: 'a' }] }), { cameras: [{ deviceId: 'a' }], front: null, pageOrigin: null, pageClock: null });
     const no = (raw, why, off = offered) => assert.ok(C.cleanCardStart(raw, off).why, why);
     no(null, 'nothing');
     no([], 'an array');
@@ -61,9 +69,10 @@ test("the card's Record: devices by id or offered stand-ins by number; nothing e
     no({ cameras: [{ deviceId: 'a' }], front: '0' }, 'a front by string');
     no({ cameras: [{ deviceId: 'a' }], pageOrigin: 'now' }, 'a clock not a number');
     no({ cameras: [{ deviceId: 'a' }], pageOrigin: Infinity }, 'a clock not finite');
+    no({ cameras: [{ deviceId: 'a' }], pageNow: '1' }, "the page's now not a number");
 });
 
-test("start's front and page clock: a camera on the list, and a clock within a day of main's", () => {
+test("start's front and page clock: a camera on the list, and a clock after 1970 and not a day ahead of main's", () => {
     const now = 1.7e12;
     const ok = C.cleanStart({ cameras: [{ deviceId: 'a' }, { deviceId: 'b' }], front: 1, pageOrigin: now - 5000 }, { now });
     assert.equal(ok.front, 1);
@@ -71,9 +80,15 @@ test("start's front and page clock: a camera on the list, and a clock within a d
     assert.equal(C.cleanStart({ cameras: [{ deviceId: 'a' }] }, { now }).front, null);
     assert.ok(C.cleanStart({ cameras: [{ deviceId: 'a' }], front: 1 }, { now }).why);
     assert.ok(C.cleanStart({ cameras: [{ deviceId: 'a' }], front: -1 }, { now }).why);
-    assert.ok(C.cleanStart({ cameras: [{ deviceId: 'a' }], pageOrigin: now - 25 * 3600e3 }, { now }).why, 'a day out');
-    assert.ok(C.cleanStart({ cameras: [{ deviceId: 'a' }], pageOrigin: NaN }, { now }).why);
+    // (An app open for days, the Mac asleep at night: its page's clock reads days behind, and is still its clock.)
+    assert.equal(C.cleanStart({ cameras: [{ deviceId: 'a' }], pageOrigin: now - 3 * 24 * 3600e3 }, { now }).pageOrigin, now - 3 * 24 * 3600e3);
+    assert.ok(C.cleanStart({ cameras: [{ deviceId: 'a' }], pageOrigin: now + 25 * 3600e3 }, { now }).why, 'a day ahead');
+    for (const bad of [NaN, 0, -5]) assert.ok(C.cleanStart({ cameras: [{ deviceId: 'a' }], pageOrigin: bad }, { now }).why, String(bad));
+    const pageClock = { now: now - 100, wall: now - 2, x: 1 };
+    assert.deepEqual(C.cleanStart({ cameras: [{ deviceId: 'a' }], pageClock }, { now }).pageClock, { now: now - 100, wall: now - 2 });
+    for (const bad of [{ now: 'x', wall: now }, { now, wall: NaN }, 5, { now }]) assert.ok(C.cleanStart({ cameras: [{ deviceId: 'a' }], pageClock: bad }, { now }).why, JSON.stringify(bad));
 });
+
 
 /* ---- The prompter's marks ------------------------------------------------------------------------------------------------------------- */
 
@@ -98,7 +113,8 @@ test('a mark: a move on the list starts, ending the one open; null ends it; each
         { move: 2, start: t + 8000, end: t + 9000, by: 'timer', endBy: 'pause' },
         { move: 2, start: t + 12000, end: t + 13000, by: 'button', endBy: 'back' },
     ]);
-    assert.equal(writes(), 5);
+    assert.equal(writes(), 0, 'not a write a mark: the next tick writes them');
+    assert.equal(cap.s.dirty, true);
     assert.equal(cap.status().open, 1);
 });
 
@@ -106,11 +122,12 @@ test('a mark is refused: no session, a move not on the list, a time out of reach
     const { cap } = capWith();
     const t = Date.now();
     for (const m of [0, 49, 1.5, '1', true, undefined]) assert.equal(cap.mark(m, t).ok, false, String(m));
-    for (const at of [NaN, Infinity, '1', null, t + 25 * 3600e3]) assert.equal(cap.mark(1, at).ok, false, String(at));
+    for (const at of [NaN, Infinity, '1', null, 0, t + 25 * 3600e3]) assert.equal(cap.mark(1, at).ok, false, String(at));
     assert.equal(cap.mark(1, t, 'evil').ok, true);
     assert.equal(cap.s.marks[0].by, 'key', 'an unknown "by" is kept as a key');
     assert.equal(cap.mark(2, t - 1).ok, false, 'before the open move started');
     assert.equal(cap.mark(null, t + 100).ok, true);
+    assert.deepEqual(cap.mark(null, t + 50), { ok: true, marks: 1, open: null }, 'an end with nothing open: nothing to do');
     assert.equal(cap.mark(3, t + 50).ok, false, 'before the last end');
     assert.equal(cap.s.marks.length, 1);
     cap.s.ending = Promise.resolve();
@@ -127,6 +144,14 @@ test('marks stop at their ceiling; an end still lands', () => {
     assert.equal(cap.mark(1, t + C.MARKS_MAX).ok, false);
     assert.equal(cap.s.marks[C.MARKS_MAX - 1].end, t + C.MARKS_MAX, 'the open one was ended');
     assert.equal(cap.mark(null, t + C.MARKS_MAX + 1).ok, true);
+});
+
+test("session.json's page clock: the gap between the page's clock and the capture window's, each against main's as it came", () => {
+    const { cap } = capWith();
+    const s = { ...cap.s, id: 'x', cameras: [], pageClock: { now: 1000, wall: 6000 }, capClock: { now: 2000.5, wall: 2001 } };
+    // (The page 5000 behind main's wall, the capture window 0.5 behind: session ms = page ms + 4999.5.)
+    assert.equal(cap.session(s).clock.page.offsetMs, 4999.5);
+    assert.equal(cap.session({ ...s, capClock: null }).clock.page.offsetMs, null, 'not measured');
 });
 
 /* ---- The thumbs --------------------------------------------------------------------------------------------------------------------- */
@@ -209,6 +234,32 @@ test("the live record never waits: past its ceiling a frame is counted lost", as
     assert.ok(live.lost >= 1, `lost ${live.lost}`);
     assert.equal(live.frames + live.lost, 10);
     await live.close();
+});
+
+test('the live record never hangs: a write error, or a disk that stops taking writes, and its flush and close still return', async () => {
+    const { Writable } = require('node:stream');
+    // (An output that fails its second write, as a full disk does.)
+    let n = 0;
+    const failing = new Writable({ write(chunk, enc, cb) { n += 1; if (n >= 2) { const e = new Error('no space'); e.code = 'ENOSPC'; cb(e); } else cb(); } });
+    const a = await L.openLiveRecord('/nowhere', { id: 'x' }, { fsp: { open: async () => ({ createWriteStream: () => failing }) }, waitMs: 2000 });
+    await a.flush();
+    for (let i = 0; i < 50; i += 1) a.event('x', { pad: 'y'.repeat(2000) + i }, i);
+    await a.flush();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(a.failed && a.failed.code, 'ENOSPC');
+    let t = Date.now();
+    await a.close();
+    assert.ok(Date.now() - t < 1000, 'closed at once');
+    assert.equal(a.add(entryOf(0), null), false, 'nothing taken after');
+    // (An output that never finishes a write: each wait gives up after waitMs.)
+    const stuck = new Writable({ write() { /* never calls back */ } });
+    const b = await L.openLiveRecord('/nowhere', { id: 'y' }, { fsp: { open: async () => ({ createWriteStream: () => stuck }) }, waitMs: 150, level: 0 });
+    for (let i = 0; i < 20; i += 1) b.event('x', { pad: 'z'.repeat(20000) + i }, i);
+    t = Date.now();
+    await b.flush();
+    await b.close();
+    assert.ok(Date.now() - t < 1500, `flush and close gave up (${Date.now() - t} ms)`);
+    assert.ok(b.failed, 'said so');
 });
 
 /* ---- The move list and the disk ------------------------------------------------------------------------------------------------------- */

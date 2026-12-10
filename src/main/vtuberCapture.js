@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { pathToFileURL } = require('url');
+const { pathToFileURL, fileURLToPath } = require('url');
 const { DROP } = require('../renderer/vtuberCaptureQueue');
 const { openLiveRecord, LIVE_FILE, LIVE_KIND } = require('./vtuberLive');
 
@@ -106,11 +106,19 @@ function cleanStart(opts, { allowStandins = false, now = Date.now() } = {}) {
     const front = o.front == null ? null : o.front;
     if (front !== null && !int(front, 0, cameras.length - 1)) return { why: 'not a front camera' };
     const pageOrigin = o.pageOrigin == null ? null : o.pageOrigin;
-    if (pageOrigin !== null && !(fin(pageOrigin) && Math.abs(pageOrigin - now) < CLOCK_SLACK_MS)) return { why: 'not a page clock' };
-    return { cameras, bitrate, front, pageOrigin };
+    if (pageOrigin !== null && !pageTime(pageOrigin, now)) return { why: 'not a page clock' };
+    const pc = o.pageClock == null ? null : o.pageClock;
+    if (pc !== null && !(pc && typeof pc === 'object' && pageTime(pc.now, now) && pageTime(pc.wall, now))) return { why: 'not a page clock' };
+    const pageClock = pc && { now: pc.now, wall: pc.wall };
+    return { cameras, bitrate, front, pageOrigin, pageClock };
 }
 
 const fin = (v) => typeof v === 'number' && Number.isFinite(v);
+/**
+ * A time on the page's clock (ms since 1970): after 1970 and not a day past main's. No floor against now: the page's clock is its load time
+ * plus a monotonic count, which stands still while the Mac sleeps, so an app open for days (with nights asleep) reads well behind.
+ */
+const pageTime = (v, now) => fin(v) && v > 0 && v - now < CLOCK_SLACK_MS;
 const int = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 const bytesOf = (d) => (d instanceof ArrayBuffer ? Buffer.from(d) : ArrayBuffer.isView(d) ? Buffer.from(d.buffer, d.byteOffset, d.byteLength) : null);
 
@@ -131,13 +139,17 @@ function cleanRow(m, cameraCount) {
 }
 
 /**
- * An IPC call from `webContents`' own page: its top frame (no parent), at `url` (a hash allowed, nothing else). Not a page it navigated to,
- * not a frame inside it.
+ * An IPC call from `webContents`' own page: its top frame (no parent), a `file:` URL whose path is exactly `file` (a hash allowed; no query,
+ * no host). Not a page it navigated to, not a frame inside it.
  */
-function fromPage(event, webContents, url) {
+function fromPage(event, webContents, file) {
     if (!event || !webContents || event.sender !== webContents) return false;
     const frame = event.senderFrame;
-    return !!frame && !frame.parent && typeof frame.url === 'string' && frame.url.split('#')[0] === url;
+    if (!frame || frame.parent || typeof frame.url !== 'string') return false;
+    let u;
+    try { u = new URL(frame.url); } catch { return false; }
+    if (u.protocol !== 'file:' || u.host !== '' || u.search !== '') return false;
+    try { return fileURLToPath(u) === file; } catch { return false; }
 }
 
 /**
@@ -162,12 +174,21 @@ function cleanCardStart(raw, offered = []) {
     }
     if (o.front != null && !int(o.front, 0, cameras.length - 1)) return { why: 'not a front camera' };
     if (o.pageOrigin != null && !fin(o.pageOrigin)) return { why: 'not a page clock' };
-    return { cameras, front: o.front == null ? null : o.front, pageOrigin: o.pageOrigin == null ? null : o.pageOrigin };
+    if (o.pageNow != null && !fin(o.pageNow)) return { why: 'not a page clock' };
+    return {
+        cameras, front: o.front == null ? null : o.front, pageOrigin: o.pageOrigin == null ? null : o.pageOrigin,
+        // (The page's clock as Record left it, against main's as it came: with the capture window's the same way, the two clocks' gap.)
+        pageClock: o.pageNow == null ? null : { now: o.pageNow, wall: Date.now() },
+    };
 }
 
 /* ---- The index ------------------------------------------------------------------------------------------------------------------------ */
 
 const ms3 = (x) => (Math.round(x * 1000) / 1000).toFixed(3);
+/** The page clock's gap to the session's: (capture window now - main's wall) - (page now - main's wall), each taken as it came. */
+const pageOffset = (s) => (s.capClock && s.pageClock
+    ? Math.round(((s.capClock.now - s.capClock.wall) - (s.pageClock.now - s.pageClock.wall)) * 1000) / 1000 : null);
+
 /** One index row as written (INDEX_COLUMNS, tabs, a newline). A dropped frame: offset -1, size 0. */
 const indexRow = (r) => `${r.n}\t${r.offset}\t${r.size}\t${r.key ? 1 : 0}\t${r.ts}\t${ms3(r.inHand)}\t${r.capture == null ? '-' : ms3(r.capture)}\t${Math.round(r.wall)}\t${r.w}\t${r.h}\t${r.dropped}\n`;
 
@@ -359,7 +380,7 @@ class VtuberCapture {
         if (this.s) return { ok: false, why: 'A session is running.' };
         const clean = cleanStart(opts, { allowStandins: this.deps.allowStandins });
         if (clean.why) return { ok: false, why: clean.why };
-        const { cameras, bitrate, front, pageOrigin } = clean;
+        const { cameras, bitrate, front, pageOrigin, pageClock } = clean;
         const need = hourBytes(cameras, bitrate);
         let free;
         try { await fs.promises.mkdir(this.deps.root, { recursive: true, mode: 0o700 }); free = await this.free(); } catch (e) { return { ok: false, why: `The disk can't be read: ${e.code || e.message}` }; }
@@ -374,7 +395,7 @@ class VtuberCapture {
                 files: null, fit: makeFit(), frames: 0, kept: 0, drops: [0, 0, 0, 0, 0], lost: 0, prevTs: null, excess: 0, lastFrames: 0, fps: 0,
             })),
             origin: null, start: null, stop: null, win: null, port: null, timer: null, ending: null, bad: 0, made: null, free,
-            opened: null, stopped: null, front, pageOrigin, marks: [], live: null,
+            opened: null, stopped: null, front, pageOrigin, pageClock, capClock: null, marks: [], live: null, dirty: false,
         };
         try {
             await fs.promises.mkdir(dir, { mode: 0o700 });
@@ -389,6 +410,7 @@ class VtuberCapture {
         // (A stop that came while the files were being made: what was opened is closed, and nothing more starts.)
         if (this.s !== s || s.ending) {
             for (const c of s.cameras) if (c.files) await c.files.close();
+            if (s.live) await s.live.close().catch(() => {});
             return { ok: false, why: (this.last && this.last.why && `The session ended: ${this.last.why}.`) || "Couldn't write the session." };
         }
 
@@ -472,6 +494,7 @@ class VtuberCapture {
             }
             case 'hello':
                 if (fin(m.origin)) s.origin = m.origin;
+                if (fin(m.now) && !s.capClock) s.capClock = { now: m.now, wall: Date.now() };
                 return;
             case 'ready':
                 return;
@@ -550,6 +573,7 @@ class VtuberCapture {
             try { free = await this.free(); } catch { /* unknown: go on */ }
             s.free = free;
             if (free !== null && !roomToGoOn(free, this.deps.floor)) { s.ticking = false; this.stop('disk nearly full'); return; }
+            if (s.dirty) { s.dirty = false; this.writeJson(s).catch((e) => this.deps.log(`Capture: session.json not written: ${e.code || e.message}`)); }
             this.tell();
         } finally {
             s.ticking = false;
@@ -630,7 +654,7 @@ class VtuberCapture {
     }
 
     /**
-     * The prompter's mark: `move` (a number on the list, 1 to the list's length) starts at `at` (session ms, the page's timeOrigin + now),
+     * The prompter's mark: `move` (a number on the list, 1 to the list's length) starts at `at` (page ms, the page's timeOrigin + now),
      * ending the one before; `move` null ends the one open (a pause, the list done, a Stop). Answers { ok, marks, open } or { ok: false, why }.
      */
     mark(move, at, by = 'key') {
@@ -638,16 +662,18 @@ class VtuberCapture {
         if (!s || s.ending) return { ok: false, why: 'not recording' };
         const moves = this.deps.moves || [];
         if (move !== null && !int(move, 1, moves.length)) return { ok: false, why: 'not a move' };
-        if (!fin(at) || Math.abs(at - Date.now()) > CLOCK_SLACK_MS) return { ok: false, why: 'not a time' };
+        if (!pageTime(at, Date.now())) return { ok: false, why: 'not a time' };
         const how = ['key', 'timer', 'button', 'back', 'pause', 'stop', 'done'].includes(by) ? by : 'key';
         const last = s.marks[s.marks.length - 1];
+        if (move === null && !(last && last.end === null)) return { ok: true, marks: s.marks.length, open: null };
         if (last && at < (last.end === null ? last.start : last.end)) return { ok: false, why: 'before the last mark' };
         if (last && last.end === null) { last.end = at; last.endBy = how; }
         if (move !== null) {
             if (s.marks.length >= MARKS_MAX) return { ok: false, why: 'too many marks' };
             s.marks.push({ move, start: at, end: null, by: how });
         }
-        this.writeJson(s).catch((e) => this.deps.log(`Capture: session.json not written: ${e.code || e.message}`));
+        // (Written by the next tick, and at the end: a page sending marks fast never makes a write each.)
+        s.dirty = true;
         const now = s.marks[s.marks.length - 1];
         return { ok: true, marks: s.marks.length, open: now && now.end === null ? now.move : null };
     }
@@ -675,7 +701,13 @@ class VtuberCapture {
         return {
             kind: SESSION_KIND, v: SESSION_V, id: s.id,
             app: app || null,
-            clock: { session: 'ms, performance.timeOrigin + performance.now() in the capture window (the app\'s one clock)', origin: s.origin },
+            clock: {
+                session: 'ms, performance.timeOrigin + performance.now() in the capture window (the app\'s one clock)', origin: s.origin,
+                page: {
+                    offsetMs: pageOffset(s),
+                    note: 'session ms = page ms + offsetMs; page ms: the VTuber page\'s timeOrigin + now (the live record\'s pageOrigin + page, and the marks). Measured at Record, within a few ms; null: not measured',
+                },
+            },
             bitrate: s.bitrate, keyEveryUs: KEY_EVERY_US,
             cameras: s.cameras.map((c) => ({
                 k: c.k, label: c.label, asked: c.asked, got: c.got, codec: c.codec, hardware: c.hw, state: c.state, why: c.why,
@@ -686,11 +718,14 @@ class VtuberCapture {
             ...(s.made ? { standinsMade: s.made } : {}),
             orphans: s.orphans || 0, errors: s.errors || 0, bad: s.bad,
             front: s.front,
-            live: { file: LIVE_FILE, kind: LIVE_KIND, pageOrigin: s.pageOrigin, frames: s.live ? s.live.frames : 0, lost: s.live ? s.live.lost : 0 },
+            live: {
+                file: LIVE_FILE, kind: LIVE_KIND, pageOrigin: s.pageOrigin, frames: s.live ? s.live.frames : 0, lost: s.live ? s.live.lost : 0,
+                ...(s.live && s.live.failed ? { failed: String(s.live.failed.code || s.live.failed.message) } : {}),
+            },
             moves: { id: this.deps.movesId || null, list: (this.deps.moves || []).map((m) => ({ n: m.n, text: m.text })) },
             start: s.start, stop: s.stop,
             marks: s.marks.map((m) => ({ move: m.move, start: m.start, end: m.end, by: m.by, ...(m.endBy ? { endBy: m.endBy } : {}), ...(m.cut ? { cut: m.cut } : {}) })),
-            marksClock: 'session ms (the VTuber page\'s timeOrigin + now); end null: the session ended first (cut says why)',
+            marksClock: 'page ms (the VTuber page\'s timeOrigin + now; + clock.page.offsetMs for session ms); end null: the session ended first (cut says why)',
             index: { columns: INDEX_COLUMNS, times: 'ts_us the camera\'s own; in_hand_ms, capture_ms (- when none) session ms; wall_ms since 1970' },
         };
     }
@@ -709,7 +744,7 @@ class VtuberCapture {
             })),
             disk: { free: s.free, floor: this.deps.floor, hour: s.need }, bad: s.bad, errors: s.errors || 0, orphans: s.orphans || 0,
             front: s.front, marks: s.marks.length, open: (() => { const m = s.marks[s.marks.length - 1]; return m && m.end === null ? m.move : null; })(),
-            live: s.live ? { frames: s.live.frames, lost: s.live.lost, bytes: s.live.bytes } : null,
+            live: s.live ? { frames: s.live.frames, lost: s.live.lost, bytes: s.live.bytes, failed: s.live.failed ? String(s.live.failed.code || s.live.failed.message) : null } : null,
         };
     }
 }

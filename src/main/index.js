@@ -18,7 +18,6 @@ const { Vtuber, followingOf } = require('./vtuber');
 const { RECORD_DIR } = require('./vtuberRecord');
 const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage } = require('./vtuberCapture');
 const { MOVES, MOVES_ID } = require('./vtuberCaptureMoves');
-const { pathToFileURL } = require('node:url');
 const {
     DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview, guestMayLoad, otherMayUse,
 } = require('./capturePolicy');
@@ -90,13 +89,15 @@ app.on('session-created', (s) => {
  */
 
 let mainWindow = null;
+/** Whether the Dock shows REC (a capture session running). */
+let captureBadge = false;
 let lbcbot = null;
 /** The VTuber page's main half (vtuber.js): its frames to OBS, its hotkeys, its saved settings. */
 let vtuber = null;
 /** VTuber capture's recording engine (vtuberCapture.js): one session at a time, in its own hidden window. CAP-2's card drives it from main. */
 let capture = null, quitAfterCapture = false;
 /** The app window's own page, the one place the Capture card's calls are taken from. */
-const MAIN_PAGE_URL = pathToFileURL(path.join(__dirname, '..', 'renderer', 'index.html')).href;
+const MAIN_PAGE = path.join(__dirname, '..', 'renderer', 'index.html');
 /** The record the VTuber page saved last (its "Show it" opens the folder there). */
 let lastRecord = null;
 let testRunDone = false;
@@ -180,10 +181,10 @@ function createWindow() {
         if (capture && capture.s) capture.stop('the app window crashed');
     });
     // (Loaded again (a reload): the page that showed the session is gone, so the session stops.)
-    mainWindow.webContents.on('did-start-navigation', (e, url, inPlace, isMain) => {
-        const main = e && typeof e.isMainFrame === 'boolean' ? e.isMainFrame : isMain;
-        const same = e && typeof e.isSameDocument === 'boolean' ? e.isSameDocument : inPlace;
-        if (main && !same && capture && capture.s) capture.stop('the app window reloaded');
+    // (A new page in the window, once it has happened: 'did-navigate' is the main frame's, and comes after will-navigate's refusals, so a
+    // navigation turned away never stops a recording; a hash change is did-navigate-in-page, not this.)
+    mainWindow.webContents.on('did-navigate', () => {
+        if (capture && capture.s) capture.stop('the app window reloaded');
     });
     mainWindow.on('closed', () => {
         mainWindow = null;
@@ -1943,7 +1944,7 @@ function registerIpc() {
      * Every argument is checked here and again in vtuberCapture.js; the page names no file and no folder. The session's status goes back to
      * that page each second (it shows the recording on every pane), and a session stops if that page goes away (createWindow).
      */
-    const fromMainPage = (event) => !!mainWindow && !mainWindow.isDestroyed() && fromPage(event, mainWindow.webContents, MAIN_PAGE_URL);
+    const fromMainPage = (event) => !!mainWindow && !mainWindow.isDestroyed() && fromPage(event, mainWindow.webContents, MAIN_PAGE);
     const fromCardPage = (event) => fromMainPage(event) && store.settings().testTools === true;
     ipcMain.handle('vtuber-capture-get', async (event, cameras) => {
         if (!fromMainPage(event)) return null;
@@ -1956,6 +1957,8 @@ function registerIpc() {
     });
     ipcMain.handle('vtuber-capture-start', async (event, raw) => {
         if (!fromCardPage(event)) return { ok: false, why: 'Not allowed.' };
+        // (Only from a window on screen, where the recording shows: never from one hidden or tucked away.)
+        if (!TEST.hidden && !(mainWindow.isVisible() && !mainWindow.isMinimized())) return { ok: false, why: 'Not allowed.' };
         const card = cleanCardStart(raw, capture.offered);
         if (card.why) return { ok: false, why: card.why };
         if (card.cameras.some((c) => c.deviceId)) {
@@ -1968,7 +1971,7 @@ function registerIpc() {
     // (Stop is taken from the page with the tools off too: a session can always be stopped from where it's shown.)
     ipcMain.handle('vtuber-capture-stop', async (event) => (fromMainPage(event) ? capture.stop('stopped') : null));
     // (A mark too: only a running session takes one, and only one started with the tools on can run.)
-    ipcMain.handle('vtuber-capture-mark', async (event, move, at, by) => (fromMainPage(event) ? capture.mark(move === null ? null : move, at, by) : { ok: false, why: 'Not allowed.' }));
+    ipcMain.handle('vtuber-capture-mark', async (event, move, at, by) => (fromMainPage(event) ? capture.mark(move, at, by) : { ok: false, why: 'Not allowed.' }));
 
     /**
      * One-click overlay setup: mint a scoped overlay key, build the component-view URL, and hand it straight to OBS.
@@ -2046,7 +2049,12 @@ app.whenReady().then(async () => {
         allowStandins: TEST.hidden,
         moves: MOVES, movesId: MOVES_ID,
         // (The card's page, while it's there: the status each second, and each camera's preview as a small JPEG, copied.)
-        onStatus: (status) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtuber-capture-status', status); },
+        onStatus: (status) => {
+            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtuber-capture-status', status);
+            // (The Dock says REC while a session runs, whatever pane or window is in front.)
+            const rec = !!(status && status.running);
+            if (rec !== captureBadge && process.platform === 'darwin' && app.dock) { captureBadge = rec; app.dock.setBadge(rec ? 'REC' : ''); }
+        },
         onThumb: (k, data) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtuber-capture-thumb', k, new Uint8Array(data)); },
     });
     // The stand-ins a check run's card offers (none otherwise).
