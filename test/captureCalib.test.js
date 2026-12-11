@@ -159,6 +159,18 @@ test('resection keeps only cameras a lens can make: a focal outside the range, o
     assert.equal(C.resectRansac(corr, { thr: 1, camera: lensOk }).inliers.length, 60);
 });
 
+test('a small, noisy cloud (the face from the side) still resects to a camera its stored lens allows', () => {
+    const cam = look([1.1, 1.45, -0.3], [0, 1.4, 0], 1100), R = C.rng(4), P = C.newProj(false), corr = [];
+    for (let i = 0; i < 400; i += 1) {
+        const X = [0.09 * (2 * R() - 1), 1.4 + 0.09 * (2 * R() - 1), 0.09 * (2 * R() - 1)];
+        C.projJ(cam, X, P);
+        corr.push([X.map((x) => x + 0.005 * (R() - 0.5)), P.u + 2 * (R() - 0.5), P.v + 2 * (R() - 0.5)]);
+    }
+    const r = C.resectRansac(corr, { camera: { w: 1920, h: 1080, fRange: [1100 / 1.25, 1100 * 1.25] } });
+    assert.ok(r.P, 'a camera');
+    near(C.decomposeP(r.P).f, 1100, 110, 'focal');
+});
+
 test('a new camera timed by resection against frozen points to a few ms; an offset past the search, or none, throws', () => {
     const J = 9, T = 20000, camera = { w: 1920, h: 1080, fRange: [C.focalOfFov(1920, 120), C.focalOfFov(1920, 40)] };
     const pts = [];

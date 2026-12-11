@@ -1121,6 +1121,11 @@ function plausibleP(P, corr, idx, { w, h, fRange }) {
     if (!(dp.fx > 0 && dp.fy > 0) || Math.abs(dp.fx / dp.fy - 1) > 0.15 || Math.abs(dp.skew) > 0.1 * dp.f) return false;
     if (!(dp.f >= fRange[0] && dp.f <= fRange[1])) return false;
     if (Math.abs(dp.cx - (w - 1) / 2) > 0.25 * w || Math.abs(dp.cy - (h - 1) / 2) > 0.25 * h) return false;
+    return inFront(P, corr, idx);
+}
+
+/** Whether ≥ 95% of the points `idx` are in front of P (det M's sign times P's third row is the depth's). */
+function inFront(P, corr, idx) {
     const M = [P[0], P[1], P[2], P[4], P[5], P[6], P[8], P[9], P[10]];
     const sg = Math.sign(M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]));
     let front = 0;
@@ -1128,15 +1133,26 @@ function plausibleP(P, corr, idx, { w, h, fRange }) {
     return front >= 0.95 * idx.length;
 }
 
+/** Up to n of a list, picked at random (seeded) and kept in order: a fixed stride can land on one joint every time. */
+function spreadPick(list, n, seed = 7) {
+    if (list.length <= n) return list;
+    const R = rng(seed), idx = Array.from({ length: list.length }, (_, i) => i);
+    for (let i = 0; i < n; i += 1) { const j = i + Math.floor(R() * (list.length - i)); const t = idx[i]; idx[i] = idx[j]; idx[j] = t; }
+    return idx.slice(0, n).sort((a, b) => a - b).map((i) => list[i]);
+}
+
 /**
  * Resection by RANSAC over six-point linear solves, refit on the inliers (reprojection ≤ thr px): { P, inliers }. With `camera`
- * ({ w, h, fRange }) a hypothesis counts only when it can be a real camera (plausibleP); none that can → { P: null, inliers: [] }.
+ * ({ w, h, fRange }) a hypothesis counts only when it can be a real camera (plausibleP); none that can → { P: null, inliers: [] }. (A
+ * six-point solve's lens is too noisy to judge: it need only have its inliers in front, and each new best is refitted on its inliers and
+ * judged whole, locally optimised RANSAC.)
  * With `strata` (a key per point, e.g. its joint), each of the six is drawn from a stratum picked evenly, so a joint read far more often
  * than the rest (the face, from the side) doesn't fill every sample with one small, flat cloud.
  */
 function resectRansac(corr, { iters = 400, thr = 15, seed = 5, camera = null, strata = null } = {}) {
     const R = rng(seed);
     const ok = (P, idx) => !camera || plausibleP(P, corr, idx, camera);
+    const inliersOf = (P) => { const inl = []; for (let i = 0; i < corr.length; i += 1) if (resectErr(P, corr[i]) <= thr) inl.push(i); return inl; };
     let groups = null;
     if (strata) { const m = new Map(); strata.forEach((k, i) => { if (!m.has(k)) m.set(k, []); m.get(k).push(i); }); groups = [...m.values()]; }
     const draw = groups && groups.length >= 3 ? () => { const g = groups[Math.floor(R() * groups.length)]; return g[Math.floor(R() * g.length)]; } : () => Math.floor(R() * corr.length);
@@ -1146,13 +1162,16 @@ function resectRansac(corr, { iters = 400, thr = 15, seed = 5, camera = null, st
         for (let tries = 0; pick.size < 6 && tries < 200; tries += 1) pick.add(draw());
         if (pick.size < 6) continue;
         const P = dltResect([...pick].map((i) => corr[i]));
-        const inl = [];
-        for (let i = 0; i < corr.length; i += 1) if (resectErr(P, corr[i]) <= thr) inl.push(i);
-        if (inl.length > best.length && inl.length >= 6 && ok(P, inl)) { best = inl; bestP = P; }
+        const inl = inliersOf(P);
+        if (inl.length <= best.length || inl.length < 6) continue;
+        if (!camera) { best = inl; bestP = P; continue; }
+        if (!inFront(P, corr, inl)) continue;
+        const P2 = dltResect(inl.map((i) => corr[i])), inl2 = inliersOf(P2);
+        if (inl2.length > best.length && inl2.length >= 6 && ok(P2, inl2)) { best = inl2; bestP = P2; } else if (ok(P, inl)) { best = inl; bestP = P; }
     }
     if (!bestP) return { P: null, inliers: [] };
     let P = dltResect(best.map((i) => corr[i]));
-    let inl = corr.map((c, i) => i).filter((i) => resectErr(P, corr[i]) <= thr);
+    let inl = inliersOf(P);
     if (inl.length >= 6) { const P2 = dltResect(inl.map((i) => corr[i])); if (ok(P2, inl)) P = P2; }
     if (!ok(P, inl)) { P = bestP; inl = best; }
     return { P, inliers: inl };
@@ -1167,7 +1186,7 @@ function resectRansac(corr, { iters = 400, thr = 15, seed = 5, camera = null, st
  */
 function timeByResection(pts, tr, camera, { span = 600, g = 20, fine = 4, maxPts = 1500, minFrac = 0.5, clear = 0.15, thr = 15 } = {}) {
     const S = newSample();
-    const use = pts.length > maxPts ? Array.from({ length: maxPts }, (_, k) => pts[Math.floor((k * pts.length) / maxPts)]) : pts;
+    const use = spreadPick(pts, maxPts);
     const at = (d, iters) => {
         const corr = [];
         for (const p of use) if (sampleAt(tr, p.j, p.a + d, S)) corr.push([p.X, S.u, S.v, p.j]);
@@ -1231,7 +1250,7 @@ function addCamera(tracks, frozen, { lens = null, step = 2, sigma = 4, frozenSig
     const corr = [];
     for (const p of pts) if (sampleAt(tr, p.j, p.a + d, S)) corr.push([p.X, S.u, S.v, p]);
     if (corr.length < 30) throw new Error(`the new camera reads too few of the frozen points (${corr.length})`);
-    const sample = corr.length > 4000 ? Array.from({ length: 4000 }, (_, k) => corr[Math.floor((k * corr.length) / 4000)]) : corr;
+    const sample = spreadPick(corr, 4000);
     const rs = resectRansac(sample, { camera, strata: sample.map((c) => c[3].j) });
     if (!rs.P) throw new Error('no resection of the new camera is a camera a lens can make');
     const dp = decomposeP(rs.P);
@@ -1259,7 +1278,7 @@ function addCamera(tracks, frozen, { lens = null, step = 2, sigma = 4, frozenSig
     const all = misses().reproj[0].flat(), seen = frames.reduce((s, f) => s + f.has.reduce((a, x) => a + x, 0), 0);
     const p50 = quantile(all, 0.5), p95 = quantile(all, 0.95), fovDeg = fovOfFocal(out.w, out.f);
     let why = null;
-    if (!(p50 <= maxP50)) why = `its readings miss the frozen points by ${p50 == null ? '?' : p50.toFixed(1)} px (median; the bound is ${maxP50})`;
+    if (p50 == null || !(p50 <= maxP50)) why = `its readings miss the frozen points by ${p50 == null ? '?' : p50.toFixed(1)} px (median; the bound is ${maxP50})`;
     else if (!(fovDeg >= 40 && fovDeg <= 120)) why = `its field of view comes out at ${fovDeg.toFixed(1)}°`;
     else if (all.length < 0.5 * corr.length) why = `it reads only ${all.length} of the ${corr.length} points it read before the fit`;
     return {
@@ -1470,5 +1489,5 @@ module.exports = {
     POSE_J, HAND_BASE, JOINTS, GROUP_NAMES, groupOfJoint, BONES, trackOf, frameAt, sampleAt, newSample, shoulderPx, quantile,
     motionSync, normaliser, fundamental, sampson, rng, ransacF, Kmat, essentialGap, focalOfFov, fovOfFocal, posesFromE, placementDir, pickPose, pairsWith, firstGuess,
     bundle, residuals, pcts, boneStats, pickFrames, framesFor, sigmaFrom, calibrate, refine, scaleFactor, scaled,
-    dltResect, decomposeP, resectErr, plausibleP, resectRansac, timeByResection, addCamera, driftCheck, handGap, clapsIn, claps, clapOffsets, findDot,
+    dltResect, decomposeP, resectErr, plausibleP, inFront, spreadPick, resectRansac, timeByResection, addCamera, driftCheck, handGap, clapsIn, claps, clapOffsets, findDot,
 };

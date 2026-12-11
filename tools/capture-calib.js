@@ -146,7 +146,10 @@ function solve(sessionDir, readId) {
                 let start = cal;
                 if (bumped > 0) {
                     const others = cal.cams.filter((_, c) => c !== bumped);
-                    const ad = C.addCamera([...tracks.filter((_, c) => c !== bumped), tracks[bumped]], others, { lens: lensOf(cal.cams[bumped]), from, to, d: cal.cams[bumped].d, frozenSigma: cal.sigma.filter((_, c) => c !== bumped) });
+                    let ad;
+                    try {
+                        ad = C.addCamera([...tracks.filter((_, c) => c !== bumped), tracks[bumped]], others, { lens: lensOf(cal.cams[bumped]), from, to, d: cal.cams[bumped].d, frozenSigma: cal.sigma.filter((_, c) => c !== bumped) });
+                    } catch (e) { ad = { ok: false, why: e.message }; }
                     // (A placing that fails its check isn't kept: the side starts from the whole session's camera.)
                     if (ad.ok) start = { ...cal, cams: cal.cams.map((c, i) => (i === bumped ? { ...ad.cam, fix: c.fix } : c)) };
                     else replaced.push({ from, to, why: ad.why });
@@ -185,6 +188,7 @@ function add(sessionDir, readId) {
     let stored = null, lensFrom = null;
     if (opt('lens-from')) {
         const at = opt('lens-from').lastIndexOf(':'), file = opt('lens-from').slice(0, at), lk = Number(opt('lens-from').slice(at + 1));
+        if (at < 0 || !Number.isInteger(lk) || !opt('lens-from').slice(at + 1)) throw new Error('--lens-from wants <calib.json>:<camera k>');
         const other = readJson(path.resolve(file)), c = other.cameras.find((x) => x.k === lk);
         if (!c) throw new Error(`no camera ${lk} in ${file}`);
         stored = c; lensFrom = { calib: other.id, k: c.k, device: c.device, w: c.w, h: c.h };
@@ -203,7 +207,8 @@ function add(sessionDir, readId) {
         lens = { f: stored.f * (info.w / stored.w), k1: stored.k1, k2: stored.k2 };
     }
     const frozen = base.cameras.map((c) => C.solverCam(c));
-    const res = C.addCamera(L.person, frozen, { lens, frozenSigma: base.sigma || null });
+    // (A wand solve's spreads are the dot's, not the joints': none then.)
+    const res = C.addCamera(L.person, frozen, { lens, frozenSigma: base.settings && base.settings.wand ? null : base.sigma || null });
     const added = { k, sync: r(res.sync, 100), timing: res.timing && { d: r(res.timing.d, 100), frac: r(res.timing.frac, 1000), median: r(res.timing.median, 1000) }, dlt: res.dlt, points: res.points, fit: { ...res.fit, p50: r(res.fit.p50), p95: r(res.fit.p95), fovDeg: r(res.fit.fovDeg, 10) }, rounds: res.rounds };
     if (!res.ok) {
         console.error(JSON.stringify({ refused: true, why: res.why, added }));
