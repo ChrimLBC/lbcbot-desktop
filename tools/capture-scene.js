@@ -203,6 +203,8 @@ function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7, loop = 1, bump
     track = looped(track, loop);
     if (bump) {
         const cam = cams.find((c) => c.k === bump.k);
+        if (!cam || bump.k === 0) throw new Error(`--bump: no camera ${bump.k} to knock (the front camera, 0, is the origin)`);
+        if (!['atS', 'yawDeg', 'pitchDeg', 'dxCm', 'dyCm', 'dzCm'].every((x) => Number.isFinite(bump[x]))) throw new Error('--bump wants k:atS:yawDeg:pitchDeg:dxCm:dyCm:dzCm, all numbers');
         cam.bumpTo = bumped(cam, bump);
         cam.bump = { atMs: bump.atS * 1000, yawDeg: bump.yawDeg, pitchDeg: bump.pitchDeg, moveCm: [bump.dxCm, bump.dyCm, bump.dzCm], R: cam.bumpTo.R, t: cam.bumpTo.t, pos: cam.bumpTo.pos };
     }

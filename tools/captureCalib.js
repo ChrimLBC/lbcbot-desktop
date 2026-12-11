@@ -170,7 +170,7 @@ function undistort(cam, u, v) {
 }
 
 /** A solver camera from a scene's (captureScene) or a calibration's: { R, t, f, cx, cy, k1, k2, w, h }. */
-const solverCam = (c) => ({ R: c.R.slice(), t: c.t.slice(), f: c.f || c.K.fx, cx: c.cx != null ? c.cx : c.K ? c.K.cx : c.w / 2, cy: c.cy != null ? c.cy : c.K ? c.K.cy : c.h / 2, k1: c.k1 != null ? c.k1 : (c.K && c.K.k1) || 0, k2: c.k2 != null ? c.k2 : (c.K && c.K.k2) || 0, w: c.w, h: c.h, d: c.d || 0 });
+const solverCam = (c) => ({ R: c.R.slice(), t: c.t.slice(), f: c.f || c.K.fx, cx: c.cx != null ? c.cx : c.K ? c.K.cx : (c.w - 1) / 2, cy: c.cy != null ? c.cy : c.K ? c.K.cy : (c.h - 1) / 2, k1: c.k1 != null ? c.k1 : (c.K && c.K.k1) || 0, k2: c.k2 != null ? c.k2 : (c.K && c.K.k2) || 0, w: c.w, h: c.h, d: c.d || 0 });
 
 /**
  * A point from its views [{ cam, u, v, w? }] (≥ 2): the linear solve on undistorted normalised points, then a few robust Gauss-Newton
@@ -406,7 +406,7 @@ function motionSync(tracks, { ref = 0, maxLagMs = 600, g = 4, smoothMs = 40, sig
         let best = 0;
         for (let i = 1; i < score.length; i += 1) if (score[i] > score[best]) best = i;
         let frac = 0;
-        if (best > 0 && best < score.length - 1) { const a = score[best - 1], b = score[best], e = score[best + 1], den = a - 2 * b + e; if (den < 0) frac = (0.5 * (a - e)) / den; }
+        if (best > 0 && best < score.length - 1) { const a = score[best - 1], b = score[best], e = score[best + 1], den = a - 2 * b + e; if (Number.isFinite(a) && Number.isFinite(e) && den < 0) frac = (0.5 * (a - e)) / den; }
         offsets.push((best - L + frac) * g);
         peaks.push(score[best]);
     });
@@ -548,7 +548,7 @@ function pairsWith(ref, tr, d, { step = 2, joints = null } = {}) {
  * (front of both cameras, then the stated placement), and the pairs' scales chained by the front camera's depths. Returns solver cameras
  * with the motion offsets, and per camera the pair's numbers.
  */
-function firstGuess(tracks, offsets, { focal = [], place = [], sweep = [60, 80], seed = 11 } = {}) {
+function firstGuess(tracks, offsets, { focal = [], place = [], sweep = [55, 100], seed = 11 } = {}) {
     const ref = tracks[0], C = tracks.length;
     const pairs = [], Fs = [], info = [];
     for (let c = 1; c < C; c += 1) {
@@ -636,7 +636,7 @@ function epipolarSync(tracks, cams, c, { span = 200, g = 4, step = 3, tau = 8, j
     let b = 0;
     for (let i = 1; i < costs.length; i += 1) if (costs[i].cost < costs[b].cost) b = i;
     let d = costs[b].d;
-    if (b > 0 && b < costs.length - 1) { const a = costs[b - 1].cost, m = costs[b].cost, e = costs[b + 1].cost, den = a - 2 * m + e; if (den > 0) d += (0.5 * (a - e) / den) * g; }
+    if (b > 0 && b < costs.length - 1) { const a = costs[b - 1].cost, m = costs[b].cost, e = costs[b + 1].cost, den = a - 2 * m + e; if (Number.isFinite(a) && Number.isFinite(e) && Number.isFinite(m) && den > 0) d += (0.5 * (a - e) / den) * g; }
     return { d, cost: costs[b].cost, n: costs[b].n, edge: b === 0 || b === costs.length - 1 };
 }
 
@@ -979,14 +979,14 @@ function sigmaFrom(res, floor = 0.5) {
 function calibrate(tracks, opts = {}) {
     const t0 = Date.now();
     const sync = opts.offsets ? { offsets: opts.offsets, peaks: null } : motionSync(tracks, opts.sync || {});
-    let guess = firstGuess(tracks, sync.offsets, { focal: opts.focal || [], place: opts.place || [], sweep: opts.sweep || [60, 80] });
+    let guess = firstGuess(tracks, sync.offsets, { focal: opts.focal || [], place: opts.place || [], sweep: opts.sweep || [55, 100] });
     // The offsets again from the first guess's epipolar geometry (twice: each pass's geometry is the better for the last's offsets).
     const epi = [];
     if (!opts.offsets && opts.epipolar !== false) {
         for (let pass = 0; pass < 2; pass += 1) {
             const offs = guess.cams.map((cam, c) => (c === 0 ? 0 : epipolarSync(tracks, guess.cams, c, { span: pass ? 60 : 250 })));
             epi.push(offs.map((o) => (o ? Math.round(o.d * 100) / 100 : 0)));
-            guess = firstGuess(tracks, offs.map((o) => (o ? o.d : 0)), { focal: opts.focal || [], place: opts.place || [], sweep: opts.sweep || [60, 80] });
+            guess = firstGuess(tracks, offs.map((o) => (o ? o.d : 0)), { focal: opts.focal || [], place: opts.place || [], sweep: opts.sweep || [55, 100] });
         }
         sync.epipolar = epi;
     }
@@ -1054,7 +1054,9 @@ function scaleFactor(tracks, cams, { shoulderM, worldShoulders, bones = [], step
         }
         solved = quantile(v, 0.5);
     }
-    return { factor: target / solved, target, solved, from: shoulderM ? 'given' : 'pose world median', bone: !!held };
+    const factor = target / solved;
+    if (!(Number.isFinite(factor) && factor > 0)) throw new Error(`no scale: the solve's shoulder width is ${solved}`);
+    return { factor, target, solved, from: shoulderM ? 'given' : 'pose world median', bone: !!held };
 }
 
 /** A solve's cameras scaled (places and the bones; turns, lenses and offsets don't change). */
@@ -1102,62 +1104,137 @@ function decomposeP(P) {
     return { f: (K[0] + K[4]) / 2, fx: K[0], fy: K[4], skew: K[1], cx: K[2], cy: K[5], R: [...r1, ...r2, ...r3], t: [t0, t1, t2] };
 }
 
-/** Resection by RANSAC over six-point linear solves, refit on the inliers (reprojection ≤ thr px): { P, inliers }. */
-function resectRansac(corr, { iters = 400, thr = 15, seed = 5 } = {}) {
+/** A resection's reprojection error for one [X, u, v] (∞ at the camera's plane). */
+function resectErr(P, c) {
+    const X = c[0], w = P[8] * X[0] + P[9] * X[1] + P[10] * X[2] + P[11];
+    if (!(Math.abs(w) > 1e-12)) return Infinity;
+    return Math.hypot((P[0] * X[0] + P[1] * X[1] + P[2] * X[2] + P[3]) / w - c[1], (P[4] * X[0] + P[5] * X[1] + P[6] * X[2] + P[7]) / w - c[2]);
+}
+
+/**
+ * Whether a P can be a real camera (review H1: on a flat or wrongly timed cloud a six-point solve can fit with a camera no lens makes):
+ * square pixels (fx, fy within 15%), little skew, the principal point near the middle, the focal length in `fRange`, and ≥ 95% of the
+ * points `idx` in front of it.
+ */
+function plausibleP(P, corr, idx, { w, h, fRange }) {
+    const dp = decomposeP(P);
+    if (!(dp.fx > 0 && dp.fy > 0) || Math.abs(dp.fx / dp.fy - 1) > 0.15 || Math.abs(dp.skew) > 0.1 * dp.f) return false;
+    if (!(dp.f >= fRange[0] && dp.f <= fRange[1])) return false;
+    if (Math.abs(dp.cx - (w - 1) / 2) > 0.25 * w || Math.abs(dp.cy - (h - 1) / 2) > 0.25 * h) return false;
+    const M = [P[0], P[1], P[2], P[4], P[5], P[6], P[8], P[9], P[10]];
+    const sg = Math.sign(M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]));
+    let front = 0;
+    for (const i of idx) { const X = corr[i][0]; if (sg * (P[8] * X[0] + P[9] * X[1] + P[10] * X[2] + P[11]) > 0) front += 1; }
+    return front >= 0.95 * idx.length;
+}
+
+/**
+ * Resection by RANSAC over six-point linear solves, refit on the inliers (reprojection ≤ thr px): { P, inliers }. With `camera`
+ * ({ w, h, fRange }) a hypothesis counts only when it can be a real camera (plausibleP); none that can → { P: null, inliers: [] }.
+ * With `strata` (a key per point, e.g. its joint), each of the six is drawn from a stratum picked evenly, so a joint read far more often
+ * than the rest (the face, from the side) doesn't fill every sample with one small, flat cloud.
+ */
+function resectRansac(corr, { iters = 400, thr = 15, seed = 5, camera = null, strata = null } = {}) {
     const R = rng(seed);
-    const err = (P, c) => { const X = [...c[0], 1]; const w = P[8] * X[0] + P[9] * X[1] + P[10] * X[2] + P[11]; if (!(Math.abs(w) > 1e-12)) return Infinity; return Math.hypot((P[0] * X[0] + P[1] * X[1] + P[2] * X[2] + P[3]) / w - c[1], (P[4] * X[0] + P[5] * X[1] + P[6] * X[2] + P[7]) / w - c[2]); };
-    let best = null;
+    const ok = (P, idx) => !camera || plausibleP(P, corr, idx, camera);
+    let groups = null;
+    if (strata) { const m = new Map(); strata.forEach((k, i) => { if (!m.has(k)) m.set(k, []); m.get(k).push(i); }); groups = [...m.values()]; }
+    const draw = groups && groups.length >= 3 ? () => { const g = groups[Math.floor(R() * groups.length)]; return g[Math.floor(R() * g.length)]; } : () => Math.floor(R() * corr.length);
+    let best = [], bestP = null;
     for (let it = 0; it < iters; it += 1) {
         const pick = new Set();
-        while (pick.size < 6) pick.add(Math.floor(R() * corr.length));
+        for (let tries = 0; pick.size < 6 && tries < 200; tries += 1) pick.add(draw());
+        if (pick.size < 6) continue;
         const P = dltResect([...pick].map((i) => corr[i]));
         const inl = [];
-        for (let i = 0; i < corr.length; i += 1) if (err(P, corr[i]) <= thr) inl.push(i);
-        if (!best || inl.length > best.length) best = inl;
+        for (let i = 0; i < corr.length; i += 1) if (resectErr(P, corr[i]) <= thr) inl.push(i);
+        if (inl.length > best.length && inl.length >= 6 && ok(P, inl)) { best = inl; bestP = P; }
     }
+    if (!bestP) return { P: null, inliers: [] };
     let P = dltResect(best.map((i) => corr[i]));
-    const inl = corr.map((c, i) => i).filter((i) => err(P, corr[i]) <= thr);
-    if (inl.length >= 6) P = dltResect(inl.map((i) => corr[i]));
+    let inl = corr.map((c, i) => i).filter((i) => resectErr(P, corr[i]) <= thr);
+    if (inl.length >= 6) { const P2 = dltResect(inl.map((i) => corr[i])); if (ok(P2, inl)) P = P2; }
+    if (!ok(P, inl)) { P = bestP; inl = best; }
     return { P, inliers: inl };
 }
 
 /**
- * A new camera placed against frozen ones (§2.3 step 5): its offset by motion sync against the front camera, the frozen cameras' points
- * (triangulated where ≥ 2 of them read a joint and agree), a linear resection with RANSAC, then LM on its own readings over its turn,
- * place, focal, k1, k2 and offset (or its turn, place and offset when its lens is stored). The frozen cameras aren't touched.
+ * A new camera's offset against the front one by resection (review H2: motion sync and the epipolar refit can settle 200 ms out on a
+ * camera at a new place): for each candidate offset on a grid, the frozen points against its readings there, resected; the offset
+ * whose resection fits them best (`frac`: 1 less the mean truncated squared miss over thr²) wins, then a finer grid about it and a
+ * parabola. Throws when the best sits at the grid's edge or doesn't stand clear of the rest (no offset fits). Returns { d, frac, median,
+ * grid }.
+ */
+function timeByResection(pts, tr, camera, { span = 600, g = 20, fine = 4, maxPts = 1500, minFrac = 0.5, clear = 0.15, thr = 15 } = {}) {
+    const S = newSample();
+    const use = pts.length > maxPts ? Array.from({ length: maxPts }, (_, k) => pts[Math.floor((k * pts.length) / maxPts)]) : pts;
+    const at = (d, iters) => {
+        const corr = [];
+        for (const p of use) if (sampleAt(tr, p.j, p.a + d, S)) corr.push([p.X, S.u, S.v, p.j]);
+        if (corr.length < 30) return { d, frac: 0, n: corr.length };
+        const rs = resectRansac(corr, { iters, camera, strata: corr.map((c) => c[3]) });
+        if (!rs.P) return { d, frac: 0, n: corr.length };
+        // (The fit: 1 less the mean truncated squared miss over thr², so 1 is every point exact and 0 none within thr; smooth in d,
+        // where an inlier count is flat across the offsets whose misses all sit under thr.)
+        let s = 0;
+        for (const c of corr) s += Math.min(resectErr(rs.P, c) ** 2, thr * thr);
+        return { d, frac: 1 - s / (corr.length * thr * thr), n: corr.length };
+    };
+    const grid = [];
+    for (let d = -span; d <= span + 1e-9; d += g) grid.push(at(d, 150));
+    let b = 0;
+    for (let i = 1; i < grid.length; i += 1) if (grid[i].frac > grid[b].frac) b = i;
+    const median = quantile(grid.map((x) => x.frac), 0.5);
+    const summary = grid.map((x) => [x.d, Math.round(x.frac * 1000) / 1000]);
+    if (grid[b].frac < minFrac || grid[b].frac < median + clear) throw new Error(`no offset fits the new camera (the best, ${grid[b].d} ms, fits ${grid[b].frac.toFixed(2)}; the median offset ${median.toFixed(2)})`);
+    if (b === 0 || b === grid.length - 1) throw new Error(`the new camera's offset is at the search's edge (${grid[b].d} ms of ±${span})`);
+    const near = [];
+    for (let d = grid[b].d - g; d <= grid[b].d + g + 1e-9; d += fine) near.push(at(d, 300));
+    let c = 0;
+    for (let i = 1; i < near.length; i += 1) if (near[i].frac > near[c].frac) c = i;
+    let d = near[c].d;
+    if (c > 0 && c < near.length - 1) { const a = near[c - 1].frac, m = near[c].frac, e = near[c + 1].frac, den = a - 2 * m + e; if (den < 0) d += ((0.5 * (a - e)) / den) * fine; }
+    return { d, frac: near[c].frac, median, grid: summary };
+}
+
+/**
+ * A new camera placed against frozen ones (§2.3 step 5): the frozen cameras' points (triangulated where ≥ 2 of them read a joint and
+ * agree), its offset by resection over a grid (timeByResection), a linear resection with RANSAC that keeps only cameras a lens can make,
+ * then LM on its own readings over its turn, place, focal, k1, k2 and offset (or its turn, place and offset when its lens is stored). The
+ * frozen cameras aren't touched. Its fit is checked: `ok` is false (with `why`) when its readings' median miss is over `maxP50` px or its
+ * field of view is outside 40-120°; a caller never keeps such a camera.
  * tracks: the frozen cameras' tracks then the new one's last; frozen: their solver cameras.
  */
-function addCamera(tracks, frozen, { lens = null, step = 2, sigma = 4, from = -Infinity, to = Infinity, d: dKnown = null, sweep = [60, 80] } = {}) {
-    const n = tracks.length - 1, ref = tracks[0], J = ref.J, S = newSample(), Pp = newProj(false);
-    // The new camera's offset: motion sync, then twice its epipolar geometry with the front camera (as a solve's first guess does).
-    let d = dKnown;
-    if (d == null) {
-        d = motionSync([ref, tracks[n]]).offsets[1];
-        for (let pass = 0; pass < 2; pass += 1) {
-            const g = firstGuess([ref, tracks[n]], [0, d], { focal: [frozen[0].f, lens ? lens.f : null], sweep });
-            d = epipolarSync([ref, tracks[n]], g.cams, 1, { span: pass ? 60 : 250 }).d;
-        }
-    }
-    // The frozen points: every `step` front frame, each joint the frozen cameras read twice or more and agree on (≤ 3σ).
+function addCamera(tracks, frozen, { lens = null, step = 2, sigma = 4, frozenSigma = null, from = -Infinity, to = Infinity, d: dKnown = null, maxP50 = 8, span = 600 } = {}) {
+    const n = tracks.length - 1, ref = tracks[0], J = ref.J, S = newSample(), Pp = newProj(false), tr = tracks[n];
+    const fovRange = [focalOfFov(tr.w, 120), focalOfFov(tr.w, 40)];
+    const camera = { w: tr.w, h: tr.h, fRange: lens ? [lens.f / 1.25, lens.f * 1.25] : fovRange };
+    // The frozen points: every `step` front frame, each joint the frozen cameras read twice or more and agree on (≤ 3σ, σ the solve's
+    // own spread for that camera and the joint's group when given: one σ for all keeps the precise face and hands and throws out the
+    // body, which leaves a camera at the side a small, flat cloud of face points).
+    const sigOf = (c, j) => (frozenSigma && frozenSigma[c] ? frozenSigma[c][J === 1 ? 0 : groupOfJoint(j)] || sigma : sigma);
     const pts = [];
     for (let i = 0; i < ref.n; i += step) for (let j = 0; j < J; j += 1) {
         if (ref.at[i] < from || ref.at[i] >= to) continue;
         const views = [];
-        frozen.forEach((cam, c) => { if (sampleAt(tracks[c], j, ref.at[i] + cam.d, S)) views.push({ cam, u: S.u, v: S.v }); });
+        frozen.forEach((cam, c) => { if (sampleAt(tracks[c], j, ref.at[i] + cam.d, S)) views.push({ cam, c, u: S.u, v: S.v }); });
         if (views.length < 2) continue;
         const X = triangulate(views);
         if (!X) continue;
-        const worst = Math.max(...views.map((o) => (projJ(o.cam, X, Pp) ? Math.hypot(Pp.u - o.u, Pp.v - o.v) : Infinity)));
-        if (worst > 3 * sigma * (views.length > 2 ? 1 : 0.5)) continue;
+        const worst = Math.max(...views.map((o) => (projJ(o.cam, X, Pp) ? Math.hypot(Pp.u - o.u, Pp.v - o.v) / sigOf(o.c, j) : Infinity)));
+        if (worst > 3 * (views.length > 2 ? 1 : 0.5)) continue;
         pts.push({ i, a: ref.at[i], j, X });
     }
+    if (pts.length < 30) throw new Error(`the frozen cameras agree on too few points (${pts.length})`);
+    const timing = dKnown == null ? timeByResection(pts, tr, camera, { span }) : null;
+    const d = dKnown == null ? timing.d : dKnown;
     const corr = [];
-    for (const p of pts) if (sampleAt(tracks[n], p.j, p.a + d, S)) corr.push([p.X, S.u, S.v, p]);
+    for (const p of pts) if (sampleAt(tr, p.j, p.a + d, S)) corr.push([p.X, S.u, S.v, p]);
     if (corr.length < 30) throw new Error(`the new camera reads too few of the frozen points (${corr.length})`);
     const sample = corr.length > 4000 ? Array.from({ length: 4000 }, (_, k) => corr[Math.floor((k * corr.length) / 4000)]) : corr;
-    const rs = resectRansac(sample);
+    const rs = resectRansac(sample, { camera, strata: sample.map((c) => c[3].j) });
+    if (!rs.P) throw new Error('no resection of the new camera is a camera a lens can make');
     const dp = decomposeP(rs.P);
-    const tr = tracks[n];
     const cam = { R: orthonormal(dp.R), t: dp.t, f: lens ? lens.f : dp.f, cx: (tr.w - 1) / 2, cy: (tr.h - 1) / 2, k1: lens ? lens.k1 : 0, k2: lens ? lens.k2 : 0, w: tr.w, h: tr.h, d };
     // LM on the new camera alone, the frozen points held: one frame per front frame, its points fixed.
     const byFrame = new Map();
@@ -1167,15 +1244,28 @@ function addCamera(tracks, frozen, { lens = null, step = 2, sigma = 4, from = -I
     }
     const frames = [...byFrame.values()];
     const solo = [{ ...cam, fix: { lens: !!lens } }];
-    const one = [tracks[n]];
+    const one = [tr];
+    const misses = () => {
+        const res = { reproj: [GROUP_NAMES.map(() => [])] };
+        for (const f of frames) for (let j = 0; j < J; j += 1) if (f.has[j] && sampleAt(tr, j, f.a + solo[0].d, S) && projJ(solo[0], [f.X[j * 3], f.X[j * 3 + 1], f.X[j * 3 + 2]], Pp)) res.reproj[0][J === 1 ? 0 : groupOfJoint(j)].push(Math.hypot(Pp.u - S.u, Pp.v - S.v));
+        return res;
+    };
     const r1 = bundle(one, solo, frames, { fixPoints: true, sigma: [GROUP_NAMES.map(() => sigma)], iters: 60 });
     // Again with its own spreads.
-    const res = { reproj: [GROUP_NAMES.map(() => [])] };
-    for (const f of frames) for (let j = 0; j < J; j += 1) if (f.has[j] && sampleAt(tracks[n], j, f.a + solo[0].d, S) && projJ(solo[0], [f.X[j * 3], f.X[j * 3 + 1], f.X[j * 3 + 2]], Pp)) res.reproj[0][J === 1 ? 0 : groupOfJoint(j)].push(Math.hypot(Pp.u - S.u, Pp.v - S.v));
-    const r2 = bundle(one, solo, frames, { fixPoints: true, sigma: sigmaFrom(res), iters: 60 });
+    const r2 = bundle(one, solo, frames, { fixPoints: true, sigma: sigmaFrom(misses()), iters: 60 });
     const out = { ...solo[0] };
     delete out.fix;
-    return { cam: out, sync: d, dlt: { f: dp.f, inliers: rs.inliers.length, of: sample.length }, points: pts.length, rounds: [r1, r2].map((r) => ({ cost: r.cost, iters: r.iters, obs: r.obs })) };
+    // Its fit: the median and p95 miss over every frozen point it reads (points behind it aren't read: a fit that loses half fails).
+    const all = misses().reproj[0].flat(), seen = frames.reduce((s, f) => s + f.has.reduce((a, x) => a + x, 0), 0);
+    const p50 = quantile(all, 0.5), p95 = quantile(all, 0.95), fovDeg = fovOfFocal(out.w, out.f);
+    let why = null;
+    if (!(p50 <= maxP50)) why = `its readings miss the frozen points by ${p50 == null ? '?' : p50.toFixed(1)} px (median; the bound is ${maxP50})`;
+    else if (!(fovDeg >= 40 && fovDeg <= 120)) why = `its field of view comes out at ${fovDeg.toFixed(1)}°`;
+    else if (all.length < 0.5 * corr.length) why = `it reads only ${all.length} of the ${corr.length} points it read before the fit`;
+    return {
+        cam: out, ok: !why, why, sync: d, timing, dlt: { f: dp.f, inliers: rs.inliers.length, of: sample.length }, points: pts.length,
+        fit: { p50, p95, n: all.length, of: seen, fovDeg }, rounds: [r1, r2].map((r) => ({ cost: r.cost, iters: r.iters, obs: r.obs })),
+    };
 }
 
 /* ---- The drift check (§2.3 step 6) ------------------------------------------------------------------------------------------------- */
@@ -1334,28 +1424,36 @@ function findDot(lum, w, h, { minPeak = 120, minRise = 60, r = 8, cut = 0.25 } =
     let best = -1, at = -1;
     for (let i = 0; i < w * h; i += 1) if (lum[i] > best) { best = lum[i]; at = i; }
     if (best < minPeak) return null;
-    const x0 = at % w, y0 = (at - x0) / w;
-    const xa = Math.max(0, x0 - r), xb = Math.min(w - 1, x0 + r), ya = Math.max(0, y0 - r), yb = Math.min(h - 1, y0 + r);
-    // (The background: the window's edge, its median.)
-    const edge = [];
-    for (let x = xa; x <= xb; x += 1) { edge.push(lum[ya * w + x], lum[yb * w + x]); }
-    for (let y = ya + 1; y < yb; y += 1) { edge.push(lum[y * w + xa], lum[y * w + xb]); }
-    const bg = quantile(edge, 0.5);
-    if (best - bg < minRise) return null;
-    const thr = bg + cut * (best - bg);
-    let sw = 0, sx = 0, sy = 0, area = 0;
-    for (let y = ya; y <= yb; y += 1) for (let x = xa; x <= xb; x += 1) {
-        const v = lum[y * w + x] - thr;
-        if (v <= 0) continue;
-        sw += v; sx += v * x; sy += v * y; area += 1;
+    // (The first window is centred on the brightest pixel, the first of a saturated plateau, so it cuts the dot unevenly: again on the
+    // centroid, up to three times, until the window stays put.)
+    let cxi = at % w, cyi = (at - cxi) / w, out = null;
+    for (let pass = 0; pass < 3; pass += 1) {
+        const xa = Math.max(0, cxi - r), xb = Math.min(w - 1, cxi + r), ya = Math.max(0, cyi - r), yb = Math.min(h - 1, cyi + r);
+        // (The background: the window's edge, its median.)
+        const edge = [];
+        for (let x = xa; x <= xb; x += 1) { edge.push(lum[ya * w + x], lum[yb * w + x]); }
+        for (let y = ya + 1; y < yb; y += 1) { edge.push(lum[y * w + xa], lum[y * w + xb]); }
+        const bg = quantile(edge, 0.5);
+        if (best - bg < minRise) return out;
+        const thr = bg + cut * (best - bg);
+        let sw = 0, sx = 0, sy = 0, area = 0;
+        for (let y = ya; y <= yb; y += 1) for (let x = xa; x <= xb; x += 1) {
+            const v = lum[y * w + x] - thr;
+            if (v <= 0) continue;
+            sw += v; sx += v * x; sy += v * y; area += 1;
+        }
+        if (!(sw > 0)) return out;
+        out = { x: sx / sw, y: sy / sw, peak: best, bg, area };
+        if (Math.round(out.x) === cxi && Math.round(out.y) === cyi) break;
+        cxi = Math.round(out.x); cyi = Math.round(out.y);
     }
-    return sw > 0 ? { x: sx / sw, y: sy / sw, peak: best, bg, area } : null;
+    return out;
 }
 
 /* ---- The output's name ------------------------------------------------------------------------------------------------------------ */
 
-/** Bumped when the solver's maths changes what it gives (CAP-4's first version: 1). */
-const SOLVER_VERSION = 1;
+/** Bumped when the solver's maths changes what it gives (CAP-4's first version: 1; 2: the checked resection and its timing). */
+const SOLVER_VERSION = 2;
 
 /** A calibration's id: the reader's id, the solver's version and a hash of its settings, so a later solve never takes an earlier one's folder. */
 function calibId(readerId, settings, version = SOLVER_VERSION) {
@@ -1372,5 +1470,5 @@ module.exports = {
     POSE_J, HAND_BASE, JOINTS, GROUP_NAMES, groupOfJoint, BONES, trackOf, frameAt, sampleAt, newSample, shoulderPx, quantile,
     motionSync, normaliser, fundamental, sampson, rng, ransacF, Kmat, essentialGap, focalOfFov, fovOfFocal, posesFromE, placementDir, pickPose, pairsWith, firstGuess,
     bundle, residuals, pcts, boneStats, pickFrames, framesFor, sigmaFrom, calibrate, refine, scaleFactor, scaled,
-    dltResect, decomposeP, resectRansac, addCamera, driftCheck, handGap, clapsIn, claps, clapOffsets, findDot,
+    dltResect, decomposeP, resectErr, plausibleP, resectRansac, timeByResection, addCamera, driftCheck, handGap, clapsIn, claps, clapOffsets, findDot,
 };

@@ -6,13 +6,15 @@
  * tools/captureCalib.js.
  *
  *   node tools/capture-calib.js solve <session dir> <reader id> [--cams 0,1,2,3] [--focal known|sweep] [--fov 0:70,1:78] [--place 1:45,2:-45]
- *        [--stated truth] [--shoulder <m>] [--frames 300] [--sweep 60,80] [--wand] [--no-drift]
+ *        [--stated truth] [--shoulder <m>] [--frames 300] [--sweep 55,100] [--wand] [--no-drift]
  *     motion sync, the first guess, the bundle adjustment, the scale, the claps, the drift check (and the re-solve of each side of a
  *     split); writes <session>/calib/<calib id>/calib.json. --stated truth takes the stated places (and with --focal known the fields of
  *     view) from a scene's truth.json, as a person would state them. --wand: from the wand's dot instead of the person's joints (the
  *     scale still from the person's shoulders).
  *   node tools/capture-calib.js add <session dir> <reader id> --calib <calib id> --cam <k> [--lens-from <calib.json>:<k>]
- *     camera k added to a solve by resection, the solve's cameras untouched; with --lens-from, its lens as that solve stored it.
+ *     camera k added to a solve by resection, the solve's cameras untouched; with --lens-from, its lens as that solve stored it (its
+ *     focal length scaled to this camera's width; a different shape of picture is refused). A camera whose fit fails its check
+ *     (addCamera's `ok`) is never written.
  *   node tools/capture-calib.js dotreel <out.y4m> [--seconds 4]
  *     made frames (1920×1080 I420, 30 fps) with one bright dot at a known place each frame, and <out.y4m>.dots.json: for the wand finder
  *     through the writer and a decode (node tools/capture-read.js --bitrate <out.json> --y4m <out.y4m> --dot <out.y4m>.dots.json).
@@ -90,11 +92,21 @@ function residualReport(tracks, cams, opts = {}) {
     };
 }
 
-function mkCalibDir(sessionDir, id) {
-    const top = path.join(sessionDir, 'calib');
-    fs.mkdirSync(top, { recursive: true, mode: 0o700 });
-    const dir = path.join(top, id);
-    fs.mkdirSync(dir, { mode: 0o700 }); // (EEXIST: never over an earlier solve)
+/** A calib id from the command line: a folder name, never a path. */
+function safeId(id) {
+    if (!/^[A-Za-z0-9._-]+$/.test(String(id || '')) || /^\.+$/.test(id)) throw new Error(`not a calib id: ${id}`);
+    return id;
+}
+
+/** Refuses up front when the solve is there already (never over an earlier solve); the folder itself is made after the solve, so a
+ * failed one leaves nothing in the way of the next. */
+function calibDir(sessionDir, id) {
+    const dir = path.join(sessionDir, 'calib', safeId(id));
+    if (fs.existsSync(path.join(dir, 'calib.json'))) throw new Error(`${id} is solved already`);
+    return dir;
+}
+function mkCalibDir(dir) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     return dir;
 }
 
@@ -107,10 +119,10 @@ function solve(sessionDir, readId) {
     const wand = flag('wand');
     const settings = {
         cams: ks, focal: opt('focal', 'sweep'), fov: opt('fov'), place: opt('place'), stated: opt('stated'), shoulder: opt('shoulder') === 'truth' ? trueShoulder(sessionDir) : opt('shoulder') ? Number(opt('shoulder')) : null,
-        frames: Number(opt('frames', wand ? 1000 : 300)), sweep: (opt('sweep') || '60,80').split(',').map(Number), wand, drift: !flag('no-drift'),
+        frames: Number(opt('frames', wand ? 1000 : 300)), sweep: (opt('sweep') || '55,100').split(',').map(Number), wand, drift: !flag('no-drift'),
     };
     const id = C.calibId(readId, settings);
-    const dir = mkCalibDir(sessionDir, id);
+    const dir = calibDir(sessionDir, id);
     const L = load(sessionDir, readId, ks, { wand });
     const tLoad = Date.now();
     let place = ks.map((k) => pairsOpt(settings.place)[k]), fov = ks.map((k) => pairsOpt(settings.fov)[k]);
@@ -128,17 +140,21 @@ function solve(sessionDir, readId) {
         drift = C.driftCheck(tracks, cams);
         if (drift.found) {
             const at = drift.found.split, bumped = drift.found.k, gaugeCam = cams.findIndex((_, c) => c > 0 && c !== bumped);
+            const replaced = [];
             segments = [[-Infinity, at], [at, Infinity]].map(([from, to]) => {
                 // (The knocked camera placed again on this side by resection against the others, its lens kept; then the side's own solve.)
                 let start = cal;
                 if (bumped > 0) {
                     const others = cal.cams.filter((_, c) => c !== bumped);
-                    const ad = C.addCamera([...tracks.filter((_, c) => c !== bumped), tracks[bumped]], others, { lens: lensOf(cal.cams[bumped]), from, to, d: cal.cams[bumped].d });
-                    start = { ...cal, cams: cal.cams.map((c, i) => (i === bumped ? { ...ad.cam, fix: c.fix } : c)) };
+                    const ad = C.addCamera([...tracks.filter((_, c) => c !== bumped), tracks[bumped]], others, { lens: lensOf(cal.cams[bumped]), from, to, d: cal.cams[bumped].d, frozenSigma: cal.sigma.filter((_, c) => c !== bumped) });
+                    // (A placing that fails its check isn't kept: the side starts from the whole session's camera.)
+                    if (ad.ok) start = { ...cal, cams: cal.cams.map((c, i) => (i === bumped ? { ...ad.cam, fix: c.fix } : c)) };
+                    else replaced.push({ from, to, why: ad.why });
                 }
                 const seg = C.refine(tracks, start, { from, to, frames: settings.frames, gaugeCam });
                 const sc2 = C.scaled(seg.cams, sc.factor);
-                return { from: Number.isFinite(from) ? r(from, 10) : null, to: Number.isFinite(to) ? r(to, 10) : null, cameras: sc2.map((c, i) => camOut(c, L.cams[i])), residual: residualReport(tracks, sc2, { from, to, loo: true }), picks: seg.picks };
+                const miss = replaced.find((x) => x.from === from);
+                return { from: Number.isFinite(from) ? r(from, 10) : null, to: Number.isFinite(to) ? r(to, 10) : null, cameras: sc2.map((c, i) => camOut(c, L.cams[i])), residual: residualReport(tracks, sc2, { from, to, loo: true }), picks: seg.picks, placing: miss ? { kept: false, why: miss.why } : null };
             });
         }
     }
@@ -157,39 +173,52 @@ function solve(sessionDir, readId) {
         drift: drift && { windowMs: drift.windowMs, cameras: drift.cameras.map((c) => ({ ...c, split: r(c.split, 10), coarse: r(c.coarse, 10), jump: r(c.jump), scatter: r(c.scatter) })), found: drift.found && { k: drift.found.k, split: r(drift.found.split, 10), jump: r(drift.found.jump) } },
         cost: { loadMs: tLoad - t0, solveMs: tSolve - tLoad, checksMs: tEnd - tSolve, totalMs: tEnd - t0, rssMb: memMb(), frames: cal.frames.length, obs: cal.rounds.map((x) => x.obs) },
     };
-    fs.writeFileSync(path.join(dir, 'calib.json'), JSON.stringify(doc, null, 1), { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(path.join(mkCalibDir(dir), 'calib.json'), JSON.stringify(doc, null, 1), { mode: 0o600, flag: 'wx' });
     console.log(JSON.stringify({ id, dir, cost: doc.cost, reproj: resid.reproj.all, loo: resid.loo.all, sync: doc.sync.motion, drift: doc.drift && doc.drift.found }));
 }
 
 function add(sessionDir, readId) {
-    const base = readJson(path.join(sessionDir, 'calib', opt('calib'), 'calib.json'));
+    const base = readJson(path.join(sessionDir, 'calib', safeId(opt('calib')), 'calib.json'));
     const k = Number(opt('cam'));
     const ks = base.cameras.map((c) => c.k);
     if (ks.includes(k)) throw new Error(`camera ${k} is in the solve already`);
-    let lens = null, lensFrom = null;
+    let stored = null, lensFrom = null;
     if (opt('lens-from')) {
-        const [file, lk] = opt('lens-from').split(':');
-        const other = readJson(path.resolve(file)), c = other.cameras.find((x) => x.k === Number(lk));
-        lens = { f: c.f, k1: c.k1, k2: c.k2 }; lensFrom = { calib: other.id, k: c.k, device: c.device };
+        const at = opt('lens-from').lastIndexOf(':'), file = opt('lens-from').slice(0, at), lk = Number(opt('lens-from').slice(at + 1));
+        const other = readJson(path.resolve(file)), c = other.cameras.find((x) => x.k === lk);
+        if (!c) throw new Error(`no camera ${lk} in ${file}`);
+        stored = c; lensFrom = { calib: other.id, k: c.k, device: c.device, w: c.w, h: c.h };
     }
     const settings = { base: base.id, cam: k, lensFrom };
     const id = C.calibId(readId, settings);
-    const dir = mkCalibDir(sessionDir, id);
+    const dir = calibDir(sessionDir, id);
     const t0 = Date.now();
     const L = load(sessionDir, readId, [...ks, k]);
+    const info = L.cams[L.cams.length - 1];
+    let lens = null;
+    if (stored) {
+        // (A lens stored at another size: the same picture's shape only, its focal length in this size's pixels; k1, k2 are on the
+        // normalised picture and carry over.)
+        if (Math.abs(stored.w / stored.h - info.w / info.h) > 0.01) throw new Error(`the stored lens is for a ${stored.w}×${stored.h} picture; camera ${k}'s is ${info.w}×${info.h}`);
+        lens = { f: stored.f * (info.w / stored.w), k1: stored.k1, k2: stored.k2 };
+    }
     const frozen = base.cameras.map((c) => C.solverCam(c));
-    const res = C.addCamera(L.person, frozen, { lens });
+    const res = C.addCamera(L.person, frozen, { lens, frozenSigma: base.sigma || null });
+    const added = { k, sync: r(res.sync, 100), timing: res.timing && { d: r(res.timing.d, 100), frac: r(res.timing.frac, 1000), median: r(res.timing.median, 1000) }, dlt: res.dlt, points: res.points, fit: { ...res.fit, p50: r(res.fit.p50), p95: r(res.fit.p95), fovDeg: r(res.fit.fovDeg, 10) }, rounds: res.rounds };
+    if (!res.ok) {
+        console.error(JSON.stringify({ refused: true, why: res.why, added }));
+        throw new Error(`camera ${k} not added: ${res.why}`);
+    }
     const all = [...frozen, res.cam];
     const doc = {
-        ...base, id, settings: { ...base.settings, add: settings }, made: new Date().toISOString(),
+        ...base, id, reader: readId, settings: { ...base.settings, add: settings }, made: new Date().toISOString(),
         // (The solve's cameras as it wrote them, byte for byte; the new one after them.)
-        cameras: [...base.cameras, camOut(res.cam, L.cams[L.cams.length - 1])],
-        lenses: { ...base.lenses, [L.cams[L.cams.length - 1].device]: lensOf(res.cam) },
-        added: { k, sync: r(res.sync, 100), dlt: res.dlt, points: res.points, rounds: res.rounds },
-        residual: residualReport(L.person, all), drift: null, segments: null,
+        cameras: [...base.cameras, camOut(res.cam, info)],
+        lenses: { ...base.lenses, [info.device]: lensOf(res.cam) },
+        added, residual: residualReport(L.person, all), drift: null, segments: null,
         cost: { totalMs: Date.now() - t0, rssMb: memMb() },
     };
-    fs.writeFileSync(path.join(dir, 'calib.json'), JSON.stringify(doc, null, 1), { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(path.join(mkCalibDir(dir), 'calib.json'), JSON.stringify(doc, null, 1), { mode: 0o600, flag: 'wx' });
     console.log(JSON.stringify({ id, dir, added: doc.added, cam: doc.cameras[doc.cameras.length - 1] }));
 }
 
@@ -236,7 +265,7 @@ function scoreCams(found, truth, ks, dTrue, bumpSide = null) {
 }
 
 function scoreCalib(sessionDir, calibId) {
-    const dir = path.join(sessionDir, 'calib', calibId);
+    const dir = path.join(sessionDir, 'calib', safeId(calibId));
     const cal = readJson(path.join(dir, 'calib.json'));
     const truth = readJson(path.join(sessionDir, 'truth.json'));
     const ks = cal.cameras.map((c) => c.k);
@@ -244,7 +273,7 @@ function scoreCalib(sessionDir, calibId) {
     const out = { calib: calibId, scene: path.basename(sessionDir), whole: scoreCams(cal.cameras, truth, ks, off.d) };
     const bumped = truth.cameras.find((c) => c.bump);
     if (bumped) {
-        const bumpAt = bumped.bump.atMs + off.lag[ks.indexOf(bumped.k)]; // (the bump in the front's session time, about)
+        const bumpAt = bumped.bump.atMs + off.lag[0]; // (the bump's exposure time on the front camera's session clock)
         out.bump = { k: bumped.k, atMs: r(bumpAt, 10), found: cal.drift && cal.drift.found ? { k: cal.cameras[cal.drift.found.k].k, split: cal.drift.found.split, offBy: r((cal.drift.found.split - bumpAt) / 1000, 100) } : null };
         if (cal.segments) out.segments = cal.segments.map((s, i) => ({ from: s.from, to: s.to, ...scoreCams(s.cameras, truth, ks, off.d, i === 0 ? 'before' : 'after') }));
     }

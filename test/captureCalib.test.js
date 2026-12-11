@@ -145,6 +145,34 @@ test('resection from exact points gives the camera back, and RANSAC throws out w
     near(C.decomposeP(r.P).f, 1240, 1e-3, 'focal through RANSAC');
 });
 
+test('resection keeps only cameras a lens can make: a focal outside the range, or the points behind it, is refused', () => {
+    const cam = look([0.7, 1.5, -0.6], [0, 1.25, 0], 1240), lensOk = { w: 1920, h: 1080, fRange: [900, 1600] };
+    const P = C.newProj(false), corr = [];
+    for (let i = 0; i < 60; i += 1) { const X = moving(i % 9, i * 131); C.projJ(cam, X, P); corr.push([X, P.u, P.v]); }
+    const all = corr.map((_, i) => i), M = C.dltResect(corr);
+    assert.ok(C.plausibleP(M, corr, all, lensOk));
+    assert.ok(!C.plausibleP(M, corr, all, { ...lensOk, fRange: [200, 800] }));
+    // (The same pictures from points mirrored through the camera's centre: the same P, every point behind it.)
+    const centre = C.centreOf(cam), behind = corr.map((c) => [C.sub(C.scale(centre, 2), c[0]), c[1], c[2]]);
+    assert.ok(!C.plausibleP(C.dltResect(behind), behind, all, lensOk));
+    assert.equal(C.resectRansac(behind, { thr: 1, camera: lensOk }).P, null);
+    assert.equal(C.resectRansac(corr, { thr: 1, camera: lensOk }).inliers.length, 60);
+});
+
+test('a new camera timed by resection against frozen points to a few ms; an offset past the search, or none, throws', () => {
+    const J = 9, T = 20000, camera = { w: 1920, h: 1080, fRange: [C.focalOfFov(1920, 120), C.focalOfFov(1920, 40)] };
+    const pts = [];
+    for (let a = 700; a < T - 700; a += 250) for (let j = 0; j < J; j += 1) pts.push({ a, j, X: moving(j, a) });
+    const timed = (d) => C.timeByResection(pts, track(look([-0.9, 1.4, 0.3], [0, 1.3, 0], 1100, { d }), 3, frames(30, T, 5), J, moving), camera);
+    near(timed(87).d, 87, 3, 'offset');
+    near(timed(-212).d, -212, 3, 'offset');
+    assert.throws(() => timed(640), /edge|no offset/);
+    // (Points that don't move: every offset fits as well as any other.)
+    const still = pts.map((p) => ({ ...p, X: moving(p.j, 0) }));
+    const tr = track(look([-0.9, 1.4, 0.3], [0, 1.3, 0], 1100, { d: 50 }), 3, frames(30, T, 5), J, (j) => moving(j, 0));
+    assert.throws(() => C.timeByResection(still, tr, camera), /no offset/);
+});
+
 test('a toy bundle adjustment brings turned, moved cameras, a wrong focal and a wrong offset back (a bone held)', () => {
     const truth = [look([0, 1.35, -1.0], [0, 1.3, 0], 1371), look([-0.75, 1.35, -0.75], [0, 1.3, 0], 1185, { d: 40 }), look([0.7, 1.3, -0.7], [0, 1.3, 0], 1536, { d: 110 })];
     const L = 0.25;
@@ -205,6 +233,16 @@ test('the dot finder finds a made dot to a tenth of a pixel; nothing bright is n
         near(d.x, cx, 0.1, 'x'); near(d.y, cy, 0.1, 'y');
     }
     assert.equal(C.findDot(new Uint8Array(w * h).fill(60), w, h), null);
+});
+
+test('the dot finder centres a saturated dot nearly as wide as its window', () => {
+    const w = 120, h = 90;
+    for (const [cx, cy] of [[50.3, 40.6], [61.8, 33.2], [40.5, 50.5]]) {
+        const lum = new Uint8Array(w * h).fill(30);
+        for (let y = 0; y < h; y += 1) for (let x = 0; x < w; x += 1) { const r = Math.hypot(x - cx, y - cy); lum[y * w + x] = r < 6 ? 255 : r < 7 ? Math.round(30 + 225 * (7 - r)) : 30; }
+        const d = C.findDot(lum, w, h);
+        near(d.x, cx, 0.15, 'x'); near(d.y, cy, 0.15, 'y');
+    }
 });
 
 test('sampleAt: exact on a frame, Hermite between, nothing across a gap or a miss', () => {
