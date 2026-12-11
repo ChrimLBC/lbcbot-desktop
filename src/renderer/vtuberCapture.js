@@ -98,7 +98,7 @@ async function openCam(c) {
 }
 
 async function configure(cam, w, h) {
-    const base = { codec: Q.codecFor(w, h, cam.fps), width: w, height: h, bitrate: cfg.bitrate, framerate: cam.fps, latencyMode: 'realtime', avc: { format: 'annexb' } };
+    const base = { codec: Q.codecFor(w, h, cam.fps), width: w, height: h, bitrate: cfg.bitrate, framerate: cam.fps, latencyMode: 'quality', avc: { format: 'annexb' } };
     let conf = { ...base, hardwareAcceleration: 'prefer-hardware' };
     if (!(await VideoEncoder.isConfigSupported(conf)).supported) {
         conf = { ...base, hardwareAcceleration: 'no-preference' };

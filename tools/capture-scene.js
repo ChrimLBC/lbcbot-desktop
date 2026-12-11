@@ -13,6 +13,10 @@
  *     by the noise model, in the reader's own format: <out>/session.json, truth.json (the 3D, the cameras, the offsets, each frame's
  *     exposure), read/paper-<model>/cam-<k>.jsonl.gz, and noise-events.jsonl.gz (what the noise did, for later checks).
  *     A scene made from his records holds his motion: it lives in the app's data (vtuber-scenes/), never in the repo, never uploaded.
+ *     CAP-4's scenes: [--loop n] the motion n times over; [--bump k:atS:yawDeg:pitchDeg:dxCm:dyCm:dzCm] camera k knocked at atS seconds
+ *     (turned about its own axes, moved in the world; truth.json's camera carries bump { atMs, R, t, pos }); [--layout add] the first three
+ *     cameras and a fourth, the high camera's device in another place (a stored lens to reuse); [--wand] a bright dot waved in front of the
+ *     chest, each row's dot [x, y, peak] (MediaPipe's normalised picture units, null when out of the picture), its path in truth.wand.
  */
 
 const fs = require('fs');
@@ -133,6 +137,30 @@ const PAPER_CAMS = Object.freeze([
     { k: 3, name: 'high', yawDeg: 20, dist: 1.3, rise: 0.55, hfovDeg: 90, k1: -0.08, fps: 60, offsetMs: 75, phaseMs: 7.7, tsBaseMs: 7e6 },
 ]);
 
+/** CAP-4's added camera: the high camera's device (its lens) on the person's right, low. */
+const ADDED_CAM = Object.freeze({ k: 3, name: 'added', device: 'paper-wide', yawDeg: -75, dist: 1.15, rise: 0.3, hfovDeg: 90, k1: -0.08, fps: 30, offsetMs: 25, phaseMs: 5.3, tsBaseMs: 4e6 });
+
+/** The motion n times over (one period: the samples and one step). */
+function looped(track, n) {
+    if (!(n > 1)) return track;
+    const T = track.samples.length * (1000 / track.hz), samples = [];
+    for (let m = 0; m < n; m += 1) for (const x of track.samples) samples.push({ ...x, t: r(x.t + m * T, 1000) });
+    return { ...track, samples, loop: { n, periodMs: T } };
+}
+
+/** The wand's dot (scene ms → world m): a slow Lissajous in front of the chest, the reach of an arm. */
+const wandAt = (target, t) => { const s = t / 1000; return [target[0] + 0.38 * Math.sin(2 * Math.PI * 0.131 * s), target[1] + 0.3 * Math.sin(2 * Math.PI * 0.207 * s + 0.5), target[2] - 0.28 + 0.2 * Math.sin(2 * Math.PI * 0.173 * s + 1)]; };
+
+/** A camera knocked: turned by yaw and pitch about its own axes, moved by (dx, dy, dz) cm in the world. */
+function bumped(cam, { yawDeg, pitchDeg, dxCm, dyCm, dzCm }) {
+    const rad = Math.PI / 180, cy = Math.cos(yawDeg * rad), sy = Math.sin(yawDeg * rad), cp = Math.cos(pitchDeg * rad), sp = Math.sin(pitchDeg * rad);
+    const Ry = [cy, 0, sy, 0, 1, 0, -sy, 0, cy], Rx = [1, 0, 0, 0, cp, -sp, 0, sp, cp];
+    const m3 = (A, B) => { const o = new Array(9); for (let i = 0; i < 3; i += 1) for (let j = 0; j < 3; j += 1) o[i * 3 + j] = A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j]; return o; };
+    const R = m3(m3(Rx, Ry), cam.R), pos = [cam.pos[0] + dxCm / 100, cam.pos[1] + dyCm / 100, cam.pos[2] + dzCm / 100];
+    const t = [0, 1, 2].map((i) => -(R[i * 3] * pos[0] + R[i * 3 + 1] * pos[1] + R[i * 3 + 2] * pos[2]));
+    return { ...cam, R, t, pos };
+}
+
 /** Where the cameras look: the motion's median chest (0.7 of the way from the hips' middle to the shoulders'). */
 function chestOf(track) {
     const xs = [[], [], []];
@@ -159,7 +187,7 @@ function inACheckout(p, root) {
     }
 }
 
-function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7 }) {
+function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7, loop = 1, bump = null, layout = null, wand = false }) {
     out = path.resolve(out); // (checked and made as one path)
     if (!(nCams >= 2 && nCams <= 4)) throw new Error('--cams 2 to 4');
     const src = readJson(motionFile);
@@ -170,7 +198,14 @@ function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7 }) {
     const model = readJson(noiseFile);
     const modelId = crypto.createHash('sha256').update(JSON.stringify(model)).digest('hex').slice(0, 8);
     const target = chestOf(track);
-    const cams = PAPER_CAMS.slice(0, nCams).map((c) => S.makeCamera({ ...c, target, jitterMs: 8 }));
+    const layoutCams = layout === 'add' ? [...PAPER_CAMS.slice(0, 3), ADDED_CAM] : PAPER_CAMS;
+    const cams = layoutCams.slice(0, nCams).map((c) => ({ ...S.makeCamera({ ...c, target, jitterMs: 8 }), device: c.device || (c.name === 'high' ? 'paper-wide' : `paper-${c.name}`) }));
+    track = looped(track, loop);
+    if (bump) {
+        const cam = cams.find((c) => c.k === bump.k);
+        cam.bumpTo = bumped(cam, bump);
+        cam.bump = { atMs: bump.atS * 1000, yawDeg: bump.yawDeg, pitchDeg: bump.pitchDeg, moveCm: [bump.dxCm, bump.dyCm, bump.dzCm], R: cam.bumpTo.R, t: cam.bumpTo.t, pos: cam.bumpTo.pos };
+    }
     const end = track.t0 + (track.samples.length - 1) * (1000 / track.hz);
     // (A scene made from his records is local only: never inside the repo, where it could be committed.)
     if (inACheckout(out, path.join(__dirname, '..'))) throw new Error('--out is inside a git checkout: scenes live in the app\'s data');
@@ -194,17 +229,22 @@ function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7 }) {
         const lines = [JSON.stringify(L.readHeader({ id: readId, reader: { paper: true, noise: path.basename(noiseFile), model: modelId, seed }, session: path.basename(out), camera: { k: cam.k, name: cam.name, fps: cam.fps, w: cam.w, h: cam.h } }))];
         let read = 0, poses = 0, hands = 0;
         for (let i = 0; i < rows.length; i += 1) {
-            const x = rows[i], T = S.truthAt(track, x.e);
+            const x = rows[i], T = S.truthAt(track, x.e), seen = cam.bump && x.e >= cam.bump.atMs ? cam.bumpTo : cam;
             const o = {
                 n: x.n, at: r(times[i].session, 1000), page: r(times[i].session, 1000), camera: r(x.ts / 1000, 1000), wall: Math.round(origin + x.inHand), readMs: 0,
                 w: cam.w, h: cam.h, result: 'read', frame: null, state: null, gate: null, face: null, pose: null, hands: null, row: x.n, inHand: r(x.inHand, 1000),
             };
             if (T && T.pose && S.frontOf(T.pose)) {
-                const p = S.paperReading(cam, T, N);
+                const p = S.paperReading(seen, T, N);
                 o.pose = { img: p.pose.img.map((q) => q.map((v) => r(v, 1e6))), world: p.pose.world.map((q) => q.map((v) => r(v, 1e5))) };
                 o.hands = p.hands.map((h) => ({ img: h.img.map((q) => q.map((v) => r(v, 1e6))), world: h.world.map((q) => q.map((v) => r(v, 1e5))), label: h.label, score: h.score }));
                 poses += 1; hands += o.hands.length ? 1 : 0;
                 if (p.events.swapped || p.events.miss.length || p.events.misread.length) events.push(JSON.stringify({ k: cam.k, n: x.n, angle: r(p.angle, 10), ...p.events }));
+            }
+            if (wand) {
+                // (The dot's centre a quarter pixel off at random: a finder's own spread on a sharp dot.)
+                const q = S.project(seen, wandAt(target, x.e));
+                o.dot = q && q[0] >= 0 && q[0] < cam.w && q[1] >= 0 && q[1] < cam.h ? [r((q[0] + 0.25 * R.gauss()) / cam.w, 1e7), r((q[1] + 0.25 * R.gauss()) / cam.h, 1e7), 230] : null;
             }
             read += 1;
             lines.push(JSON.stringify(o));
@@ -213,7 +253,7 @@ function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7 }) {
         stats.push({ k: cam.k, name: cam.name, fps: cam.fps, frames: read, pose: poses, handsAny: hands });
     }
     const camOut = cams.map((c) => ({
-        k: c.k, name: c.name, fps: c.fps, offsetMs: c.offsetMs, jitterMs: c.jitterMs, phaseMs: c.phaseMs, tsBaseMs: c.tsBaseMs, w: c.w, h: c.h,
+        k: c.k, name: c.name, device: c.device, bump: c.bump || null, fps: c.fps, offsetMs: c.offsetMs, jitterMs: c.jitterMs, phaseMs: c.phaseMs, tsBaseMs: c.tsBaseMs, w: c.w, h: c.h,
         K: c.K, R: c.R, t: c.t, pos: c.pos, cv: 'camera x right, y down, z forward (OpenCV)', hfovDeg: c.hfovDeg, lookAt: target, yawDeg: c.yawDeg,
         pixels: 'pixel centres at whole numbers (OpenCV): MediaPipe\'s normalised x·w - 0.5; K.k1, k2 radial on the normalised point',
     }));
@@ -223,12 +263,13 @@ function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7 }) {
         cameras: camOut, pose: S.POSE_NAMES, hand: S.HAND_NAMES, sides: 'the person\'s own: pose 11 is the left shoulder, hands.l the left hand',
         timing: 'frame n of camera k is exposed at e = n·1000/fps + phaseMs (scene ms) and stamped inHand = e + offsetMs + jitter (0-jitterMs); camera ms = e + tsBaseMs; at = the reader\'s session time (captureReadLib sessionTimes)',
         noise: { file: path.basename(noiseFile), model: modelId, seed, from: model.from || null }, track, frames,
+        made: { loop, bump, layout, wand }, wand: wand ? { path: 'wandAt in tools/capture-scene.js: chest + (0.38 sin(2π·0.131 s), 0.3 sin(2π·0.207 s + 0.5), -0.28 + 0.2 sin(2π·0.173 s + 1)) m', target } : null,
     };
     fs.writeFileSync(path.join(out, 'truth.json'), JSON.stringify(truth), { mode: 0o600, flag: 'wx' });
     fs.writeFileSync(path.join(out, 'noise-events.jsonl.gz'), zlib.gzipSync(events.join('\n') + '\n'), { mode: 0o600, flag: 'wx' });
     fs.writeFileSync(path.join(out, 'session.json'), JSON.stringify({
         kind: 'lbcbot-capture-paper', v: 1, id: path.basename(out), front: 0, clock: { origin }, read: readId,
-        cameras: camOut.map((c) => ({ k: c.k, name: c.name, fps: c.fps, w: c.w, h: c.h, video: null, index: null })),
+        cameras: camOut.map((c) => ({ k: c.k, name: c.name, device: c.device, fps: c.fps, w: c.w, h: c.h, video: null, index: null })),
     }, null, 1), { mode: 0o600, flag: 'wx' });
     fs.writeFileSync(path.join(readDir, 'read.json'), JSON.stringify({ kind: 'lbcbot-capture-read-run', paper: true, reader: readId, cameras: stats }, null, 1), { mode: 0o600, flag: 'wx' });
     console.log(JSON.stringify({ out, read: readId, seconds: r(end / 1000, 10), cameras: stats, events: events.length }));
@@ -237,9 +278,16 @@ function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7 }) {
 if (require.main === module) {
     try {
         if (argv[0] === 'score') score(path.resolve(argv[1]), argv[2], opt('standin') && path.resolve(opt('standin')));
-        else if (argv[0] === 'paper') paper({ motionFile: path.resolve(opt('motion')), noiseFile: path.resolve(opt('noise')), out: path.resolve(opt('out')), nCams: Number(opt('cams', 4)), seed: Number(opt('seed', 7)) });
+        else if (argv[0] === 'paper') {
+            const b = opt('bump') && opt('bump').split(':').map(Number);
+            paper({
+                motionFile: path.resolve(opt('motion')), noiseFile: path.resolve(opt('noise')), out: path.resolve(opt('out')), nCams: Number(opt('cams', 4)), seed: Number(opt('seed', 7)),
+                loop: Number(opt('loop', 1)), layout: opt('layout'), wand: argv.includes('--wand'),
+                bump: b ? { k: b[0], atS: b[1], yawDeg: b[2], pitchDeg: b[3], dxCm: b[4], dyCm: b[5], dzCm: b[6] } : null,
+            });
+        }
         else { console.error('capture-scene: score <scene> <reader id> | paper --motion <file> --noise <file> --out <dir>'); process.exit(2); }
     } catch (e) { console.error(`capture-scene: ${e.message}`); process.exit(1); }
 }
 
-module.exports = { PAPER_CAMS, HIP, trackFromRecord, chestOf, paper, score };
+module.exports = { PAPER_CAMS, ADDED_CAM, looped, wandAt, bumped, HIP, trackFromRecord, chestOf, paper, score };

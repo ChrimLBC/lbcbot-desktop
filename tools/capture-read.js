@@ -15,7 +15,7 @@
  *     a v1 record of the front camera (vtuber-*.json.gz, what the VTuber page's "Save the last 2 minutes" writes, so the existing tools
  *     read it), and read.json (the run: frames, hits, speed and CPU a camera). The reader id names the tracker build and its settings, and
  *     a folder that's there already is never written into.
- *   node tools/capture-read.js --bitrate <out.json> (--src <session dir>:<k> | --y4m <file>) [--rates 5,10,20] [--seconds 20] [--delegate CPU|GPU] [--video] [--bitrate-mode constant] [--latency quality] [--touch]
+ *   node tools/capture-read.js --bitrate <out.json> (--src <session dir>:<k> | --y4m <file>) [--rates 5,10,20] [--seconds 20] [--delegate CPU|GPU] [--video] [--bitrate-mode constant] [--latency quality] [--touch] [--dot <dots.json>]
  *     the bitrate check (risk 5): the same frames read before encoding and after encoding at each rate (Mbps) with the capture window's
  *     encoder settings, the joints' distances (px) as p50 / p99 a rate. Each frame is read on its own (the tracker's pose and hand models in
  *     IMAGE mode), so the distances are the picture's; --video reads as the reader does, where any change to a frame also moves where the
@@ -286,11 +286,12 @@ async function bitrateCheck() {
     else return fail('--src or --y4m');
     const build = trackerBuild(DELEGATE);
     const meter = cpuMeter();
-    const r = await runWindow({ mode: 'bitrate', root: ROOT, build, src, rates, seconds, video: flag('video'), touch: flag('touch'), bitrateMode: opt('bitrate-mode') || null, latency: opt('latency') || null }, (m) => log(`  ${m.frames} frames`));
+    // (--dot: a made reel's known dot (tools/capture-calib.js dotreel), the wand's finder in place of the trackers.)
+    const r = await runWindow({ mode: 'bitrate', root: ROOT, build, src, rates, seconds, video: flag('video'), touch: flag('touch'), bitrateMode: opt('bitrate-mode') || null, latency: opt('latency') || null, dot: opt('dot') ? path.resolve(opt('dot')) : null }, (m) => log(`  ${m.frames} frames`));
     const cores = meter.stop();
     const doc = { kind: 'lbcbot-capture-bitrate', reader: build, src: { kind: src.kind, name: path.basename(src.file || src.dir) }, seconds, cores, ...r.result };
-    doc.encoder = { bitrateMode: opt('bitrate-mode') || 'variable', latency: opt('latency') || 'realtime' };
-    doc.pick = L.pickBitrate(doc.results);
+    doc.encoder = { bitrateMode: opt('bitrate-mode') || 'variable', latency: opt('latency') || 'quality' };
+    doc.pick = opt('dot') ? null : L.pickBitrate(doc.results);
     fs.writeFileSync(outFile, JSON.stringify(doc, null, 1));
     log(JSON.stringify(doc.results));
     log(`pick ${doc.pick}`);

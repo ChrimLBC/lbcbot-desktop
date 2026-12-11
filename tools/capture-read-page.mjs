@@ -196,7 +196,22 @@ async function bitrateCheck() {
     // picture also moves where the tracker looks next, so its numbers carry the tracker's own path as well; --video picks it.)
     const delegate = job.build.delegate;
     let joints, still = null, newLaneReader;
-    if (job.video) {
+    // (--dot: the wand's dot finder on made frames with a known dot, before and after the encoder, instead of the trackers.)
+    const dotTruth = job.dot ? JSON.parse(fs.readFileSync(job.dot, 'utf8')) : null;
+    if (dotTruth) {
+        const Cal = nodeRequire(path.join(ROOT, 'tools/captureCalib.js'));
+        const cv = new OffscreenCanvas(16, 16);
+        joints = (t, vf) => {
+            const W = vf.displayWidth, H = vf.displayHeight;
+            if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+            const c = cv.getContext('2d', { willReadFrequently: true });
+            c.drawImage(vf, 0, 0);
+            const d = c.getImageData(0, 0, W, H).data, lum = new Uint8Array(W * H);
+            for (let i = 0, q = 0; q < lum.length; i += 4, q += 1) lum[q] = (77 * d[i] + 150 * d[i + 1] + 29 * d[i + 2]) >> 8;
+            return Cal.findDot(lum, W, H);
+        };
+        newLaneReader = async () => null;
+    } else if (job.video) {
         const { readingOf } = await import(new URL('../src/renderer/vtuberReading.js', location.href).href);
         joints = (t, vf) => {
             let f = null;
@@ -246,7 +261,7 @@ async function bitrateCheck() {
             w = vf.displayWidth; h = vf.displayHeight;
             for (const lane of lanes) {
                 // (The capture window's settings (renderer/vtuberCapture.js configure), at this lane's rate.)
-                const base = { codec: Q.codecFor(w, h, job.src.fps || 30), width: w, height: h, bitrate: lane.bitrate, framerate: job.src.fps || 30, latencyMode: job.latency || 'realtime', avc: { format: 'annexb' }, ...(job.bitrateMode ? { bitrateMode: job.bitrateMode } : {}) };
+                const base = { codec: Q.codecFor(w, h, job.src.fps || 30), width: w, height: h, bitrate: lane.bitrate, framerate: job.src.fps || 30, latencyMode: job.latency || 'quality', avc: { format: 'annexb' }, ...(job.bitrateMode ? { bitrateMode: job.bitrateMode } : {}) };
                 // (job.src.fps: the session's camera rate, or the y4m header's, which main reads.)
                 let conf = { ...base, hardwareAcceleration: 'prefer-hardware' };
                 if (!(await VideoEncoder.isConfigSupported(conf)).supported) conf = { ...base, hardwareAcceleration: 'no-preference' };
@@ -275,6 +290,27 @@ async function bitrateCheck() {
         for (let spin = 0; lanes.some((l) => l.enc.encodeQueueSize > 2 || l.dec.decodeQueueSize > 2) && spin < 2000; spin += 1) await new Promise((r) => setTimeout(r, 2));
     });
     for (const lane of lanes) { await lane.enc.flush(); if (lane.dec.state === 'configured') await lane.dec.flush(); }
+    const r2 = (x) => (x == null ? null : Math.round(x * 1000) / 1000);
+    if (dotTruth) {
+        // (Each frame's dot against where it was drawn: before the encoder (the finder's own error) and after it at each rate.)
+        const at = (ts) => dotTruth.dots[Math.round((ts * fps) / 1e6)];
+        const err = (a, ts) => { const t = at(ts); return a && t ? Math.hypot(a.x - t[0], a.y - t[1]) : null; };
+        const pc = (l) => ({ n: l.length, p50: r2(L.quantile(l, 0.5)), p99: r2(L.quantile(l, 0.99)), max: r2(l.length ? Math.max(...l) : null) });
+        const beforeErr = [...before].map(([ts, a]) => err(a, ts)).filter((x) => x != null);
+        const results = lanes.map((lane) => {
+            const e = [], vsBefore = [];
+            let missing = 0;
+            for (const [ts, a] of before) {
+                const b = lane.got.get(ts), x = err(b, ts);
+                if (x == null) { missing += 1; continue; }
+                e.push(x);
+                if (a) vsBefore.push(Math.hypot(a.x - b.x, a.y - b.y));
+            }
+            return { bitrate: lane.bitrate, frames, missing, afterVsTruth: pc(e), afterVsBefore: pc(vsBefore), mbps: Math.round(((lane.bytes * 8) / (frames / fps)) / 1e4) / 100, hw: lane.conf && lane.conf.hardwareAcceleration, codec: lane.conf && lane.conf.codec, error: lane.error ? String(lane.error.message || lane.error) : null };
+        });
+        send({ type: 'done', result: { w, h, fps, mode: 'dot', before: pc(beforeErr), results } });
+        return;
+    }
     const results = lanes.map((lane) => {
         const d = [];
         let compared = 0, missing = 0;
@@ -284,7 +320,6 @@ async function bitrateCheck() {
             compared += 1;
             L.jointDistances(a, b, d);
         }
-        const r2 = (x) => (x == null ? null : Math.round(x * 1000) / 1000);
         return {
             bitrate: lane.bitrate, frames, compared, missing, joints: d.length, p50: r2(L.quantile(d, 0.5)), p90: r2(L.quantile(d, 0.9)), p99: r2(L.quantile(d, 0.99)),
             max: r2(d.length ? Math.max(...d) : null), mbps: Math.round(((lane.bytes * 8) / (frames / fps)) / 1e4) / 100, hw: lane.conf && lane.conf.hardwareAcceleration,
