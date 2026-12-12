@@ -36,7 +36,7 @@ test('a camera file only for a camera number in range', async () => {
 
 test('start options: only cameras by device id, 30 or 60 fps, a bitrate in range; stand-ins only in a check', () => {
     const ok = C.cleanStart({ cameras: [{ deviceId: 'a', fps: 60, path: '/etc/passwd' }, { deviceId: 'b' }] });
-    assert.deepEqual(ok, { cameras: [{ k: 0, deviceId: 'a', fps: 60 }, { k: 1, deviceId: 'b' }], bitrate: C.BITRATE.default, front: null, pageOrigin: null, pageClock: null });
+    assert.deepEqual(ok, { cameras: [{ k: 0, deviceId: 'a', fps: 60 }, { k: 1, deviceId: 'b' }], bitrate: C.BITRATE.default, front: null, pageOrigin: null, pageClock: null, mode: 'moves' });
     const no = (o, why, allowStandins = false) => assert.ok(C.cleanStart(o, { allowStandins }).why, why);
     no(null, 'nothing');
     no({ cameras: [] }, 'no camera');
@@ -71,7 +71,7 @@ test("a row from the capture window: checked, its chunk's bytes taken, everythin
     no({ ...rowOf(0), ts: 2 ** 60, data }, 'ts past a safe integer');
     no({ ...rowOf(0), capture: 'now', data }, 'capture time not a number');
     no({ ...rowOf(0), w: 20000, data }, 'width past 16384');
-    no({ ...rowOf(0), dropped: 5, data }, 'an unknown drop code');
+    no({ ...rowOf(0), dropped: 7, data }, 'an unknown drop code');
     no(rowOf(0), 'a kept row without bytes');
     no({ ...rowOf(0), data: new ArrayBuffer(0) }, 'a kept row with no bytes');
     no({ ...rowOf(0), data: 'AAAA' }, 'bytes as a string');

@@ -17,6 +17,8 @@ const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
 const { RECORD_DIR } = require('./vtuberRecord');
 const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage } = require('./vtuberCapture');
+const { CaptureReport } = require('./vtuberCaptureReport');
+const { readNvencSessions, nvencBudget, NVENC_LIMIT, localObsStats } = require('./vtuberCaptureGiveWay');
 const { MOVES, MOVES_ID } = require('./vtuberCaptureMoves');
 const {
     DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview, guestMayLoad, otherMayUse,
@@ -90,12 +92,12 @@ app.on('session-created', (s) => {
 
 let mainWindow = null;
 /** Whether the Dock shows REC (a capture session running). */
-let captureBadge = false;
+let captureBadge = false, captureAwake = false;
 let lbcbot = null;
 /** The VTuber page's main half (vtuber.js): its frames to OBS, its hotkeys, its saved settings. */
 let vtuber = null;
 /** VTuber capture's recording engine (vtuberCapture.js): one session at a time, in its own hidden window. CAP-2's card drives it from main. */
-let capture = null, quitAfterCapture = false;
+let capture = null, captureReport = null, quitAfterCapture = false;
 /** The app window's own page, the one place the Capture card's calls are taken from. */
 const MAIN_PAGE = path.join(__dirname, '..', 'renderer', 'index.html');
 /** The record the VTuber page saved last (its "Show it" opens the folder there). */
@@ -2041,6 +2043,10 @@ app.whenReady().then(async () => {
     applySessionUserAgent();
     // Same timing requirement, same reason: a handler set after a WebContents exists does not govern it.
     applyPermissionPolicy();
+    const budgetOf = async () => {
+        const n = await readNvencSessions();
+        return n === null ? null : { inUse: n, limit: NVENC_LIMIT, budget: nvencBudget(n) };
+    };
     capture = new VtuberCapture({
         root: path.join(app.getPath('userData'), CAPTURE_DIR),
         app: { name: 'LBCBot', version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, arch: process.arch, electron: process.versions.electron, chrome: process.versions.chrome },
@@ -2056,9 +2062,26 @@ app.whenReady().then(async () => {
             // (The Dock says REC while a session runs, whatever pane or window is in front.)
             const rec = !!(status && status.running);
             if (rec !== captureBadge && process.platform === 'darwin' && app.dock) { captureBadge = rec; app.dock.setBadge(rec ? 'REC' : ''); }
+            // (CAP-R: while a session runs the page keeps its pace minimised or covered: its tracker's readings are the live track, and
+            // stream mode records behind the game. Throttled again when it stops.)
+            if (rec !== captureAwake && mainWindow && !mainWindow.isDestroyed()) { captureAwake = rec; mainWindow.webContents.setBackgroundThrottling(!rec); }
         },
         onThumb: (k, data) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtuber-capture-thumb', k, new Uint8Array(data)); },
+        // (CAP-R: NVIDIA's encoder sessions in use (Windows; null elsewhere, or with no NVIDIA card: nothing refused), and OBS's counters
+        // for the give-way, from an OBS the app is connected to on this computer, the one whose stream the recording could hurt.)
+        encoders: budgetOf,
+        obsStats: () => localObsStats(obs.list, obs.bridges),
+        onFinished: ({ id, dir }) => { captureReport.run({ id, dir }); },
     });
+    // The quick report after each session (CAP-R), in its own hidden window; its lines go to the card with the session's last status.
+    captureReport = new CaptureReport({
+        BrowserWindow, MessageChannelMain, log,
+        html: path.join(__dirname, '..', 'renderer', 'vtuberCaptureReport.html'),
+        preload: path.join(__dirname, '..', 'preload', 'vtuberCapture.js'),
+        onDone: (id, report) => { capture.setReport(id, report || { lines: [], failed: true }); },
+    });
+    // (A session the app never stopped, a crash or a power cut, closed now so it reads and moves like any other.)
+    capture.recoverCrashed().catch((e) => log(`Capture: recovery: ${e.message}`));
     // The stand-ins a check run's card offers (none otherwise).
     capture.offered = [];
     // The VTuber page's readings go on into a running session's live record (vtuber.js keeps them for its own 2 minutes as well).
@@ -2069,6 +2092,44 @@ app.whenReady().then(async () => {
             mark: (move, at, by) => capture.mark(move, at, by),
             start: (o) => capture.start(o), stop: () => capture.stop(), status: () => capture.status(),
             setFree: (n) => { capture.testFree = n; },
+            giveWayOff: (on) => { capture.giveWayOff = on === true; },
+            // (The encoder sessions' check: the budget's reading off (null: no budget) or back on (main's own), to see the driver refuse.)
+            budgetOff: (off) => { capture.deps.encoders = off === true ? null : budgetOf; },
+            report: (dir, out) => captureReport.run({ id: 'check', dir, out }),
+            recover: () => capture.recoverCrashed(),
+            // (The give-way's check: an OBS on this Mac, its password from the check's environment, never stored or logged; the counters
+            // read the way the app reads a connected one.)
+            obsDirect: async (url) => {
+                const bridge = new ObsBridge({ settings: () => ({ obsUrl: url }), password: () => process.env.LBCBOT_TEST_OBS_PASSWORD || null, name: () => 'check', onLog: () => {} });
+                await bridge.connect();
+                if (!bridge.connected) return { ok: false, state: bridge.state };
+                const conn = { id: 'check', url, local: true };
+                capture.deps.obsStats = () => localObsStats([conn], new Map([['check', bridge]]));
+                capture.testObs = bridge;
+                return { ok: true };
+            },
+            // (The card's eased-off state for its pictures: an OBS that skips a few frames every look, or none again.)
+            obsSkipping: (on) => {
+                let n = 0;
+                capture.deps.obsStats = on === true ? async () => { n += 3; return { renderSkippedFrames: n, outputSkippedFrames: 0, renderTotalFrames: n * 20, outputTotalFrames: n * 20, averageFrameRenderTime: 4, activeFps: 60 }; } : null;
+            },
+            obsCall: (type, data) => (capture.testObs ? capture.testObs.obs.call(type, data || undefined).catch((e) => ({ error: String(e.message || e) })) : null),
+            obsClose: async () => { if (capture.testObs) await capture.testObs.disconnect().catch(() => {}); capture.testObs = null; },
+            windowState: (state) => {
+                // (Shown out of the way (see-through, no clicks, never focused), minimised, or hidden: stream mode's check.)
+                if (!mainWindow || mainWindow.isDestroyed()) return null;
+                if (state === 'shown') { mainWindow.setOpacity(0); mainWindow.setIgnoreMouseEvents(true); mainWindow.setFocusable(false); mainWindow.showInactive(); }
+                else if (state === 'minimised') mainWindow.minimize();
+                else if (state === 'hidden') mainWindow.hide();
+                // (Minimising animates: answered once it has, or after 5 s.)
+                const now = () => ({ visible: mainWindow.isVisible(), minimised: mainWindow.isMinimized(), throttled: mainWindow.webContents.getBackgroundThrottling() });
+                if (state !== 'minimised' || mainWindow.isMinimized()) return now();
+                return new Promise((resolve) => {
+                    const t = setTimeout(() => resolve(now()), 5000);
+                    mainWindow.once('minimize', () => { clearTimeout(t); resolve(now()); });
+                });
+            },
+            windowNow: () => (mainWindow && !mainWindow.isDestroyed() ? { visible: mainWindow.isVisible(), minimised: mainWindow.isMinimized(), throttled: mainWindow.webContents.getBackgroundThrottling() } : null),
             pid: () => (capture.s && capture.s.win && !capture.s.win.isDestroyed() ? capture.s.win.webContents.getOSProcessId() : null),
         };
     }

@@ -500,6 +500,7 @@
                 </div>
                 <div class="vt-cap__cams" id="vt-cap-cams"></div>
                 <p class="vt-cap__none" id="vt-cap-none" hidden>No camera found. Plug one in and it shows here.</p>
+                <p class="hint vt-cap__hint" id="vt-cap-hint" hidden></p>
                 <div class="vt-cap__prompt" id="vt-cap-prompt" hidden>
                     <div class="vt-cap__now"><span class="vt-cap__n" id="vt-cap-n"></span><span class="vt-cap__move" id="vt-cap-move"></span></div>
                     <div class="vt-cap__next" id="vt-cap-next"></div>
@@ -507,12 +508,14 @@
                 </div>
                 <div class="row vt-cap__bar">
                     <button type="button" class="icon-btn vt-cap__rec" id="vt-cap-rec" title="Record" aria-label="Record"><svg class="vt-cap__rec-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="12" cy="12" r="7"/></svg><svg class="vt-cap__stop-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg></button>
+                    <button type="button" class="icon-btn vt-cap__stream" id="vt-cap-stream" title="Record while you stream" aria-label="Record while you stream"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/></svg></button>
                     <span class="vt-cap__time" id="vt-cap-time" hidden>0:00</span>
                     <button type="button" class="icon-btn vt-cap__step" id="vt-cap-back" title="Back a move (←)" aria-label="Back a move" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg></button>
                     <button type="button" class="icon-btn vt-cap__step" id="vt-cap-pause" title="Pause the moves (Space)" aria-label="Pause the moves" aria-pressed="false" hidden><svg class="vt-cap__pause-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg><svg class="vt-cap__play-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg></button>
                     <button type="button" class="icon-btn vt-cap__step" id="vt-cap-next-btn" title="Next move (→)" aria-label="Next move" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg></button>
                     <span class="vt-cap__msg" id="vt-cap-msg" role="status"></span>
                 </div>
+                <ul class="vt-cap__report" id="vt-cap-report" hidden></ul>
             </section>
 
             <!-- The moods: a click or its shortcut puts one on, again takes it off, another switches. A shortcut is clicked to change

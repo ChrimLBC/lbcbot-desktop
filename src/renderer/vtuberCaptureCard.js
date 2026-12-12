@@ -8,6 +8,10 @@
  * this page's own small streams, shown only while the page is on screen; Record lets them go first, so the capture window opens each camera
  * at its full size, and while it records the previews are the recorded frames themselves (main passes on a small JPEG twice a second).
  * The live tracker starts (again) after the cameras opened, on the Front camera, so its readings go into the session's live record.
+ *
+ * <p>CAP-R: a second button records while he streams (stream mode: no prompter, the window may be minimised; one click on, Stop off,
+ * never on by itself). A hint says which camera is OBS's and how to share it (OBS's Virtual Camera, set to that one webcam). After each
+ * session the quick report's lines (main/vtuberCaptureReport.js) show under the bar until the next Record.
  */
 
 const api = window.lbcbot.vtuber.capture;
@@ -20,13 +24,16 @@ const card = {
     on: false, running: false, starting: false, picked: false, ending: false,
     /** { key, kind 'device' | 'standin', id, i, name, include, k (its number in the session, or null), stream, opening, why, el } */
     cams: [], front: null, picks: new Map(),
-    moves: [], disk: null, status: null, msg: '', bad: false,
+    moves: [], disk: null, status: null, msg: '', bad: false, mode: 'moves', reportId: null, report: null,
     p: { i: -1, paused: false, done: false, due: 0, len: 1 }, t0: 0, timer: null,
     /** The tracker as this session found it: { started, wasOn, starting, held (the last session's wasOn, while it still had the tracker) }, one per session (a late start of the last never touches the next's). */
     tk: null,
 };
 /** How long Record waits on a preview still opening (a camera prompt left open, a hung camera) before it goes on without it. */
 const OPEN_WAIT_MS = 2000;
+/** OBS's own camera, as each system lists it. */
+const OBS_CAM = /OBS Virtual Camera|OBS-Camera/i;
+const BUSY = 'Another app is using this camera.';
 let tracker = null;
 
 /** `t`: the VTuber page's tracker: { on(), start(cameraId|null), stop(), onScreen() }. */
@@ -81,11 +88,11 @@ function build() {
     for (const c of card.cams) {
         const tile = document.createElement('div');
         tile.className = 'vt-cap__cam';
-        tile.innerHTML = '<div class="vt-cap__pic"><video muted playsinline></video><canvas width="160" height="90"></canvas><span class="vt-cap__rate" hidden></span><p class="vt-cap__why" hidden></p></div>'
+        tile.innerHTML = '<div class="vt-cap__pic"><video muted playsinline></video><canvas width="160" height="90"></canvas><span class="vt-cap__tag" hidden>OBS</span><span class="vt-cap__rate" hidden></span><p class="vt-cap__why" hidden></p></div>'
             + '<div class="vt-cap__row"><label class="vt-cap__inc"><input type="checkbox" /><span></span></label>'
             + '<label class="vt-cap__front" title="Front: the camera your avatar reads"><input type="radio" name="vt-cap-front" />Front</label></div>';
         const el = {
-            tile, video: tile.querySelector('video'), canvas: tile.querySelector('canvas'), rate: tile.querySelector('.vt-cap__rate'),
+            tile, video: tile.querySelector('video'), canvas: tile.querySelector('canvas'), rate: tile.querySelector('.vt-cap__rate'), tag: tile.querySelector('.vt-cap__tag'),
             why: tile.querySelector('.vt-cap__why'), inc: tile.querySelector('.vt-cap__inc input'), name: tile.querySelector('.vt-cap__inc span'),
             frontBox: tile.querySelector('.vt-cap__front'), front: tile.querySelector('.vt-cap__front input'),
         };
@@ -136,7 +143,7 @@ async function openPreview(c) {
     // (A session that has taken its picks owns the cameras: a late failure (its camera held by the capture window) changes nothing.)
     if (!stream && (card.picked || card.running)) return;
     if (!stream) {
-        c.why = failed.name === 'NotReadableError' || failed.name === 'AbortError' ? 'Another app is using this camera.' : "This camera won't open.";
+        c.why = failed.name === 'NotReadableError' || failed.name === 'AbortError' ? BUSY : "This camera won't open.";
         // (A camera that won't open is left out, unless it was picked by hand: a Record would only get a session without it.)
         if (!card.picks.has(c.key)) {
             c.include = false;
@@ -162,8 +169,11 @@ function closePreview(c) {
 
 /* ---- Record and Stop ----------------------------------------------------------------------------------------------------------------- */
 
-async function record() {
+/** `mode`: 'moves' (the prompter's list) or 'stream' (quiet, while he streams). */
+async function record(mode = 'moves') {
     if (!included().length || card.running || card.starting) return;
+    card.mode = mode === 'stream' ? 'stream' : 'moves';
+    card.reportId = null; card.report = null;
     if (card.disk && card.disk.canStart === false) return;
     card.starting = true;
     card.msg = 'Opening the cameras…'; card.bad = false;
@@ -187,7 +197,7 @@ async function record() {
     const front = picks.findIndex((c) => c.key === card.front);
     const r = await api.start({
         cameras: picks.map((c) => (c.kind === 'device' ? { deviceId: c.id } : { standin: c.i })),
-        front: front >= 0 ? front : null, pageOrigin: performance.timeOrigin, pageNow: sessionNow(),
+        front: front >= 0 ? front : null, pageOrigin: performance.timeOrigin, pageNow: sessionNow(), mode: card.mode,
     }).catch((e) => ({ ok: false, why: String((e && e.message) || e) }));
     card.starting = false; card.picked = false;
     if (!r || !r.ok) {
@@ -218,7 +228,8 @@ async function record() {
         if (!tracker.on()) { card.msg = "The face reader didn't start: only the video is recorded."; card.bad = true; }
     }
     if (!card.running) return;
-    goTo(0, 'button');
+    // (Stream mode: no prompter, only the clock.)
+    if (card.mode !== 'stream') goTo(0, 'button');
     clearInterval(card.timer);
     card.timer = setInterval(tick, TICK_MS);
 }
@@ -257,6 +268,9 @@ function ended(r, byItself) {
     const n = r && Array.isArray(r.cameras) ? r.cameras.length : 0;
     card.msg = byItself && r && r.why ? `Stopped: ${r.why}. Saved ${clock(secs)}.` : `Saved ${clock(secs)} from ${n} camera${n === 1 ? '' : 's'}.`;
     card.bad = !!(byItself && r && r.why && r.why !== 'stopped');
+    // (The quick report follows in a few seconds, for a session that kept frames.)
+    card.reportId = r && r.id && Array.isArray(r.cameras) && r.cameras.some((c) => c.kept > 0) ? r.id : null;
+    card.report = r && r.report ? r.report : null;
     if (card.tk && !card.tk.starting) putTrackerBack(card.tk);
     // (A stand-in's tile back to its picture: the last thumb drawn over it was the session's.)
     card.cams.forEach((c) => { if (c.kind === 'device') c.why = ''; else if (c.el) standinPicture(c); });
@@ -373,20 +387,33 @@ function paint() {
         el.canvas.hidden = !el.video.hidden;
         if (sc && sc.state === 'on') {
             const dropped = Object.values(sc.dropped || {}).reduce((a, x) => a + x, 0);
-            el.rate.textContent = `${sc.fps} fps · ${dropped} dropped`;
+            const eased = st.level > 0 ? ' · eased off' : st.mode === 'stream' && sc.still ? ' · still' : '';
+            el.rate.textContent = `${sc.fps} fps · ${dropped} dropped${eased}`;
             el.rate.classList.toggle('is-bad', dropped > 0);
             el.rate.hidden = false;
         } else el.rate.hidden = true;
         const why = sc && sc.state !== 'on' && sc.state !== 'opening' ? `Won't record: ${sc.why || sc.state}` : c.why;
         el.why.textContent = why;
         el.why.hidden = !why;
+        el.tag.hidden = !OBS_CAM.test(c.name);
     }
+    // OBS's camera: which it is, and how to share his webcam with it (before Record only).
+    const hint = $('vt-cap-hint');
+    const obsCam = card.cams.some((c) => OBS_CAM.test(c.name)), taken = card.cams.some((c) => c.why === BUSY);
+    hint.textContent = obsCam
+        ? 'OBS Virtual Camera is your stream’s picture. Set it to your webcam alone: in OBS, Virtual Camera ⚙ → Output type: Source → your webcam.'
+        : taken ? 'Is OBS using that camera? In OBS, Virtual Camera ⚙ → Output type: Source → that webcam, then Start Virtual Camera and pick OBS Virtual Camera here.' : '';
+    hint.hidden = taken || obsCam ? card.running || card.starting : true;
     // The bar: Record (or Stop), the time and the prompter's buttons.
     const rec = $('vt-cap-rec');
     rec.classList.toggle('is-running', card.running);
     rec.title = card.running ? 'Stop' : 'Record';
     rec.setAttribute('aria-label', rec.title);
     rec.disabled = card.starting || card.ending || (!card.running && (!included().length || low));
+    // Stream mode: its own button to start; Stop is the one Stop.
+    const sb = $('vt-cap-stream');
+    sb.hidden = card.running || card.starting;
+    sb.disabled = rec.disabled;
     $('vt-cap-time').hidden = !card.running;
     ['vt-cap-back', 'vt-cap-pause', 'vt-cap-next-btn'].forEach((id) => { $(id).hidden = !card.running; });
     $('vt-cap-pause').setAttribute('aria-pressed', String(card.p.paused));
@@ -405,16 +432,34 @@ function paint() {
     }
     const msg = $('vt-cap-msg');
     let text = card.msg, bad = card.bad;
+    let warn = false;
     if (!card.running && !card.starting && low) { text = 'Not enough room on the disk for an hour.'; bad = true; } else if (!card.running && !card.starting && !included().length && card.cams.length) text = 'Pick a camera.';
+    else if (card.running && !text && st && st.level > 0) { text = 'Easing off so OBS stays smooth.'; warn = true; } else if (card.running && !text && card.mode === 'stream') text = 'Stream mode: recording quietly.';
     msg.textContent = text;
     msg.classList.toggle('is-bad', !!bad);
+    msg.classList.toggle('is-warn', warn && !bad);
+    // The quick report, under the bar until the next Record.
+    const rep = $('vt-cap-report');
+    const lines = card.report && Array.isArray(card.report.lines) ? card.report.lines : null;
+    rep.textContent = '';
+    if (!card.running && !card.starting && (lines || card.reportId)) {
+        const items = lines ? (lines.length ? lines : [{ ok: false, text: "Couldn't check the recording." }]) : [{ ok: true, text: 'Checking what each camera saw…' }];
+        for (const l of items) {
+            const li = document.createElement('li');
+            li.textContent = String(l.text || '');
+            if (!l.ok) li.className = 'is-warn';
+            rep.appendChild(li);
+        }
+        rep.hidden = false;
+    } else rep.hidden = true;
     paintClock();
 }
 
 /* ---- Wiring --------------------------------------------------------------------------------------------------------------------------- */
 
 function wire() {
-    $('vt-cap-rec').addEventListener('click', () => (card.running ? stopRec() : record()));
+    $('vt-cap-rec').addEventListener('click', () => (card.running ? stopRec() : record('moves')));
+    $('vt-cap-stream').addEventListener('click', () => { if (!card.running) record('stream'); });
     $('vt-cap-back').addEventListener('click', back);
     $('vt-cap-pause').addEventListener('click', pause);
     $('vt-cap-next-btn').addEventListener('click', () => next('button'));
@@ -433,6 +478,7 @@ function wire() {
     api.onStatus((st) => {
         if (!st) return;
         card.status = st;
+        if (!st.running && st.report && st.id === card.reportId) card.report = st.report;
         if (!st.running && card.running && !card.ending) ended(st, true);
         else paint();
     });
@@ -453,5 +499,6 @@ function wire() {
 /** For the card's checks (tools/vtuber-capture-card-check.js): what it holds, in numbers. */
 window.captureCardState = () => ({
     on: card.on, running: card.running, starting: card.starting, msg: card.msg, front: card.front, move: card.p.i, paused: card.p.paused, done: card.p.done,
+    mode: card.mode, report: card.report, hint: $('vt-cap-hint').hidden ? '' : $('vt-cap-hint').textContent,
     cams: card.cams.map((c) => ({ key: c.key, kind: c.kind, name: c.name, include: c.include, k: c.k, why: c.why, preview: !!c.stream })),
 });

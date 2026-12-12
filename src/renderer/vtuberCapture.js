@@ -1,6 +1,6 @@
 'use strict';
 
-/* global vtuberCaptureQueue */
+/* global vtuberCaptureQueue, vtuberCaptureGate */
 
 /**
  * The capture window (HANDOFF-vtuber-capture CAP-1, capture-plan.md §2.1): a hidden page main opens for one recording session. It opens
@@ -14,12 +14,22 @@
  * <p>Times: `inHand` is the session clock (performance.timeOrigin + now(), the same in every window of the app: 0.02 ms apart in CAP-1's
  * probe) when the frame was in hand; `ts` is the camera's own (VideoFrame.timestamp, µs); `capture` is null, as Chromium's VideoFrame
  * carries no capture time here (metadata() is empty: CAP-1's probe).
+ *
+ * <p>Beside the stream (CAP-R): main can ask for fewer frames (`level`: every frame, every 2nd, every 4th or none, each left-out frame a
+ * row marked "gave way"), and this page tells main four times a second how far behind its encoders are (`load`), the early sign that the
+ * PC's video encoder or GPU is full. Each camera's motion gate (vtuberCaptureGate.js) marks its still stretches, and in stream mode keeps
+ * one frame a second of them.
  */
 
 const Q = vtuberCaptureQueue;
+const G = vtuberCaptureGate;
 const sessionNow = () => performance.timeOrigin + performance.now();
-let port = null, cfg = null, stopping = false;
+let port = null, cfg = null, stopping = false, keepEvery = 1, loadTimer = null;
 const cams = [];
+const LOAD_EVERY_MS = 250;
+/** While a camera is still (gate on), a keyframe this many times less often: still frames are kept once a second, each would be one. */
+const STILL_KEY_TIMES = 10;
+const NO_ENCODER = 'no free hardware video encoder (OBS may be using them all)';
 
 // (Each chunk's bytes go as a copy: a transfer list on a message to main's MessagePortMain hangs main in Electron 45 (CAP-1's probe).)
 const send = (m) => { if (port) port.postMessage(m); };
@@ -36,9 +46,22 @@ async function onMain(m) {
     if (!m || typeof m !== 'object') return;
     if (m.type === 'start' && !cfg && !stopping) {
         cfg = m;
+        // (The give-way's level at the start: stream mode beside OBS starts low.)
+        if ([0, 1, 2, 4].includes(m.every)) keepEvery = m.every;
         send({ type: 'hello', origin: performance.timeOrigin, now: performance.timeOrigin + performance.now() });
-        await Promise.all(m.cameras.map(openCam));
+        loadTimer = setInterval(loadReport, LOAD_EVERY_MS);
+        // (Stream mode beside OBS: one camera's encoder starting at a time, so their start-ups never land on OBS's together.)
+        if (m.openGapMs > 0) {
+            for (const c of m.cameras) {
+                if (stopping) break;
+                await openCam(c);
+                await new Promise((r) => setTimeout(r, Math.min(5000, m.openGapMs)));
+            }
+        } else await Promise.all(m.cameras.map(openCam));
         send({ type: 'ready' });
+    } else if (m.type === 'level') {
+        // (Main's give-way: every frame (1), every 2nd, every 4th, or none (0).)
+        if ([0, 1, 2, 4].includes(m.every)) keepEvery = m.every;
     } else if (m.type === 'stop') {
         await stopAll();
     } else if (m.type === 'drop') {
@@ -51,7 +74,8 @@ async function onMain(m) {
 /* ---- A camera ----------------------------------------------------------------------------------------------------------------------- */
 
 async function openCam(c) {
-    const cam = { k: c.k, n: 0, track: null, encoder: null, reader: null, standin: null, lastKey: null, forceKey: true, cfgW: 0, cfgH: 0, fps: 30, hw: '', codec: '', dead: false };
+    const cam = { k: c.k, n: 0, track: null, encoder: null, reader: null, standin: null, lastKey: null, forceKey: true, cfgW: 0, cfgH: 0, fps: 30, hw: '', codec: '', dead: false, encAt: new Map(), encMax: 0 };
+    cam.gate = G.makeGate({ on: cfg.gate === true });
     cam.q = Q.makeCamQueue({ cap: cfg.cap, emit: (row, data) => send({ type: 'row', ...row, data }) });
     cams.push(cam);
     try {
@@ -101,17 +125,28 @@ async function configure(cam, w, h) {
     const base = { codec: Q.codecFor(w, h, cam.fps), width: w, height: h, bitrate: cfg.bitrate, framerate: cam.fps, latencyMode: 'quality', avc: { format: 'annexb' } };
     let conf = { ...base, hardwareAcceleration: 'prefer-hardware' };
     if (!(await VideoEncoder.isConfigSupported(conf)).supported) {
+        // (Software encoding only where main allows it (moves mode, a PC with no hardware encoder at all): never beside a stream, whose
+        // CPU it would take. 'prefer-hardware' itself never falls back to software.)
+        if (!cfg.software) throw new Error(NO_ENCODER);
         conf = { ...base, hardwareAcceleration: 'no-preference' };
         if (!(await VideoEncoder.isConfigSupported(conf)).supported) throw new Error(`H.264 High isn't supported at ${w}x${h}`);
     }
+    let warmErr = null;
     cam.encoder = new VideoEncoder({
         output: (chunk) => {
             if (cam.warming) return;
             const data = new ArrayBuffer(chunk.byteLength);
             chunk.copyTo(data);
-            cam.q.chunk(chunk.timestamp, chunk.type === 'key', data);
+            const ts = chunk.timestamp, at = cam.encAt.get(ts);
+            if (at !== undefined) {
+                // (This frame's time in the encoder; frames offered before it that never came out leave the count too.)
+                for (const t of cam.encAt.keys()) { cam.encAt.delete(t); if (t === ts) break; }
+                cam.encMax = Math.max(cam.encMax, performance.now() - at);
+            }
+            cam.q.chunk(ts, chunk.type === 'key', data);
         },
-        error: (e) => endCam(cam, `encoder: ${say(e)}`),
+        // (An encoder refused at its start (every session in use, on NVIDIA's cards with OBS's): this camera fails with that why.)
+        error: (e) => { if (cam.warming) { warmErr = warmErr || e; return; } endCam(cam, `encoder: ${say(e)}`); },
     });
     cam.encoder.configure(conf);
     Object.assign(cam, { conf, codec: conf.codec, hw: conf.hardwareAcceleration, cfgW: w, cfgH: h, forceKey: true });
@@ -120,7 +155,12 @@ async function configure(cam, w, h) {
     blank.getContext('2d').fillRect(0, 0, w, h);
     const warm = new VideoFrame(blank, { timestamp: -1 });
     cam.warming = true;
-    try { cam.encoder.encode(warm, { keyFrame: true }); await cam.encoder.flush(); } finally { warm.close(); cam.warming = false; }
+    try { cam.encoder.encode(warm, { keyFrame: true }); await cam.encoder.flush(); } catch (e) { warmErr = warmErr || e; } finally { warm.close(); cam.warming = false; }
+    if (warmErr || cam.encoder.state !== 'configured') {
+        try { if (cam.encoder.state !== 'closed') cam.encoder.close(); } catch { /* closed */ }
+        const why = say(warmErr || 'closed');
+        throw new Error(conf.hardwareAcceleration === 'prefer-hardware' ? `${NO_ENCODER} (${why})` : `encoder: ${why}`);
+    }
 }
 
 /** The camera's frames, as they come: each one encoded, or dropped and counted when the encoder already holds `cfg.cap`. Never waits. */
@@ -135,6 +175,11 @@ async function pump(cam) {
         cam.n += 1;
         if (cam.standin) cam.standin.inHand(meta.ts, meta.inHand);
         if (stopping || cam.dead || !cam.encoder || cam.encoder.state !== 'configured') { f.close(); cam.q.drop(meta, Q.DROP.stop); continue; }
+        // (The preview and the gate's look come from every frame, kept or not.)
+        thumb(cam, f);
+        look(cam, f, meta.inHand);
+        if (!keepEvery || meta.n % keepEvery !== 0) { f.close(); cam.q.drop(meta, Q.DROP.gaveWay); continue; }
+        if (!cam.gate.keep(meta.inHand)) { f.close(); cam.q.drop(meta, Q.DROP.still); continue; }
         if (!cam.q.offer(meta)) { f.close(); continue; }
         // (A camera that changes its size mid-session: the encoder follows, from a keyframe.)
         if (meta.w !== cam.cfgW || meta.h !== cam.cfgH) {
@@ -142,10 +187,11 @@ async function pump(cam) {
             cam.encoder.configure(conf);
             Object.assign(cam, { conf, codec: conf.codec, cfgW: meta.w, cfgH: meta.h, forceKey: true });
         }
-        thumb(cam, f);
-        const key = cam.forceKey || cam.lastKey === null || f.timestamp - cam.lastKey >= cfg.keyEveryUs || f.timestamp < cam.lastKey;
+        const keyEvery = cam.gate.on && cam.gate.still ? cfg.keyEveryUs * STILL_KEY_TIMES : cfg.keyEveryUs;
+        const key = cam.forceKey || cam.lastKey === null || f.timestamp - cam.lastKey >= keyEvery || f.timestamp < cam.lastKey;
         if (key) { cam.lastKey = f.timestamp; cam.forceKey = false; }
         try {
+            cam.encAt.set(f.timestamp, performance.now());
             cam.encoder.encode(f, { keyFrame: key });
         } catch (e) {
             f.close();
@@ -182,10 +228,53 @@ function thumb(cam, f) {
         .finally(() => { copy.close(); cam.thumbBusy = false; });
 }
 
+/**
+ * The gate's look (CAP-R): five times a second, the frame at 64x36 (its luma), from a clone, one at a time a camera. 'medium' scaling
+ * averages the picture down (mipmaps), so a camera's pixel noise doesn't read as motion.
+ */
+function look(cam, f, t) {
+    const now = performance.now();
+    if (cam.gateBusy || now - (cam.gateAt || -Infinity) < G.GATE.everyMs || !f.displayWidth || !f.displayHeight) return;
+    cam.gateBusy = true;
+    cam.gateAt = now;
+    const copy = f.clone();
+    createImageBitmap(copy, { resizeWidth: G.GATE.w, resizeHeight: G.GATE.h, resizeQuality: 'medium' })
+        .then((bmp) => {
+            copy.close();
+            if (!cam.gateCx) cam.gateCx = new OffscreenCanvas(G.GATE.w, G.GATE.h).getContext('2d', { willReadFrequently: true });
+            cam.gateCx.drawImage(bmp, 0, 0);
+            bmp.close();
+            const ev = cam.gate.sample(t, G.lumaOf(cam.gateCx.getImageData(0, 0, G.GATE.w, G.GATE.h).data));
+            if (ev && !stopping && !cam.dead) send({ type: 'still', k: cam.k, what: ev.type, start: ev.start, end: ev.type === 'end' ? ev.end : null });
+        })
+        .catch(() => { /* no look this time */ })
+        .finally(() => { copy.close(); cam.gateBusy = false; });
+}
+
+/**
+ * The encoders' load, to main four times a second (CAP-R's early sign): the camera furthest behind, as the longest a frame waited in its
+ * encoder since the last report (or one still waiting) against its frame time, and the most frames any camera has in its encoder.
+ */
+function loadReport() {
+    const now = performance.now();
+    let worst = null, inFlight = 0;
+    for (const cam of cams) {
+        if (cam.dead || !cam.encoder || cam.encoder.state !== 'configured') continue;
+        let w = cam.encMax;
+        for (const at of cam.encAt.values()) { w = Math.max(w, now - at); break; } // (the oldest still in)
+        cam.encMax = 0;
+        const periodMs = 1000 / (cam.fps || 30);
+        if (!worst || w / periodMs > worst.encMs / worst.periodMs) worst = { encMs: w, periodMs };
+        inFlight = Math.max(inFlight, cam.q.inFlight);
+    }
+    if (worst && !stopping) send({ type: 'load', encMs: Math.round(worst.encMs * 10) / 10, periodMs: Math.round(worst.periodMs * 1000) / 1000, inFlight });
+}
+
 /** A camera that can't go on (gone, or its encoder failed): what it held goes out as dropped; the others go on. */
 function endCam(cam, why) {
     if (cam.dead) return;
     cam.dead = true;
+    cam.encAt.clear();
     cam.q.flush(Q.DROP.encoder);
     try { if (cam.encoder && cam.encoder.state !== 'closed') cam.encoder.close(); } catch { /* closed */ }
     if (cam.track) cam.track.stop();
@@ -196,6 +285,7 @@ function endCam(cam, why) {
 async function stopAll() {
     if (stopping) return;
     stopping = true;
+    clearInterval(loadTimer);
     await Promise.all(cams.map(async (cam) => {
         // (A stand-in's last frames read before its pump stops.)
         // (A stand-in's frames already handed over reach the pump before its track ends: until each is read, 500 ms at most.)

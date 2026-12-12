@@ -48,9 +48,9 @@ test("the card's Record: devices by id or offered stand-ins by number; nothing e
     const ok = C.cleanCardStart({ cameras: [{ deviceId: 'abc', fps: 60, path: '/etc' }, { standin: 1, fps: 5 }], front: 0, pageOrigin: 1.7e12, pageNow: 1.7e12 + 5, bitrate: 1, dir: '/x' }, offered);
     const wall = ok.pageClock && ok.pageClock.wall;
     assert.ok(wall >= t0 && wall <= Date.now(), "the page's clock stamped with main's as it came");
-    assert.deepEqual(ok, { cameras: [{ deviceId: 'abc' }, { standin: { fps: 60, offsetMs: 40, jitterMs: 4 } }], front: 0, pageOrigin: 1.7e12, pageClock: { now: 1.7e12 + 5, wall } });
+    assert.deepEqual(ok, { cameras: [{ deviceId: 'abc' }, { standin: { fps: 60, offsetMs: 40, jitterMs: 4 } }], front: 0, pageOrigin: 1.7e12, mode: 'moves', pageClock: { now: 1.7e12 + 5, wall } });
     assert.notEqual(ok.cameras[1].standin, offered[1], 'a copy, not the offered object');
-    assert.deepEqual(C.cleanCardStart({ cameras: [{ deviceId: 'a' }] }), { cameras: [{ deviceId: 'a' }], front: null, pageOrigin: null, pageClock: null });
+    assert.deepEqual(C.cleanCardStart({ cameras: [{ deviceId: 'a' }] }), { cameras: [{ deviceId: 'a' }], front: null, pageOrigin: null, mode: 'moves', pageClock: null });
     const no = (raw, why, off = offered) => assert.ok(C.cleanCardStart(raw, off).why, why);
     no(null, 'nothing');
     no([], 'an array');

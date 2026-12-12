@@ -14,8 +14,14 @@
     if (typeof module === 'object' && module.exports) module.exports = api;
     else root.vtuberCaptureQueue = api;
 }(typeof self !== 'undefined' ? self : this, () => {
-    /** Why a row has no picture: 0 kept; 1 the encoder's queue was full; 2 the encoder gave nothing for it; 3 main's write queue was full; 4 the session was stopping. */
-    const DROP = Object.freeze({ kept: 0, queue: 1, encoder: 2, main: 3, stop: 4 });
+    /**
+     * Why a row has no picture: 0 kept; 1 the encoder's queue was full; 2 the encoder gave nothing for it; 3 main's write queue was full;
+     * 4 the session was stopping; 5 the recording gave way to the stream (CAP-R: the PC was behind); 6 the camera was still (stream mode's
+     * motion gate keeps one frame a second). 5 and 6 are left out on purpose, not lost.
+     */
+    const DROP = Object.freeze({ kept: 0, queue: 1, encoder: 2, main: 3, stop: 4, gaveWay: 5, still: 6 });
+    /** The codes that are frames lost (the rest: kept, or left out on purpose). */
+    const LOST_CODES = Object.freeze([1, 2, 3, 4]);
     const QUEUE_CAP = 8;
 
     /** `emit(row, data)`: a row leaves, with its chunk's bytes (an ArrayBuffer) or null when dropped. */
@@ -101,5 +107,5 @@
     }
     const BARCODE = Object.freeze({ cells: 64, cellPx: 30, heightPx: 48 });
 
-    return { DROP, QUEUE_CAP, makeCamQueue, codecFor, barcodeBytes, barcodeRead, BARCODE };
+    return { DROP, LOST_CODES, QUEUE_CAP, makeCamQueue, codecFor, barcodeBytes, barcodeRead, BARCODE };
 }));

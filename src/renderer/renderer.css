@@ -1684,3 +1684,11 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .vt-cap__step .vt-cap__play-icon { display: none; }
 .vt-cap__msg { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--muted); font-size: 12.5px; white-space: nowrap; text-overflow: ellipsis; }
 .vt-cap__msg.is-bad { color: var(--bad); }
+/* CAP-R: stream mode's button, OBS's hint and tag, the quick report after a session. */
+.vt-cap__stream svg { width: 16px; height: 16px; }
+.vt-cap__stream[hidden], .vt-cap__hint[hidden], .vt-cap__report[hidden], .vt-cap__tag[hidden] { display: none; }
+.vt-cap__hint { margin-top: 10px; padding: 0 2px; line-height: 1.45; }
+.vt-cap__tag { position: absolute; left: 6px; top: 6px; height: 20px; padding: 0 7px; border-radius: 999px; background: rgba(15, 17, 22, 0.78); color: var(--accent); font-size: 11.5px; line-height: 20px; white-space: nowrap; }
+.vt-cap__msg.is-warn, .vt-cap__report .is-warn { color: #fbbf24; }
+.vt-cap__report { margin: 10px 0 0; padding: 0 2px; list-style: none; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.vt-cap__report li + li { margin-top: 3px; }

@@ -4,8 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { pathToFileURL, fileURLToPath } = require('url');
-const { DROP } = require('../renderer/vtuberCaptureQueue');
+const { DROP, LOST_CODES } = require('../renderer/vtuberCaptureQueue');
 const { openLiveRecord, LIVE_FILE, LIVE_KIND } = require('./vtuberLive');
+const { makeGiveWay, GIVE_WAY, KEEP_EVERY } = require('./vtuberCaptureGiveWay');
 
 /**
  * VTuber capture's recording engine (HANDOFF-vtuber-capture CAP-1, capture-plan.md §2.1, §2.9, §2.11): main's half. A session opens one
@@ -20,6 +21,12 @@ const { openLiveRecord, LIVE_FILE, LIVE_KIND } = require('./vtuberLive');
  * - `live.jsonl.gz`: the VTuber page's tracker readings for the whole session (vtuberLive.js), on the same clock through its page's origin.
  * Files stay readable after a stop, a crashed window, a full disk or a quit: the index never names bytes that aren't written, and
  * session.json is written at the start (stop null) and again at the stop.
+ *
+ * <p>Beside the stream (CAP-R): a session is `moves` (the prompter's) or `stream` (quiet: no prompter; the motion gate keeps one frame a
+ * second of a still camera). In both, the recording gives way to OBS (vtuberCaptureGiveWay.js): main reads the capture window's encoder
+ * load and, when the app is connected to an OBS on this computer, OBS's own counters, and asks the window for fewer frames. Each camera's
+ * still stretches and each give-way step go into session.json. A session the app never stopped (a crash, a power cut) is closed on the
+ * app's next start (recoverSession): its counts from its index, its stop marked crashed.
  *
  * <p>The clock: every time is session ms, `performance.timeOrigin + performance.now()` in the capture window, the same clock as every other
  * window of the app. Each camera's own timestamps are fitted to it (a running minimum of in-hand - camera time) for status only; the index
@@ -47,7 +54,10 @@ const OPEN_MS = 20000, STOP_MS = 5000;
 /** On the way out of the app the live record's last bytes get this long (the quit waits 10 s for the whole stop). */
 const QUIT_CLOSE_MS = 2000;
 const INDEX_COLUMNS = Object.freeze(['n', 'offset', 'size', 'key', 'ts_us', 'in_hand_ms', 'capture_ms', 'wall_ms', 'w', 'h', 'dropped']);
-const INDEX_HEAD = `# lbcbot-capture index v1: dropped 0 kept, 1 encoder queue full, 2 encoder gave none, 3 main's write queue full, 4 stopping\n${INDEX_COLUMNS.join('\t')}\n`;
+const INDEX_HEAD = `# lbcbot-capture index v1: dropped 0 kept, 1 encoder queue full, 2 encoder gave none, 3 main's write queue full, 4 stopping, 5 gave way to the stream, 6 still (stream mode)\n${INDEX_COLUMNS.join('\t')}\n`;
+const MODES = Object.freeze(['moves', 'stream']);
+/** The most still stretches and give-way steps a session keeps (a camera's; the session's). */
+const STILL_MAX = 20000, STEPS_MAX = 2000;
 const ID_RE = /^\d{8}-\d{6}-[0-9a-f]{6}$/;
 /** A thumbnail from the capture window (a JPEG for the card's preview): its most bytes, and the least time between two of a camera's. */
 const THUMB_MAX = 64 * 1024, THUMB_EVERY_MS = 200;
@@ -112,7 +122,9 @@ function cleanStart(opts, { allowStandins = false, now = Date.now() } = {}) {
     const pc = o.pageClock == null ? null : o.pageClock;
     if (pc !== null && !(pc && typeof pc === 'object' && pageTime(pc.now, now) && pageTime(pc.wall, now))) return { why: 'not a page clock' };
     const pageClock = pc && { now: pc.now, wall: pc.wall };
-    return { cameras, bitrate, front, pageOrigin, pageClock };
+    const mode = o.mode == null ? 'moves' : o.mode;
+    if (!MODES.includes(mode)) return { why: 'not a mode' };
+    return { cameras, bitrate, front, pageOrigin, pageClock, mode };
 }
 
 const fin = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -129,7 +141,7 @@ function cleanRow(m, cameraCount) {
     if (!m || typeof m !== 'object') return null;
     if (!int(m.k, 0, cameraCount - 1) || !int(m.n, 0, 2 ** 31) || !fin(m.ts) || Math.abs(m.ts) > Number.MAX_SAFE_INTEGER) return null;
     if (!fin(m.inHand) || !fin(m.wall) || !(m.capture === null || fin(m.capture)) || !int(m.w, 0, 16384) || !int(m.h, 0, 16384)) return null;
-    if (!int(m.dropped, 0, 4)) return null;
+    if (!int(m.dropped, 0, 6)) return null;
     let data = null, dropped = m.dropped;
     if (dropped === DROP.kept) {
         data = bytesOf(m.data);
@@ -177,8 +189,9 @@ function cleanCardStart(raw, offered = []) {
     if (o.front != null && !int(o.front, 0, cameras.length - 1)) return { why: 'not a front camera' };
     if (o.pageOrigin != null && !fin(o.pageOrigin)) return { why: 'not a page clock' };
     if (o.pageNow != null && !fin(o.pageNow)) return { why: 'not a page clock' };
+    if (o.mode != null && !MODES.includes(o.mode)) return { why: 'not a mode' };
     return {
-        cameras, front: o.front == null ? null : o.front, pageOrigin: o.pageOrigin == null ? null : o.pageOrigin,
+        cameras, front: o.front == null ? null : o.front, pageOrigin: o.pageOrigin == null ? null : o.pageOrigin, mode: o.mode || 'moves',
         // (The page's clock as Record left it, against main's as it came: with the capture window's the same way, the two clocks' gap.)
         pageClock: o.pageNow == null ? null : { now: o.pageNow, wall: Date.now() },
     };
@@ -348,6 +361,53 @@ async function writeSessionJson(dir, doc, { fsp = fs.promises } = {}) {
     await fsp.rename(tmp, file);
 }
 
+/* ---- A session the app never stopped -------------------------------------------------------------------------------------------- */
+
+const num = (v) => (fin(v) ? v : 0);
+/** A camera's count for one drop code (0 when the session predates it). */
+const dropOf = (c, code) => (c.drops && Number.isFinite(c.drops[code]) ? c.drops[code] : 0);
+/** Rows by drop code: [kept, queue, encoder, main, stop, gave way, still]. */
+const countCodes = (rows) => {
+    const codes = [0, 0, 0, 0, 0, 0, 0];
+    for (const r of rows) if (int(r.dropped, 0, 6)) codes[r.dropped] += 1;
+    return codes;
+};
+
+/**
+ * A session folder whose session.json has no stop (the app crashed, or the computer lost power): each camera's counts read back from its
+ * index (a row a crash cut short is left out, and its video's bytes past the last row are never named), its open still stretches and move
+ * closed, and its stop set to its files' last write and marked crashed; session.json written again, so it moves and reads like any other.
+ * Answers the doc written, or null (not a session, or one that stopped).
+ */
+async function recoverSession(dir, { fsp = fs.promises, now = Date.now() } = {}) {
+    let doc;
+    try { doc = JSON.parse(await fsp.readFile(path.join(dir, 'session.json'), 'utf8')); } catch { return null; }
+    if (!doc || typeof doc !== 'object' || doc.kind !== SESSION_KIND || doc.stop || !Array.isArray(doc.cameras)) return null;
+    let last = 0;
+    const seen = async (file) => {
+        try { const st = await fsp.stat(file); last = Math.max(last, st.mtimeMs); return st; } catch { return null; }
+    };
+    await seen(path.join(dir, 'session.json'));
+    await seen(path.join(dir, LIVE_FILE));
+    const why = 'crashed: the app ended without stopping it';
+    for (const c of doc.cameras) {
+        if (!c || typeof c !== 'object' || !int(c.k, 0, MAX_CAMERAS - 1)) continue;
+        const idx = camFile(dir, c.k, 'idx');
+        if (!(await seen(idx))) continue;
+        const video = await seen(camFile(dir, c.k, 'h264'));
+        const codes = countCodes(parseIndex(await fsp.readFile(idx, 'utf8')));
+        Object.assign(c, {
+            frames: codes.reduce((a, x) => a + x, 0), kept: codes[DROP.kept], dropped: LOST_CODES.reduce((a, x) => a + codes[x], 0),
+            leftOut: { gaveWay: codes[DROP.gaveWay], still: codes[DROP.still] }, bytes: video ? video.size : 0,
+        });
+        if (Array.isArray(c.still)) for (const x of c.still) if (x && x.end === null) x.cut = why;
+    }
+    if (Array.isArray(doc.marks)) { const m = doc.marks[doc.marks.length - 1]; if (m && m.end === null) m.cut = why; }
+    doc.stop = { wall: new Date(last || now).toISOString(), why, recovered: new Date(now).toISOString() };
+    await writeSessionJson(dir, doc, { fsp });
+    return doc;
+}
+
 /* ---- The engine -------------------------------------------------------------------------------------------------------------------- */
 
 /**
@@ -371,6 +431,17 @@ class VtuberCapture {
         return !!this.pageUrl && contents.getURL() === this.pageUrl;
     }
 
+    /** Whether an OBS on this computer is connected: deps.obsStats answers a promise for one, null for none. */
+    obsHere() {
+        try {
+            const p = this.deps.obsStats ? this.deps.obsStats() : null;
+            if (p && typeof p.then === 'function') p.then(null, () => {});
+            return p !== null && p !== undefined;
+        } catch {
+            return false;
+        }
+    }
+
     /** Free bytes where sessions go (the test hook's number when a check set one). */
     async free() {
         if (Number.isFinite(this.testFree)) return this.testFree;
@@ -382,23 +453,40 @@ class VtuberCapture {
         if (this.s) return { ok: false, why: 'A session is running.' };
         const clean = cleanStart(opts, { allowStandins: this.deps.allowStandins });
         if (clean.why) return { ok: false, why: clean.why };
-        const { cameras, bitrate, front, pageOrigin, pageClock } = clean;
+        const { cameras, bitrate, front, pageOrigin, pageClock, mode } = clean;
         const need = hourBytes(cameras, bitrate);
         let free;
         try { await fs.promises.mkdir(this.deps.root, { recursive: true, mode: 0o700 }); free = await this.free(); } catch (e) { return { ok: false, why: `The disk can't be read: ${e.code || e.message}` }; }
         if (!roomToStart(free, need, this.deps.floor)) return { ok: false, why: 'Not enough room on the disk for an hour.', free, need };
+        // (NVIDIA's video encoders are shared with OBS's: what's in use now, read before any camera opens (null: not known, nothing refused).)
+        let encoders = null;
+        if (this.deps.encoders) { try { encoders = await this.deps.encoders(); } catch { encoders = null; } }
         if (this.s) return { ok: false, why: 'A session is running.' };
+        // (Stream mode beside an OBS on this computer starts low and ramps up: GIVE_WAY's slow start. A check's control run never does.)
+        const startLevel = mode === 'stream' && !this.giveWayOff && this.obsHere() ? GIVE_WAY.startLevel : 0;
 
         const id = sessionId();
         const dir = sessionDir(this.deps.root, id);
         const s = this.s = {
             id, dir, bitrate, need, cameras: cameras.map((c) => ({
                 k: c.k, ask: c, label: null, asked: null, got: null, codec: null, hw: null, standin: null, state: 'opening', why: null,
-                files: null, fit: makeFit(), frames: 0, kept: 0, drops: [0, 0, 0, 0, 0], lost: 0, prevTs: null, excess: 0, lastFrames: 0, fps: 0,
+                files: null, fit: makeFit(), frames: 0, kept: 0, drops: [0, 0, 0, 0, 0, 0, 0], lost: 0, prevTs: null, excess: 0, lastFrames: 0, fps: 0,
+                lastKept: 0, keptFps: 0, still: [], isStill: false,
             })),
             origin: null, start: null, stop: null, win: null, port: null, timer: null, ending: null, bad: 0, made: null, free,
             opened: null, stopped: null, front, pageOrigin, pageClock, capClock: null, marks: [], live: null, dirty: false,
+            mode, encoders, gw: makeGiveWay({ start: startLevel }), level: startLevel, steps: startLevel ? [{ wall: Date.now(), level: startLevel, why: 'stream mode beside OBS starts low' }] : [], load: null, loadStat: { n: 0, sum: 0, peak: 0, inFlightPeak: 0 },
+            obs: { looks: 0, last: null, skipped: 0, renderSkipped: 0, outputSkipped: 0, renderFrames: 0, outputFrames: 0 },
         };
+        // (Past the encoders' budget a camera is refused before it opens: OBS's stream and recording keep theirs.)
+        if (encoders && Number.isInteger(encoders.budget)) {
+            let real = 0;
+            for (const c of s.cameras) {
+                if (c.ask.standin) continue;
+                real += 1;
+                if (real > encoders.budget) Object.assign(c, { state: 'failed', why: 'no free video encoder: OBS keeps the ones it needs' });
+            }
+        }
         try {
             await fs.promises.mkdir(dir, { mode: 0o700 });
             const pendingMax = Math.floor(PENDING_MAX / s.cameras.length);
@@ -416,16 +504,21 @@ class VtuberCapture {
             return { ok: false, why: (this.last && this.last.why && `The session ended: ${this.last.why}.`) || "Couldn't write the session." };
         }
 
+        if (!s.cameras.some((c) => c.state === 'opening')) {
+            await this.finish('no camera: no free video encoder');
+            return { ok: false, why: 'No camera opened (no free video encoder: OBS keeps the ones it needs).' };
+        }
         let opened;
         s.opened = new Promise((r) => { opened = r; });
         s.openedDone = opened;
         try {
-            this.openWindow(s, cameras);
+            this.openWindow(s, cameras.filter((c) => s.cameras[c.k].state === 'opening'));
         } catch (e) {
             await this.finish(`window: ${e.message}`);
             return { ok: false, why: "The capture window didn't open." };
         }
         s.timer = setInterval(() => this.tick(), this.deps.flushMs);
+        s.gwTimer = setInterval(() => { this.look(s); }, GIVE_WAY.lookMs);
         // (A recording mustn't be napped: macOS's App Nap slows a hidden window's timers and pumps.)
         if (this.deps.powerSaveBlocker) s.blocker = this.deps.powerSaveBlocker.start('prevent-app-suspension');
         const done = await Promise.race([s.opened, new Promise((r) => setTimeout(() => r('timeout'), OPEN_MS))]);
@@ -466,7 +559,8 @@ class VtuberCapture {
             if (this.s !== s || s.ending || win.isDestroyed()) return;
             win.webContents.postMessage('vtuber-capture-port', null, [port2]);
             s.portSent = true;
-            port1.postMessage({ type: 'start', bitrate: s.bitrate, keyEveryUs: KEY_EVERY_US, cap: 8, cameras });
+            // (Stream mode: the gate keeps one frame a second of a still camera, and no software encoder ever takes the stream's CPU.)
+            port1.postMessage({ type: 'start', bitrate: s.bitrate, keyEveryUs: KEY_EVERY_US, cap: 8, cameras, gate: s.mode === 'stream', software: s.mode !== 'stream', every: KEEP_EVERY[s.level], openGapMs: s.level > 0 ? GIVE_WAY.openGapMs : 0 });
         }).catch((e) => { if (this.s === s) this.stop(`window didn't load: ${e.message}`); });
     }
 
@@ -500,6 +594,30 @@ class VtuberCapture {
                 return;
             case 'ready':
                 return;
+            case 'load': {
+                // (The capture window's encoders, four times a second: the give-way's early sign.)
+                if (!fin(m.encMs) || m.encMs < 0 || !fin(m.periodMs) || m.periodMs <= 0 || !int(m.inFlight, 0, 1024)) { s.bad += 1; return; }
+                const l = s.load;
+                s.load = l ? { encMs: Math.max(l.encMs, m.encMs), periodMs: Math.min(l.periodMs, m.periodMs), inFlight: Math.max(l.inFlight, m.inFlight) } : { encMs: m.encMs, periodMs: m.periodMs, inFlight: m.inFlight };
+                const st = s.loadStat, ratio = m.encMs / m.periodMs;
+                st.n += 1; st.sum += ratio; st.peak = Math.max(st.peak, ratio); st.inFlightPeak = Math.max(st.inFlightPeak, m.inFlight);
+                return;
+            }
+            case 'still': {
+                // (A camera's still stretch begins (the gate saw no motion for its hold) or ends (the first motion).)
+                const c = cam(m.k);
+                if (!c || c.state !== 'on' || !fin(m.start) || !(m.what === 'start' || (m.what === 'end' && fin(m.end) && m.end >= m.start))) { s.bad += 1; return; }
+                const open = c.still[c.still.length - 1];
+                if (m.what === 'start') {
+                    c.isStill = true;
+                    if ((!open || open.end !== null) && c.still.length < STILL_MAX) c.still.push({ start: m.start, end: null });
+                } else {
+                    c.isStill = false;
+                    if (open && open.end === null) open.end = m.end;
+                }
+                s.dirty = true;
+                return;
+            }
             case 'thumb': {
                 // (The card's preview of what's recorded: a small JPEG, at most every THUMB_EVERY_MS a camera, straight on to the page.)
                 const c = cam(m.k);
@@ -562,7 +680,10 @@ class VtuberCapture {
             // (Frames a second over the time since the last tick: a tick held up by a slow flush doesn't double it.)
             const now = Date.now(), sec = s.lastTick ? Math.max(0.001, (now - s.lastTick) / 1000) : this.deps.flushMs / 1000;
             s.lastTick = now;
-            for (const c of s.cameras) { c.fps = Math.round((c.frames - c.lastFrames) / sec); c.lastFrames = c.frames; }
+            for (const c of s.cameras) {
+                c.fps = Math.round((c.frames - c.lastFrames) / sec); c.lastFrames = c.frames;
+                c.keptFps = Math.round((c.kept - c.lastKept) / sec); c.lastKept = c.kept;
+            }
             try {
                 for (const c of s.cameras) await c.files.flush();
                 if (s.live) await s.live.flush();
@@ -591,8 +712,55 @@ class VtuberCapture {
         return s.ending;
     }
 
+    /**
+     * The give-way's look, four times a second (vtuberCaptureGiveWay.js): the window's encoder load since the last look and, twice a
+     * second, OBS's counters (deps.obsStats: GetStats from an OBS on this computer, or null). A new level goes to the window at once.
+     */
+    async look(s) {
+        if (this.s !== s || s.ending || s.looking) return;
+        s.looking = true;
+        try {
+            const now = Date.now();
+            let obs = null;
+            if (this.deps.obsStats && now - (s.obsAt || 0) >= GIVE_WAY.obsEveryMs) {
+                s.obsAt = now;
+                obs = await Promise.resolve().then(() => this.deps.obsStats()).catch(() => null);
+                if (this.s !== s || s.ending) return;
+                if (obs && typeof obs === 'object') this.obsSeen(s, obs); else obs = null;
+            }
+            const own = s.load;
+            s.load = null;
+            // (A check's control run: OBS and the load still recorded, the level never moved.)
+            if (this.giveWayOff) return;
+            const r = s.gw.update(now, obs, own);
+            if (!r.changed) return;
+            s.level = r.level;
+            if (s.port && s.portSent) { try { s.port.postMessage({ type: 'level', every: KEEP_EVERY[r.level] }); } catch { /* gone */ } }
+            if (s.steps.length < STEPS_MAX) s.steps.push({ wall: now, level: r.level, why: r.why });
+            s.dirty = true;
+            this.deps.log(`Capture ${s.id}: level ${r.level} (${r.why})`);
+        } finally {
+            s.looking = false;
+        }
+    }
+
+    /** OBS's counters, summed over the session (counters that went back: OBS or its output restarted, a new base). */
+    obsSeen(s, o) {
+        const c = { r: num(o.renderSkippedFrames), o: num(o.outputSkippedFrames), rt: num(o.renderTotalFrames), ot: num(o.outputTotalFrames) };
+        const b = s.obs.last, t = s.obs;
+        t.looks += 1;
+        if (b) {
+            if (c.r >= b.r && c.rt >= b.rt) { t.renderSkipped += c.r - b.r; t.renderFrames += c.rt - b.rt; }
+            if (c.o >= b.o && c.ot >= b.ot) { t.outputSkipped += c.o - b.o; t.outputFrames += c.ot - b.ot; }
+            t.skipped = t.renderSkipped + t.outputSkipped;
+        }
+        t.last = c;
+        t.at = Date.now();
+    }
+
     async end(s, why) {
         clearInterval(s.timer);
+        clearInterval(s.gwTimer);
         // (start() waiting on its cameras answers now.)
         if (s.openedDone) s.openedDone('stopped');
         // (A window still there flushes its encoders first, so the last frames are in the files.)
@@ -613,6 +781,7 @@ class VtuberCapture {
         if (!s) return this.last;
         s.ending = s.ending || Promise.resolve();
         clearInterval(s.timer);
+        clearInterval(s.gwTimer);
         if (s.blocker != null && this.deps.powerSaveBlocker) { this.deps.powerSaveBlocker.stop(s.blocker); s.blocker = null; }
         for (const c of s.cameras) {
             if (!c.files) continue;
@@ -623,6 +792,7 @@ class VtuberCapture {
         // (A move still open when the session ended without the card's last mark: its end is unknown, and says why.)
         const open = s.marks[s.marks.length - 1];
         if (open && open.end === null) open.cut = why;
+        for (const c of s.cameras) { const x = c.still[c.still.length - 1]; if (x && x.end === null) x.cut = why; }
         s.stop = { wall: new Date().toISOString(), why };
         await this.writeJson(s).catch((e) => this.deps.log(`Capture: session.json not written: ${e.code || e.message}`));
         const out = this.status();
@@ -632,6 +802,34 @@ class VtuberCapture {
         this.s = null;
         this.deps.log(`Capture ${s.id} stopped: ${why}`);
         this.tell();
+        // (The quick report, after: main/vtuberCaptureReport.js, in its own hidden window.)
+        if (this.deps.onFinished && s.cameras.some((c) => c.kept > 0)) {
+            try { this.deps.onFinished({ id: s.id, dir: s.dir, mode: s.mode }); } catch (e) { this.deps.log(`Capture: no report: ${e.message}`); }
+        }
+        return out;
+    }
+
+    /** The quick report of the session that ended last, into its status (the card shows it). */
+    setReport(id, report) {
+        if (!this.last || this.last.id !== id || this.s) return false;
+        this.last.report = report;
+        this.tell();
+        return true;
+    }
+
+    /** Every session the app never stopped (recoverSession), closed: the ids. Run once at the app's start. */
+    async recoverCrashed() {
+        let names = [];
+        try { names = await fs.promises.readdir(this.deps.root); } catch { return []; }
+        const out = [];
+        for (const id of names.sort()) {
+            if (!ID_RE.test(id) || (this.s && this.s.id === id)) continue;
+            try {
+                if (await recoverSession(sessionDir(this.deps.root, id))) { out.push(id); this.deps.log(`Capture ${id}: closed after a crash`); }
+            } catch (e) {
+                this.deps.log(`Capture ${id}: not closed after a crash: ${e.code || e.message}`);
+            }
+        }
         return out;
     }
 
@@ -712,13 +910,21 @@ class VtuberCapture {
                     note: 'session ms = page ms + offsetMs; page ms: the VTuber page\'s timeOrigin + now (the live record\'s pageOrigin + page, and the marks). Measured at Record, within a few ms; null: not measured',
                 },
             },
-            bitrate: s.bitrate, keyEveryUs: KEY_EVERY_US,
+            mode: s.mode, bitrate: s.bitrate, keyEveryUs: KEY_EVERY_US,
             cameras: s.cameras.map((c) => ({
                 k: c.k, label: c.label, asked: c.asked, got: c.got, codec: c.codec, hardware: c.hw, state: c.state, why: c.why,
                 video: `cam-${c.k}.h264`, index: `cam-${c.k}.idx`, ...(c.standin ? { standin: c.standin } : {}),
-                frames: c.frames, kept: c.kept, dropped: c.drops.reduce((a, x) => a + x, 0), lost: c.lost, bytes: c.files ? c.files.bytes : 0,
+                frames: c.frames, kept: c.kept, dropped: LOST_CODES.reduce((a, x) => a + dropOf(c, x), 0),
+                leftOut: { gaveWay: dropOf(c, DROP.gaveWay), still: dropOf(c, DROP.still) }, lost: c.lost, bytes: c.files ? c.files.bytes : 0,
                 fit: { offsetMs: c.fit.offsetMs, frames: c.fit.count },
+                still: (c.still || []).map((x) => ({ start: x.start, end: x.end, ...(x.cut ? { cut: x.cut } : {}) })),
             })),
+            stillClock: 'session ms; a camera\'s still stretch runs from its last motion to its next (end null: the session ended first). Stream mode keeps one frame a second of it (index dropped 6)',
+            giveWay: {
+                note: 'the recording gave way to the stream: wall ms since 1970, the level (0 every frame, 1 every 2nd, 2 every 4th, 3 none; index dropped 5)',
+                steps: s.steps || [], obs: s.obs ? { ...s.obs, last: undefined } : null, load: this.loadOf(s),
+            },
+            encoders: s.encoders,
             ...(s.made ? { standinsMade: s.made } : {}),
             orphans: s.orphans || 0, errors: s.errors || 0, bad: s.bad,
             front: s.front,
@@ -735,6 +941,13 @@ class VtuberCapture {
         };
     }
 
+    /** The window's encoder load over the session: its frames' longest wait against their frame time, on average and at worst. */
+    loadOf(s) {
+        const st = s.loadStat;
+        if (!st) return null;
+        return { reports: st.n, meanFrames: st.n ? Math.round((st.sum / st.n) * 100) / 100 : null, peakFrames: Math.round(st.peak * 100) / 100, inFlightPeak: st.inFlightPeak };
+    }
+
     /** Now: running or not, each camera's frames, drops, frames a second, fit and bytes, and the disk. */
     status() {
         const s = this.s;
@@ -744,10 +957,16 @@ class VtuberCapture {
             seconds: s.start ? Math.round((Date.now() - Date.parse(s.start.wall)) / 100) / 10 : 0,
             cameras: s.cameras.map((c) => ({
                 k: c.k, state: c.state, why: c.why, label: c.label, got: c.got, codec: c.codec, hardware: c.hw, frames: c.frames, kept: c.kept, fps: c.fps,
-                dropped: { queue: c.drops[DROP.queue], encoder: c.drops[DROP.encoder], main: c.drops[DROP.main], stop: c.drops[DROP.stop] }, lost: c.lost,
+                dropped: { queue: dropOf(c, DROP.queue), encoder: dropOf(c, DROP.encoder), main: dropOf(c, DROP.main), stop: dropOf(c, DROP.stop) }, lost: c.lost,
+                leftOut: { gaveWay: dropOf(c, DROP.gaveWay), still: dropOf(c, DROP.still) }, keptFps: c.keptFps, still: !!c.isStill,
                 bytes: c.files ? c.files.bytes : 0, pending: c.files ? c.files.pending : 0, rowsLost: c.files ? c.files.rowsLost : 0, fitMs: c.fit.offsetMs, waitMs: Math.round(c.excess * 1000) / 1000,
             })),
             disk: { free: s.free, floor: this.deps.floor, hour: s.need }, bad: s.bad, errors: s.errors || 0, orphans: s.orphans || 0,
+            mode: s.mode, level: s.level || 0, giveWay: (() => {
+                const steps = s.steps || [];
+                return { level: s.level || 0, steps: steps.length, last: steps[steps.length - 1] || null, obs: s.obs ? { ...s.obs, last: undefined } : null, load: this.loadOf(s), off: !!this.giveWayOff };
+            })(),
+            encoders: s.encoders,
             front: s.front, marks: s.marks.length, open: (() => { const m = s.marks[s.marks.length - 1]; return m && m.end === null ? m.move : null; })(),
             live: s.live ? { frames: s.live.frames, lost: s.live.lost, bytes: s.live.bytes, failed: s.live.failed ? String(s.live.failed.code || s.live.failed.message) : null } : null,
         };
@@ -755,7 +974,7 @@ class VtuberCapture {
 }
 
 module.exports = {
-    CAPTURE_DIR, SESSION_KIND, SESSION_V, MAX_CAMERAS, BITRATE, FLOOR_BYTES, PENDING_MAX, INDEX_COLUMNS, DROP, THUMB_MAX, MARKS_MAX,
+    CAPTURE_DIR, SESSION_KIND, SESSION_V, MAX_CAMERAS, BITRATE, FLOOR_BYTES, PENDING_MAX, INDEX_COLUMNS, DROP, LOST_CODES, THUMB_MAX, MARKS_MAX, MODES,
     VtuberCapture, sessionId, sessionDir, cleanStart, cleanCardStart, fromPage, cleanRow, indexRow, parseIndex, makeFit, hourBytes, freeBytes, roomToStart, roomToGoOn,
-    openCameraFiles, writeSessionJson,
+    openCameraFiles, writeSessionJson, recoverSession, countCodes,
 };
