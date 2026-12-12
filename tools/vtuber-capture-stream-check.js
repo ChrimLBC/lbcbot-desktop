@@ -457,7 +457,7 @@ async function runSessions(a) {
                     await call('StopRecord');
                     obsRec = { started: !(started && started.error), active: !!(status && status.outputActive), why: started && started.error,
                         // (OBS zeroes its counters when its first output starts: a counter that went back counts from there.)
-                        skipped: r1 && r0 ? [['outputSkippedFrames'], ['renderSkippedFrames']].reduce((x, [f]) => x + (r1[f] >= r0[f] ? r1[f] - r0[f] : r1[f]), 0) : null };
+                        skipped: r1 && r0 ? [['outputSkippedFrames'], ['renderSkippedFrames']].reduce((x, [f]) => { const a = Number(r0[f]) || 0, b = Number(r1[f]) || 0; return x + (b >= a ? b - a : b); }, 0) : null };
                 }
             },
         });

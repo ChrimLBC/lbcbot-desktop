@@ -475,7 +475,7 @@ class VtuberCapture {
             })),
             origin: null, start: null, stop: null, win: null, port: null, timer: null, ending: null, bad: 0, made: null, free,
             opened: null, stopped: null, front, pageOrigin, pageClock, capClock: null, marks: [], live: null, dirty: false,
-            mode, encoders, gw: makeGiveWay({ start: startLevel }), level: startLevel, steps: startLevel ? [{ wall: Date.now(), level: startLevel, why: 'stream mode beside OBS starts low', start: true }] : [], load: null, loadStat: { n: 0, sum: 0, peak: 0, inFlightPeak: 0 },
+            mode, encoders, gw: makeGiveWay({ start: startLevel, waitRamp: true }), level: startLevel, steps: startLevel ? [{ wall: Date.now(), level: startLevel, why: 'stream mode beside OBS starts low', start: true }] : [], load: null, loadStat: { n: 0, sum: 0, peak: 0, inFlightPeak: 0 },
             obs: { looks: 0, last: null, skipped: 0, renderSkipped: 0, outputSkipped: 0, renderFrames: 0, outputFrames: 0 },
         };
         // (Past the encoders' budget a camera is refused before it opens: OBS's stream and recording keep theirs.)
@@ -526,6 +526,7 @@ class VtuberCapture {
         const done = await Promise.race([s.opened, new Promise((r) => setTimeout(() => r('timeout'), openMs))]);
         if (this.s !== s || s.ending) return { ok: false, why: (this.last && this.last.why) || 'The session ended.' };
         if (done === 'timeout') {
+            s.gw.rampFrom(Date.now());
             s.cameras.forEach((c) => {
                 if (c.state !== 'opening') return;
                 c.state = 'failed'; c.why = 'no answer';
@@ -595,14 +596,16 @@ class VtuberCapture {
                 if (fin(m.now) && !s.capClock) s.capClock = { now: m.now, wall: Date.now() };
                 return;
             case 'ready':
-                // (The slow start's ramp counts from when the last camera opened, not from Record.)
-                if (s.gw) s.gw.rampFrom(Date.now());
+                // (The slow start's ramp waits until the last camera opened, not from Record.)
+                s.gw.rampFrom(Date.now());
                 return;
             case 'load': {
                 // (The capture window's encoders, four times a second: the give-way's early sign.)
                 if (!fin(m.encMs) || m.encMs < 0 || !fin(m.periodMs) || m.periodMs <= 0 || !int(m.inFlight, 0, 1024)) { s.bad += 1; return; }
                 const l = s.load;
-                s.load = l ? { encMs: Math.max(l.encMs, m.encMs), periodMs: Math.min(l.periodMs, m.periodMs), inFlight: Math.max(l.inFlight, m.inFlight) } : { encMs: m.encMs, periodMs: m.periodMs, inFlight: m.inFlight };
+                // (Two in one look: the one further behind as a pair, never one camera's wait against another's pace.)
+                const worse = !l || m.encMs / m.periodMs > l.encMs / l.periodMs;
+                s.load = { encMs: worse ? m.encMs : l.encMs, periodMs: worse ? m.periodMs : l.periodMs, inFlight: Math.max(l ? l.inFlight : 0, m.inFlight) };
                 const st = s.loadStat, ratio = m.encMs / m.periodMs;
                 st.n += 1; st.sum += ratio; st.peak = Math.max(st.peak, ratio); st.inFlightPeak = Math.max(st.inFlightPeak, m.inFlight);
                 return;
@@ -672,7 +675,10 @@ class VtuberCapture {
     }
 
     maybeOpened(s) {
-        if (s.cameras.every((c) => c.state !== 'opening') && s.openedDone) s.openedDone(true);
+        if (!s.cameras.every((c) => c.state !== 'opening')) return;
+        // (Every camera answered: the slow start's ramp may begin, even should the window's 'ready' never come.)
+        s.gw.rampFrom(Date.now());
+        if (s.openedDone) s.openedDone(true);
     }
 
     /** Each second: what waits goes to disk; the session stops on a failed write or when the disk is nearly full. */

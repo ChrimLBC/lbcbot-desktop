@@ -181,12 +181,17 @@ test('give way: calm counts from the last sign; a reading missing a counter coun
     g3.update(t, obsAt(3), null);
     assert.equal(g3.update(t + 29900, obsAt(3), null).changed, false);
     assert.deepEqual([g3.update(t + 30000, obsAt(3), null).level], [1]); // (still 60 s, it would hold to t + 60 s)
-    // The slow start's ramp counts from the cameras open (rampFrom), not from Record.
-    const g4 = W.makeGiveWay({ start: 2 });
-    g4.update(0, obsAt(), null);
-    g4.rampFrom(6000);
-    assert.equal(g4.update(9900, obsAt(), null).changed, false);
-    assert.equal(g4.update(10000, obsAt(), null).level, 1);
+    // The slow start's ramp waits for the cameras to open (rampFrom), not from Record; a sign before then ends it as ever.
+    const g4 = W.makeGiveWay({ start: 2, waitRamp: true });
+    for (let u = 0; u <= 7000; u += 250) assert.equal(g4.update(u, obsAt(), null).changed, false, `u ${u}`);
+    g4.rampFrom(7000);
+    g4.rampFrom(9000); // (only the first counts)
+    assert.equal(g4.update(10900, obsAt(), null).changed, false);
+    assert.equal(g4.update(11000, obsAt(), null).level, 1);
+    assert.equal(g4.update(15000, obsAt(), null).level, 0);
+    const g5 = W.makeGiveWay({ start: 2, waitRamp: true });
+    g5.update(0, obsAt(), null);
+    assert.equal(g5.update(500, obsAt(4), null).level, W.MAX_LEVEL);
 });
 
 test("OBS's set frame rate is the render budget, not the rate a lagging OBS manages; asked once in 30 s", async () => {

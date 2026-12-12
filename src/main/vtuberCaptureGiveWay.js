@@ -36,17 +36,18 @@ const fin = (v) => typeof v === 'number' && Number.isFinite(v);
 function makeGiveWay(o = {}) {
     const c = { ...GIVE_WAY, ...o };
     const start = Number.isInteger(o.start) ? Math.max(0, Math.min(MAX_LEVEL, o.start)) : 0;
-    let level = start, ramping = start > 0, first = true;
+    // (waitRamp: the ramp's first step waits for rampFrom, the cameras all open; otherwise it counts from the first look.)
+    let level = start, ramping = start > 0, waiting = start > 0 && o.waitRamp === true, first = true;
     let lastUp = -Infinity, lastChange = -Infinity, lastSign = -Infinity, lastSkip = -Infinity, holdUntil = -Infinity, hold = c.holdMs;
     let base = null, skippedAll = 0;
     return {
         get level() { return level; },
         get skipped() { return skippedAll; },
-        /** The slow start's ramp counts from t (the cameras all open): no step down before then. */
-        rampFrom(t) { if (ramping && fin(t)) lastChange = Math.max(lastChange, t); },
+        /** The slow start's ramp counts from t (the cameras all open): no step down before then. The first call counts. */
+        rampFrom(t) { if (waiting && fin(t)) { waiting = false; lastChange = Math.max(lastChange, t); } },
         update(t, obs, own) {
             // (A slow start's first step waits its ramp from the first look.)
-            if (first) { first = false; if (ramping) lastChange = t; }
+            if (first) { first = false; if (ramping && !waiting) lastChange = Math.max(lastChange, t); }
             let skipped = 0, early = null;
             if (obs && typeof obs === 'object') {
                 // (A reading missing a counter changes nothing: taken as 0, the next real one would count OBS's whole run as new skips.)
@@ -82,7 +83,7 @@ function makeGiveWay(o = {}) {
                 next = Math.min(MAX_LEVEL, level + 1);
                 why = early;
             } else if (!early && level > 0 && t >= holdUntil
-                && (ramping ? t - lastChange >= c.rampMs : t - Math.max(lastChange, lastSign) >= c.calmMs)) {
+                && (ramping ? !waiting && t - lastChange >= c.rampMs : t - Math.max(lastChange, lastSign) >= c.calmMs)) {
                 // (Calm counts from the last sign too: OBS straining at the top level moves nothing, and must not look calm.)
                 next = level - 1;
                 why = ramping ? 'starting up, no sign yet' : 'calm again';

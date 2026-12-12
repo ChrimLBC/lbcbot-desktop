@@ -1926,6 +1926,8 @@ function registerIpc() {
             if (fromOwnWindow(event)) mainWindow.webContents.setBackgroundThrottling(!captureAwake);
             return { ok: false, stopped: true };
         }
+        // (A capture session that stopped while this started throttled the page before tracking was on: not now it is.)
+        if (fromOwnWindow(event)) mainWindow.webContents.setBackgroundThrottling(false);
         return { ok: true, status };
     });
     ipcMain.handle('vtuber-stop', async (event) => {
