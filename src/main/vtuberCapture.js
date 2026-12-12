@@ -475,7 +475,7 @@ class VtuberCapture {
             })),
             origin: null, start: null, stop: null, win: null, port: null, timer: null, ending: null, bad: 0, made: null, free,
             opened: null, stopped: null, front, pageOrigin, pageClock, capClock: null, marks: [], live: null, dirty: false,
-            mode, encoders, gw: makeGiveWay({ start: startLevel }), level: startLevel, steps: startLevel ? [{ wall: Date.now(), level: startLevel, why: 'stream mode beside OBS starts low' }] : [], load: null, loadStat: { n: 0, sum: 0, peak: 0, inFlightPeak: 0 },
+            mode, encoders, gw: makeGiveWay({ start: startLevel }), level: startLevel, steps: startLevel ? [{ wall: Date.now(), level: startLevel, why: 'stream mode beside OBS starts low', start: true }] : [], load: null, loadStat: { n: 0, sum: 0, peak: 0, inFlightPeak: 0 },
             obs: { looks: 0, last: null, skipped: 0, renderSkipped: 0, outputSkipped: 0, renderFrames: 0, outputFrames: 0 },
         };
         // (Past the encoders' budget a camera is refused before it opens: OBS's stream and recording keep theirs.)
@@ -521,7 +521,9 @@ class VtuberCapture {
         s.gwTimer = setInterval(() => { this.look(s); }, GIVE_WAY.lookMs);
         // (A recording mustn't be napped: macOS's App Nap slows a hidden window's timers and pumps.)
         if (this.deps.powerSaveBlocker) s.blocker = this.deps.powerSaveBlocker.start('prevent-app-suspension');
-        const done = await Promise.race([s.opened, new Promise((r) => setTimeout(() => r('timeout'), OPEN_MS))]);
+        // (Cameras opened one at a time beside OBS get their gaps on top.)
+        const openMs = OPEN_MS + (s.level > 0 ? cameras.length * GIVE_WAY.openGapMs : 0);
+        const done = await Promise.race([s.opened, new Promise((r) => setTimeout(() => r('timeout'), openMs))]);
         if (this.s !== s || s.ending) return { ok: false, why: (this.last && this.last.why) || 'The session ended.' };
         if (done === 'timeout') {
             s.cameras.forEach((c) => {
@@ -593,6 +595,8 @@ class VtuberCapture {
                 if (fin(m.now) && !s.capClock) s.capClock = { now: m.now, wall: Date.now() };
                 return;
             case 'ready':
+                // (The slow start's ramp counts from when the last camera opened, not from Record.)
+                if (s.gw) s.gw.rampFrom(Date.now());
                 return;
             case 'load': {
                 // (The capture window's encoders, four times a second: the give-way's early sign.)

@@ -68,12 +68,14 @@ function summarise(cameras, samples, { session = null } = {}) {
         const both = (l, r) => (mine.length ? mean(mine.map((x) => ((x[l] ? 1 : 0) + (x[r] ? 1 : 0)) / 2)) : null);
         const frames = Number.isInteger(c.frames) ? c.frames : 0;
         const lost = Number.isInteger(c.dropped) ? c.dropped : 0;
+        const kept = Number.isInteger(c.kept) ? c.kept : frames;
         const cam = {
             k: c.k, label: typeof c.label === 'string' ? c.label : '', samples: mine.length,
             seen: { elbows: r2(both('elbowL', 'elbowR')), wrists: r2(both('wristL', 'wristR')), hands: r2(mine.length ? mean(mine.map((x) => x.hands / 2)) : null) },
             light: { luma: r2(median(mine.map((x) => x.luma))), dark: r2(median(mine.map((x) => x.dark))), bright: r2(median(mine.map((x) => x.bright))) },
             sharp: r2(median(mine.map((x) => x.sharp))),
-            frames, dropped: lost, dropShare: frames ? Math.round((lost / frames) * 10000) / 10000 : 0,
+            // (Of the frames meant to be kept: the ones the give-way or the still gate left out on purpose don't water it down.)
+            frames, dropped: lost, dropShare: kept + lost ? Math.round((lost / (kept + lost)) * 10000) / 10000 : 0,
             leftOut: c.leftOut && typeof c.leftOut === 'object' ? { gaveWay: c.leftOut.gaveWay | 0, still: c.leftOut.still | 0 } : { gaveWay: 0, still: 0 },
         };
         out.push(cam);
@@ -96,7 +98,13 @@ function summarise(cameras, samples, { session = null } = {}) {
         if (bad.length) lines.push({ k: c.k, ok: false, text: `${name} ${bad.join('; ')}.` });
         else lines.push({ k: c.k, ok: true, text: `${name} is good: elbows ${pct(cam.seen.elbows)}, wrists ${pct(cam.seen.wrists)}, hands ${pct(cam.seen.hands)}.` });
     }
-    const gave = session && session.giveWay && Array.isArray(session.giveWay.steps) ? session.giveWay.steps.filter((x) => x && x.level > 0).length : 0;
+    // (The times it eased off: each step up, not the gentle start or the steps back.)
+    let gave = 0, was = 0;
+    for (const x of (session && session.giveWay && Array.isArray(session.giveWay.steps) ? session.giveWay.steps : [])) {
+        if (!x || !Number.isInteger(x.level)) continue;
+        if (x.level > was && x.start !== true) gave += 1;
+        was = x.level;
+    }
     if (gave) lines.push({ k: null, ok: true, text: `Recording eased off ${gave} time${gave === 1 ? '' : 's'} to keep the stream smooth.` });
     lines.sort((a, b) => Number(a.ok) - Number(b.ok));
     return { cameras: out, lines };

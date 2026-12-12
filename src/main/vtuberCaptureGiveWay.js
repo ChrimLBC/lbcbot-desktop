@@ -37,19 +37,25 @@ function makeGiveWay(o = {}) {
     const c = { ...GIVE_WAY, ...o };
     const start = Number.isInteger(o.start) ? Math.max(0, Math.min(MAX_LEVEL, o.start)) : 0;
     let level = start, ramping = start > 0, first = true;
-    let lastUp = -Infinity, lastChange = -Infinity, holdUntil = -Infinity, hold = c.holdMs, base = null, skippedAll = 0;
+    let lastUp = -Infinity, lastChange = -Infinity, lastSign = -Infinity, lastSkip = -Infinity, holdUntil = -Infinity, hold = c.holdMs;
+    let base = null, skippedAll = 0;
     return {
         get level() { return level; },
         get skipped() { return skippedAll; },
+        /** The slow start's ramp counts from t (the cameras all open): no step down before then. */
+        rampFrom(t) { if (ramping && fin(t)) lastChange = Math.max(lastChange, t); },
         update(t, obs, own) {
             // (A slow start's first step waits its ramp from the first look.)
             if (first) { first = false; if (ramping) lastChange = t; }
             let skipped = 0, early = null;
             if (obs && typeof obs === 'object') {
-                const cur = { r: fin(obs.renderSkippedFrames) ? obs.renderSkippedFrames : 0, o: fin(obs.outputSkippedFrames) ? obs.outputSkippedFrames : 0 };
-                // (Counters that went back: OBS restarted, or its output did. A new start, not a skip.)
-                if (base && cur.r >= base.r && cur.o >= base.o) skipped = (cur.r - base.r) + (cur.o - base.o);
-                base = cur;
+                // (A reading missing a counter changes nothing: taken as 0, the next real one would count OBS's whole run as new skips.)
+                if (fin(obs.renderSkippedFrames) && fin(obs.outputSkippedFrames)) {
+                    const cur = { r: obs.renderSkippedFrames, o: obs.outputSkippedFrames };
+                    // (Counters that went back: OBS restarted, or its output did. A new start, not a skip.)
+                    if (base && cur.r >= base.r && cur.o >= base.o) skipped = (cur.r - base.r) + (cur.o - base.o);
+                    base = cur;
+                }
                 // (The budget from OBS's set frame rate: a lagging OBS renders fewer frames, and its own rate would hide the lag.)
                 const fps = fin(obs.fpsTarget) && obs.fpsTarget > 1 ? obs.fpsTarget : fin(obs.activeFps) && obs.activeFps > 1 ? obs.activeFps : 60;
                 const budget = 1000 / fps;
@@ -62,17 +68,22 @@ function makeGiveWay(o = {}) {
                 early = `the recording's encoder is behind (${Math.round(own.encMs || 0)} ms, ${own.inFlight || 0} waiting)`;
             }
             skippedAll += skipped;
-            if (skipped > 0 || early) ramping = false;
+            if (skipped > 0 || early) { ramping = false; lastSign = t; }
             let next = level, why = null;
             if (skipped > 0) {
                 next = Math.min(MAX_LEVEL, level + 2);
+                // (Again within the hold: twice as long. After the longest hold with no skip at all, back to the first.)
                 if (t < holdUntil) hold = Math.min(c.holdMaxMs, hold * 2);
+                else if (t - lastSkip >= c.holdMaxMs) hold = c.holdMs;
+                lastSkip = t;
                 holdUntil = t + hold;
                 why = `OBS skipped ${skipped} frame${skipped === 1 ? '' : 's'}`;
             } else if (early && t - lastUp >= c.upEveryMs) {
                 next = Math.min(MAX_LEVEL, level + 1);
                 why = early;
-            } else if (!early && level > 0 && t >= holdUntil && t - lastChange >= (ramping ? c.rampMs : c.calmMs)) {
+            } else if (!early && level > 0 && t >= holdUntil
+                && (ramping ? t - lastChange >= c.rampMs : t - Math.max(lastChange, lastSign) >= c.calmMs)) {
+                // (Calm counts from the last sign too: OBS straining at the top level moves nothing, and must not look calm.)
                 next = level - 1;
                 why = ramping ? 'starting up, no sign yet' : 'calm again';
             }

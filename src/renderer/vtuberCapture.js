@@ -26,6 +26,8 @@ const G = vtuberCaptureGate;
 const sessionNow = () => performance.timeOrigin + performance.now();
 let port = null, cfg = null, stopping = false, keepEvery = 1, loadTimer = null;
 const cams = [];
+/** Cameras main gave up on before they opened (one at a time, a late one): never opened after. */
+const dropped = new Set();
 const LOAD_EVERY_MS = 250;
 /** While a camera is still (gate on), a keyframe this many times less often: still frames are kept once a second, each would be one. */
 const STILL_KEY_TIMES = 10;
@@ -54,6 +56,7 @@ async function onMain(m) {
         if (m.openGapMs > 0) {
             for (const c of m.cameras) {
                 if (stopping) break;
+                if (dropped.has(c.k)) continue;
                 await openCam(c);
                 await new Promise((r) => setTimeout(r, Math.min(5000, m.openGapMs)));
             }
@@ -65,7 +68,8 @@ async function onMain(m) {
     } else if (m.type === 'stop') {
         await stopAll();
     } else if (m.type === 'drop') {
-        // (Main gave up waiting for this camera: it records nothing more.)
+        // (Main gave up waiting for this camera: it records nothing more, and opens no more if it hasn't yet.)
+        dropped.add(m.k);
         const cam = cams.find((c) => c.k === m.k);
         if (cam) endCam(cam, 'no answer in time');
     }
@@ -109,7 +113,10 @@ async function openCam(c) {
         }
         cam.fps = Math.round(got.frameRate) || 30;
         await configure(cam, got.width, got.height);
-        if (stopping || cam.dead) { cam.track.stop(); if (cam.standin) cam.standin.stop(); return; }
+        if (stopping || cam.dead || dropped.has(cam.k)) {
+            try { if (cam.encoder && cam.encoder.state !== 'closed') cam.encoder.close(); } catch { /* closed */ }
+            cam.dead = true; cam.track.stop(); if (cam.standin) cam.standin.stop(); return;
+        }
         send({ type: 'opened', k: cam.k, label: String(label || '').slice(0, 200), asked, got, codec: cam.codec, hw: cam.hw, standin: cam.standin ? cam.standin.info : null });
         pump(cam);
         if (cam.standin) cam.standin.begin();
@@ -191,7 +198,10 @@ async function pump(cam) {
         const key = cam.forceKey || cam.lastKey === null || f.timestamp - cam.lastKey >= keyEvery || f.timestamp < cam.lastKey;
         if (key) { cam.lastKey = f.timestamp; cam.forceKey = false; }
         try {
-            cam.encAt.set(f.timestamp, performance.now());
+            const tn = performance.now();
+            if (cam.lastEnc) cam.gapMs = tn - cam.lastEnc;
+            cam.lastEnc = tn;
+            cam.encAt.set(f.timestamp, tn);
             cam.encoder.encode(f, { keyFrame: key });
         } catch (e) {
             f.close();
@@ -263,7 +273,9 @@ function loadReport() {
         let w = cam.encMax;
         for (const at of cam.encAt.values()) { w = Math.max(w, now - at); break; } // (the oldest still in)
         cam.encMax = 0;
-        const periodMs = 1000 / (cam.fps || 30);
+        // (Against the frames' real pace into the encoder: the give-way's every 2nd or 4th, the still gate's one a second, or none, where
+        // an encoder that holds a frame until the next one would otherwise read as behind for good.)
+        const periodMs = Math.max(1000 / (cam.fps || 30), cam.gapMs || 0, cam.lastEnc ? now - cam.lastEnc : 0);
         if (!worst || w / periodMs > worst.encMs / worst.periodMs) worst = { encMs: w, periodMs };
         inFlight = Math.max(inFlight, cam.q.inFlight);
     }

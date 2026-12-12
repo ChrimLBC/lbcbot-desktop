@@ -272,6 +272,8 @@ function gateAgainstReel(found, truth, loopMs, fromMs, untilMs, tol = 400) {
 async function runStream(a) {
     const device = await trackerOn(a);
     const reel = process.env.CAPTURE_REEL ? JSON.parse(fs.readFileSync(process.env.CAPTURE_REEL, 'utf8')) : null;
+    // (Without the reel's truth the gate can't be judged: a check that fails says so, rather than one quietly left out.)
+    check('stream: the reel\'s still stretches are given (CAPTURE_REEL)', !!reel, process.env.CAPTURE_REEL || null);
     const loopMs = Number(process.env.CAPTURE_REEL_MS || 60000);
     const vis = () => a.page.evaluate(() => document.visibilityState);
     const runs = {};
@@ -299,7 +301,8 @@ async function runStream(a) {
     check('stream: minimised really was (the window minimised and not visible; the page kept unthrottled while recording)',
         mi.window && mi.window.minimised && !mi.window.visible && sh.window && sh.window.throttled === false && mi.window.throttled === false,
         { shown: [sh.window, sh.page], minimised: [mi.window, mi.page] });
-    check('stream: the page is throttled again once the session stops', mi.after && mi.after.throttled === true, mi.after);
+    // (The tracker still runs after the session, feeding OBS: the page keeps its pace until both have stopped.)
+    check('stream: the page keeps its pace once the session stops while the tracker still runs', mi.after && mi.after.throttled === false, mi.after);
     const liveRate = (run) => (run.r.session.live && run.r.sec ? run.r.session.live.frames / run.r.sec : null);
     check('stream: the VTuber page\'s live track keeps its pace minimised (within 2%)', liveRate(sh) > 0 && liveRate(mi) / liveRate(sh) >= 0.98,
         { shown: r2(liveRate(sh)), minimised: r2(liveRate(mi)) });
@@ -453,7 +456,8 @@ async function runSessions(a) {
                     const r1 = await call('GetStats');
                     await call('StopRecord');
                     obsRec = { started: !(started && started.error), active: !!(status && status.outputActive), why: started && started.error,
-                        skipped: r1 && r0 ? (r1.outputSkippedFrames - r0.outputSkippedFrames) + (r1.renderSkippedFrames - r0.renderSkippedFrames) : null };
+                        // (OBS zeroes its counters when its first output starts: a counter that went back counts from there.)
+                        skipped: r1 && r0 ? [['outputSkippedFrames'], ['renderSkippedFrames']].reduce((x, [f]) => x + (r1[f] >= r0[f] ? r1[f] - r0[f] : r1[f]), 0) : null };
                 }
             },
         });

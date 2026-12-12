@@ -1923,14 +1923,15 @@ function registerIpc() {
         mainWindow.webContents.setBackgroundThrottling(false);
         const status = await vtuber.start(gen);
         if (!status.tracking) {
-            if (fromOwnWindow(event)) mainWindow.webContents.setBackgroundThrottling(true);
+            if (fromOwnWindow(event)) mainWindow.webContents.setBackgroundThrottling(!captureAwake);
             return { ok: false, stopped: true };
         }
         return { ok: true, status };
     });
     ipcMain.handle('vtuber-stop', async (event) => {
         if (!fromOwnWindow(event)) return null;
-        mainWindow.webContents.setBackgroundThrottling(true);
+        // (A capture session still running keeps the page's pace: its stream mode records behind the game.)
+        mainWindow.webContents.setBackgroundThrottling(!captureAwake);
         return vtuber.stop();
     });
     ipcMain.handle('vtuber-refresh', async (event) => (fromOwnWindow(event) ? vtuber.refresh() : null));
@@ -2063,8 +2064,11 @@ app.whenReady().then(async () => {
             const rec = !!(status && status.running);
             if (rec !== captureBadge && process.platform === 'darwin' && app.dock) { captureBadge = rec; app.dock.setBadge(rec ? 'REC' : ''); }
             // (CAP-R: while a session runs the page keeps its pace minimised or covered: its tracker's readings are the live track, and
-            // stream mode records behind the game. Throttled again when it stops.)
-            if (rec !== captureAwake && mainWindow && !mainWindow.isDestroyed()) { captureAwake = rec; mainWindow.webContents.setBackgroundThrottling(!rec); }
+            // stream mode records behind the game. Throttled again when it stops, unless the tracker still runs: it feeds OBS.)
+            if (rec !== captureAwake && mainWindow && !mainWindow.isDestroyed()) {
+                captureAwake = rec;
+                mainWindow.webContents.setBackgroundThrottling(!(rec || (vtuber && vtuber.tracking)));
+            }
         },
         onThumb: (k, data) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtuber-capture-thumb', k, new Uint8Array(data)); },
         // (CAP-R: NVIDIA's encoder sessions in use (Windows; null elsewhere, or with no NVIDIA card: nothing refused), and OBS's counters

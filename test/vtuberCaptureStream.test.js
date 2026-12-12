@@ -155,6 +155,40 @@ test('stream mode beside OBS starts low and ramps up every 4 s with no sign; the
     assert.equal(W.makeGiveWay().update(0, obsAt(), null).level, 0);
 });
 
+test('give way: calm counts from the last sign; a reading missing a counter counts nothing; a hold forgets after the longest calm; the ramp waits for the cameras', () => {
+    // OBS straining (15 ms of its 16.7) with the recording already at none: never "calm again" while it strains.
+    const gw = W.makeGiveWay({ start: W.MAX_LEVEL });
+    gw.update(0, obsAt(0, 0, 15), null);
+    for (let t = 500; t <= 60000; t += 500) assert.equal(gw.update(t, t % 1000 ? null : obsAt(0, 0, 15), null).changed, false, `t ${t}`);
+    // The strain over: calm 20 s after the last sign, not after the last change.
+    assert.equal(gw.update(79000, obsAt(0, 0, 4), null).changed, false);
+    assert.equal(gw.update(80000, obsAt(0, 0, 4), null).level, W.MAX_LEVEL - 1);
+    // A reading with no counters, then OBS's real ones (its whole run's 5000 skipped): nothing new skipped.
+    const g2 = W.makeGiveWay();
+    g2.update(0, obsAt(5000, 0), null);
+    g2.update(500, { averageFrameRenderTime: 4, activeFps: 60, renderSkippedFrames: null, outputSkippedFrames: NaN }, null);
+    const r = g2.update(1000, obsAt(5000, 0), null);
+    assert.deepEqual([r.level, r.skipped], [0, 0]);
+    // Skips again within the hold double it; one after the longest hold with no skip starts from 30 s again.
+    const g3 = W.makeGiveWay();
+    g3.update(0, obsAt(), null);
+    g3.update(1000, obsAt(1), null); // (hold 30 s, to 31 s)
+    g3.update(2000, obsAt(2), null); // (within it: 60 s, to 62 s)
+    for (let t = 2500; t < 62000; t += 500) g3.update(t, obsAt(2), null);
+    let t = 62000 + 600000 + 1000;
+    for (let u = 62000; u < t; u += 500) g3.update(u, obsAt(2), null);
+    assert.equal(g3.level, 0);
+    g3.update(t, obsAt(3), null);
+    assert.equal(g3.update(t + 29900, obsAt(3), null).changed, false);
+    assert.deepEqual([g3.update(t + 30000, obsAt(3), null).level], [1]); // (still 60 s, it would hold to t + 60 s)
+    // The slow start's ramp counts from the cameras open (rampFrom), not from Record.
+    const g4 = W.makeGiveWay({ start: 2 });
+    g4.update(0, obsAt(), null);
+    g4.rampFrom(6000);
+    assert.equal(g4.update(9900, obsAt(), null).changed, false);
+    assert.equal(g4.update(10000, obsAt(), null).level, 1);
+});
+
 test("OBS's set frame rate is the render budget, not the rate a lagging OBS manages; asked once in 30 s", async () => {
     let asked = 0;
     const b = { connected: true, callWithin: async (req) => {
@@ -318,7 +352,7 @@ const sample = (k, n, seen, extra = {}) => ({ k, n, elbowL: seen, elbowR: seen, 
 test("the report's counts: shares seen per camera, the light's and blur's medians, drops; plain lines, problems first", () => {
     const cameras = [
         { k: 0, label: 'Front', frames: 18000, dropped: 0, leftOut: { gaveWay: 0, still: 0 } },
-        { k: 1, label: 'Left', frames: 18000, dropped: 180, leftOut: { gaveWay: 40, still: 0 } },
+        { k: 1, label: 'Left', frames: 18000, kept: 17780, dropped: 180, leftOut: { gaveWay: 40, still: 0 } },
         { k: 2, label: 'Right', frames: 18000, dropped: 0 },
         { k: 3, label: 'Empty', frames: 0, dropped: 0 },
     ];
@@ -329,7 +363,8 @@ test("the report's counts: shares seen per camera, the light's and blur's median
         samples.push(sample(1, i * 30, false, { elbowL: i % 4 !== 0, elbowR: i % 4 !== 0, wristL: i % 2 === 0, wristR: i % 2 === 0, hands: i % 2 === 0 ? 1 : 0 }));
         samples.push(sample(2, i * 30, true, { luma: 40, sharp: 8, bright: i < 30 ? 0.2 : 0 }));
     }
-    const session = { giveWay: { steps: [{ level: 1 }, { level: 2 }, { level: 1 }, { level: 0 }] } };
+    // (Eased off twice: the gentle start and the steps back aren't counted.)
+    const session = { giveWay: { steps: [{ level: 2, start: true }, { level: 1 }, { level: 0 }, { level: 1 }, { level: 3 }, { level: 2 }, { level: 0 }] } };
     const r = R.summarise(cameras, samples, { session });
     const [c0, c1, c2, c3] = r.cameras;
     assert.deepEqual(c0.seen, { elbows: 1, wrists: 1, hands: 1 });
@@ -345,7 +380,9 @@ test("the report's counts: shares seen per camera, the light's and blur's median
     assert.ok(text.includes('Camera 3 is dark: put more light on you; has a blown-out patch (a window or a lamp in view); looks soft: check its focus, or add light so it blurs less.'), text.join('\n'));
     assert.ok(text.includes('Camera 4 recorded nothing.'));
     assert.ok(text.includes('Camera 1 is good: elbows 100%, wrists 100%, hands 100%.'));
-    assert.ok(text.includes('Recording eased off 3 times to keep the stream smooth.'));
+    assert.ok(text.includes('Recording eased off 2 times to keep the stream smooth.'), text.join('\n'));
+    // (An hour of stream mode, most frames left out while still: the drops are a share of the frames meant to be kept.)
+    assert.equal(R.summarise([{ k: 0, frames: 108000, kept: 4000, dropped: 300, leftOut: { gaveWay: 0, still: 103700 } }], []).cameras[0].dropShare, 0.0698);
     assert.ok(!text.some((t) => /Front|Left|Right|calibrat/i.test(t)), 'plain words: the cameras as the card numbers them');
     const unread = R.summarise([{ k: 0, frames: 300, dropped: 0 }], []);
     assert.equal(unread.lines[0].text, "Camera 1 couldn't be read.");
