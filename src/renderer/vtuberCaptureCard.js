@@ -404,6 +404,8 @@ function paint() {
         ? 'OBS Virtual Camera is your stream’s picture. Set it to your webcam alone: in OBS, Virtual Camera ⚙ → Output type: Source → your webcam.'
         : taken ? 'Is OBS using that camera? In OBS, Virtual Camera ⚙ → Output type: Source → that webcam, then Start Virtual Camera and pick OBS Virtual Camera here.' : '';
     hint.hidden = taken || obsCam ? card.running || card.starting : true;
+    // Where the tape goes (CAP-7m), before Record only: it is put on before a session, not during one.
+    $('vt-cap-tape').hidden = card.running || card.starting;
     // The bar: Record (or Stop), the time and the prompter's buttons.
     const rec = $('vt-cap-rec');
     rec.classList.toggle('is-running', card.running);

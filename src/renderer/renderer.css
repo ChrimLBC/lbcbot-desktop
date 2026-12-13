@@ -1688,6 +1688,16 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .vt-cap__stream svg { width: 16px; height: 16px; }
 .vt-cap__stream[hidden], .vt-cap__hint[hidden], .vt-cap__report[hidden], .vt-cap__tag[hidden] { display: none; }
 .vt-cap__hint { margin-top: 10px; padding: 0 2px; line-height: 1.45; }
+/* Where the tape goes (CAP-7m): a mirror view, as the previews are, so his left arm is on the left; before Record only. */
+.vt-cap__tape { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 0 2px; }
+.vt-cap__tape[hidden] { display: none; }
+.vt-cap__tape .hint { margin: 0; line-height: 1.45; }
+.vt-cap__tape-pic { flex: 0 0 auto; width: 56px; height: 46px; }
+.vt-cap__tape-body { fill: #4a5162; }
+.vt-cap__tape-arm { fill: none; stroke: #4a5162; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+.vt-cap__tape-l, .vt-cap__tape-r { stroke-width: 2.4; stroke-linecap: round; }
+.vt-cap__tape-l { stroke: #2bff3a; }
+.vt-cap__tape-r { stroke: #ff2bb0; }
 .vt-cap__tag { position: absolute; left: 6px; top: 6px; height: 20px; padding: 0 7px; border-radius: 999px; background: rgba(15, 17, 22, 0.78); color: var(--accent); font-size: 11.5px; line-height: 20px; white-space: nowrap; }
 .vt-cap__msg.is-warn, .vt-cap__report .is-warn { color: #fbbf24; }
 .vt-cap__report { margin: 10px 0 0; padding: 0 2px; list-style: none; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
