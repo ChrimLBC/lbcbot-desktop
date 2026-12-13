@@ -25,7 +25,7 @@ const C = require('./captureCalib');
 const S = require('./captureScene');
 
 /** The truth's own version: a change to how it's made or written is a new number, so a new id and a new folder. */
-const TRUTH_V = 2; // (2: the hand pass scores both labellings on the same points, CAP-5 review)
+const TRUTH_V = 3; // (2: the hand pass scores both labellings on the same points, CAP-5 review; 3: pair lines, the path settles conflicts, CAP-5b)
 
 /* ---- The joint registry: Pose's 33 (legs included), then the left hand's 21, then the right's (plan §2.9) ---------------------------- */
 
@@ -250,11 +250,16 @@ function gridOf(tracks, cams, { hz = 60, from = -Infinity, to = Infinity } = {})
  * The session's lines per camera and group (px; a camera's pixels are its own size: its focal length over its distance), each `k` × a
  * median over the session (every `every`-th grid sample), never under `minPx`:
  *  - loo, for a reading against the other views' point: the median of the camera's errors against the point of the others (≥ 3 views);
- *  - agree, for views solved together (do they agree?): the median of the camera's errors in two-view solves.
+ *  - agree, for views solved together (do they agree?): the median of the camera's errors in two-view solves;
+ *  - pair, the same per pair of cameras (pair[a][b]: camera a's errors solved with b), from every pair the sample's views make. A two-view
+ *    solve shares the pair's disagreement by the views' weights, so a camera's share depends on its partner (CAP-5 review: the line learnt
+ *    from the first pair only had the front camera's elbows at 71 px with the left camera and 15 px with the right).
  */
-function sessionLines(tracks, cams, grid, joints, { k = 3, minPx = 15, every = 3 } = {}) {
+function sessionLines(tracks, cams, grid, joints, { k = 3, minPx = 15, every = 3, pairEvery = 2 } = {}) {
     const lists = () => tracks.map(() => GROUPS.map(() => []));
     const loo = lists(), agree = lists(), fitL = {}, smp = newSample(), P = C.newProj(false);
+    const pairL = tracks.map(() => tracks.map(() => GROUPS.map(() => [])));
+    let nth = 0;
     for (let n = 3; n <= tracks.length; n += 1) fitL[n] = lists();
     for (let gi = 0; gi < grid.n; gi += every) {
         const tau = grid.t0 + gi * grid.step;
@@ -262,7 +267,16 @@ function sessionLines(tracks, cams, grid, joints, { k = 3, minPx = 15, every = 3
             const vs = viewsAt(tracks, cams, j, tau, -1, smp);
             if (vs.length < 2) continue;
             const g = groupOf(j), q2 = pointOf(vs.slice(0, 2));
-            if (q2) { agree[vs[0].c][g].push(q2.err[0]); agree[vs[1].c][g].push(q2.err[1]); }
+            if (q2) { agree[vs[0].c][g].push(q2.err[0]); agree[vs[1].c][g].push(q2.err[1]); pairL[vs[0].c][vs[1].c][g].push(q2.err[0]); pairL[vs[1].c][vs[0].c][g].push(q2.err[1]); }
+            if (vs.length > 2 && (nth += 1) % pairEvery === 0) {
+                for (let a = 0; a < vs.length; a += 1) {
+                    for (let b = a + 1; b < vs.length; b += 1) {
+                        if (a === 0 && b === 1) continue;
+                        const qp = pointOf([vs[a], vs[b]]);
+                        if (qp) { pairL[vs[a].c][vs[b].c][g].push(qp.err[0]); pairL[vs[b].c][vs[a].c][g].push(qp.err[1]); }
+                    }
+                }
+            }
             if (vs.length < 3) continue;
             const qa = pointOf(vs);
             if (qa) for (let i = 0; i < vs.length; i += 1) fitL[vs.length][vs[i].c][g].push(qa.err[i]);
@@ -281,10 +295,15 @@ function sessionLines(tracks, cams, grid, joints, { k = 3, minPx = 15, every = 3
     // count has its own line, as its errors run larger with more views; one without enough samples borrows the loo line.)
     const fit = {};
     for (let n = 3; n <= tracks.length; n += 1) fit[n] = med(fitL[n]).map((byG, c) => byG.map((x, g) => (x == null ? looLine[c][g] : Math.max(minPx, kk * x))));
-    return { k, minPx, looMedian, agreeMedian, loo: looLine, agree: line(agreeMedian, kk), fit, n: loo.map((byG) => byG.map((x) => x.length)) };
+    const agreeLine = line(agreeMedian, kk);
+    // (A pair without enough samples borrows the camera's two-view line.)
+    const pair = pairL.map((byB, a) => byB.map((byG, b) => (a === b ? null : byG.map((x, g) => (x.length >= 20 ? Math.max(minPx, kk * C.quantile(x, 0.5)) : agreeLine[a][g])))));
+    return { k, minPx, looMedian, agreeMedian, loo: looLine, agree: agreeLine, pair, fit, n: loo.map((byG) => byG.map((x) => x.length)) };
 }
 /** The line a solve of these views is held to: the two-view line, or the line for its count. */
 const fitOf = (lines, n) => (n <= 2 ? lines.agree : lines.fit[n] || lines.loo);
+/** Camera a's line in a two-view solve with camera b. */
+const pairLine = (lines, a, b, g) => (lines.pair && lines.pair[a] && lines.pair[a][b] ? lines.pair[a][b][g] : lines.agree[a][g]);
 /**
  * Each camera's spread per group (px, the views' weights) from the session itself: its leave-one-out median over 1.1774 (a 2D error's
  * median is 1.1774σ; the others' point adds a little, so it errs wide). CAP-4's spreads are measured on few samples and can be far off
@@ -302,12 +321,19 @@ const withHands = (pose, hands) => {
     const out = {};
     const mix = (a, b) => a.map((byG, c) => byG.map((x, g) => (g === 5 ? b[c][5] : x)));
     for (const key of ['looMedian', 'agreeMedian', 'loo', 'agree', 'n']) out[key] = mix(pose[key], hands[key]);
+    out.pair = pose.pair.map((byB, a) => byB.map((byG, b) => (byG ? byG.map((x, g) => (g === 5 ? hands.pair[a][b][5] : x)) : null)));
     out.fit = {};
     for (const n of Object.keys(pose.fit)) out.fit[n] = mix(pose.fit[n], hands.fit[n]);
     return out;
 };
 /** How far a solve's views are past their lines: the largest error over its camera's line (≤ 1: they agree). */
-const past = (q, vs, lines, g) => { const line = fitOf(lines, vs.length); let m = 0; for (let i = 0; i < vs.length; i += 1) m = Math.max(m, q.err[i] / line[vs[i].c][g]); return m; };
+const past = (q, vs, lines, g) => {
+    if (vs.length === 2) return Math.max(q.err[0] / pairLine(lines, vs[0].c, vs[1].c, g), q.err[1] / pairLine(lines, vs[1].c, vs[0].c, g));
+    const line = fitOf(lines, vs.length);
+    let m = 0;
+    for (let i = 0; i < vs.length; i += 1) m = Math.max(m, q.err[i] / line[vs[i].c][g]);
+    return m;
+};
 
 /* ---- The reader's steady offsets ------------------------------------------------------------------------------------------------------ */
 
@@ -384,7 +410,7 @@ function swapPass(tracks, cams, lines, { minJoints = 3, ratio = 0.5 } = {}) {
                 } else if (others.length === 1) {
                     const qa = pointOf([asRead, others[0]]), qb = pointOf([swapped, others[0]]);
                     if (!qa || !qb) continue;
-                    const A0 = lines.agree[c][g], A1 = lines.agree[others[0].c][g];
+                    const A0 = pairLine(lines, c, others[0].c, g), A1 = pairLine(lines, others[0].c, c, g);
                     c0 += Math.min((qa.err[0] / A0) ** 2 + (qa.err[1] / A1) ** 2, 16);
                     c1 += Math.min((qb.err[0] / A0) ** 2 + (qb.err[1] / A1) ** 2, 16);
                     two[x] = qb.X;
@@ -406,6 +432,82 @@ function swapPass(tracks, cams, lines, { minJoints = 3, ratio = 0.5 } = {}) {
     tracks.forEach((tr, c) => { for (let i = 0; i < tr.n; i += 1) if (found[c][i]) swapPose(tr, i); });
     return found;
 }
+
+/* ---- Each camera's own path -------------------------------------------------------------------------------------------------------------- */
+
+/**
+ * Reading i of joint j against its own camera's path in time (2D): a quadratic through its nearest read neighbours (up to `side` each side,
+ * within `spanMs`), found by consensus: every triple of them is tried, the one most of the others fall within `tol` px of wins, and it is
+ * refitted on those, so misreads among the neighbours don't steer it. Returns the reading's distance from it (px), or NaN where fewer
+ * than three neighbours agree or they don't lie on both sides. Readings as read, whatever the passes have dropped since.
+ */
+function pathResidual(tr, i, j, tol, side = 3, spanMs = 120) {
+    const { at, J, pos, read } = tr, idx = [];
+    for (let p = i - 1, m = 0; p >= 0 && m < side && at[i] - at[p] <= spanMs; p -= 1) if (read[p * J + j]) { idx.push(p); m += 1; }
+    const back = idx.length;
+    for (let p = i + 1, m = 0; p < tr.n && m < side && at[p] - at[i] <= spanMs; p += 1) if (read[p * J + j]) { idx.push(p); m += 1; }
+    const n = idx.length;
+    if (n < 3 || back === 0 || back === n) return NaN;
+    const t = idx.map((p) => (at[p] - at[i]) / 100), u = idx.map((p) => pos[(p * J + j) * 2]), v = idx.map((p) => pos[(p * J + j) * 2 + 1]);
+    // (The quadratic through three points, at time x: Lagrange's form.)
+    const lag3 = (a, b, c, y, x) => y[a] * (((x - t[b]) * (x - t[c])) / ((t[a] - t[b]) * (t[a] - t[c]))) + y[b] * (((x - t[a]) * (x - t[c])) / ((t[b] - t[a]) * (t[b] - t[c]))) + y[c] * (((x - t[a]) * (x - t[b])) / ((t[c] - t[a]) * (t[c] - t[b])));
+    let best = null, bestN = 0, bestS = Infinity;
+    for (let a = 0; a < n; a += 1) {
+        for (let b = a + 1; b < n; b += 1) {
+            for (let c = b + 1; c < n; c += 1) {
+                const inl = [];
+                let ss = 0;
+                for (let m = 0; m < n; m += 1) {
+                    const e = Math.hypot(lag3(a, b, c, u, t[m]) - u[m], lag3(a, b, c, v, t[m]) - v[m]);
+                    if (e <= tol) { inl.push(m); ss += e * e; }
+                }
+                if (inl.length > bestN || (inl.length === bestN && ss < bestS)) { best = inl; bestN = inl.length; bestS = ss; }
+            }
+        }
+    }
+    if (!best || bestN < 3 || !best.some((m) => m < back) || !best.some((m) => m >= back)) return NaN;
+    // (The consensus refitted: least squares through its points, a quadratic in time per axis.)
+    let s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, bu0 = 0, bu1 = 0, bu2 = 0, bv0 = 0, bv1 = 0, bv2 = 0;
+    for (const m of best) {
+        const x = t[m], x2 = x * x;
+        s0 += 1; s1 += x; s2 += x2; s3 += x2 * x; s4 += x2 * x2;
+        bu0 += u[m]; bu1 += u[m] * x; bu2 += u[m] * x2; bv0 += v[m]; bv1 += v[m] * x; bv2 += v[m] * x2;
+    }
+    // (Only the value at x = 0 is wanted: the first unknown of [s0 s1 s2; s1 s2 s3; s2 s3 s4] c = b, by Cramer's rule.)
+    const det = s0 * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2);
+    if (!(Math.abs(det) > 1e-12)) return NaN;
+    const c0 = (b0, b1, b2) => (b0 * (s2 * s4 - s3 * s3) - s1 * (b1 * s4 - s3 * b2) + s2 * (b1 * s3 - s2 * b2)) / det;
+    const x0 = i * J + j;
+    return Math.hypot(pos[x0 * 2] - c0(bu0, bu1, bu2), pos[x0 * 2 + 1] - c0(bv0, bv1, bv2));
+}
+
+/**
+ * Every reading of these joints against its camera's path (pathResidual), into tr.path (px, NaN unknown) and tr.pathLine (per group: the
+ * session's rule, 3× the median residual and over 15 px). Twice: the first with the floor as the consensus' reach, the second with the
+ * lines it measured. The path only settles two views that disagree (catchPass): on its own it drops nothing, as fast moves put clean
+ * readings off any short curve (CAP-5: CAP-4's despike on pose dropped 6% of clean elbows).
+ */
+function pathPass(tracks, joints, { k = 3, minPx = 15 } = {}) {
+    tracks.forEach((tr) => {
+        if (!tr.path) { tr.path = new Float32Array(tr.n * tr.J).fill(NaN); tr.pathLine = GROUPS.map(() => minPx); }
+        for (let round = 0; round < 2; round += 1) {
+            const lists = GROUPS.map(() => []);
+            for (const j of joints) {
+                const tol = round ? tr.pathLine[groupOf(j)] : minPx;
+                for (let i = 0; i < tr.n; i += 1) {
+                    const x = i * tr.J + j;
+                    if (!tr.read[x]) { tr.path[x] = NaN; continue; }
+                    const e = pathResidual(tr, i, j, tol);
+                    tr.path[x] = e;
+                    if (Number.isFinite(e)) lists[groupOf(j)].push(e);
+                }
+            }
+            if (round === 0) for (let g = 0; g < GROUPS.length; g += 1) if (lists[g].length >= 20) tr.pathLine[g] = Math.max(minPx, k * C.quantile(lists[g], 0.5));
+        }
+    });
+}
+/** Whether reading x (frame i × J + joint j) is off its camera's path: 1 off, 0 on, -1 unknown. */
+const offPath = (tr, x, j) => (!tr.path || !Number.isFinite(tr.path[x]) ? -1 : tr.path[x] > tr.pathLine[groupOf(j)] ? 1 : 0);
 
 /* ---- The misread catch ---------------------------------------------------------------------------------------------------------------- */
 
@@ -445,9 +547,13 @@ function catchPass(tracks, cams, lines, joints) {
                 const others = viewsAt(tracks, cams, j, tau, c, smp);
                 if (!others.length) continue;
                 const g = groupOf(j), L = lines.loo[c][g], me = viewOf(tracks, cams, c, i, j);
+                // (Two views that disagree: either could be the misread. The reading off its own camera's path is called one; one on its
+                // path stays (the other view's reading is judged on its own turn, and the grid still holds the pair to its line, so it
+                // makes no truth while they disagree); with its path unknown, both stay out, a conflict.)
+                const settle = () => { const o = offPath(tr, i * tr.J + j, j); if (o !== 0) marks.push(c, i, j, o === 1 ? R.MISREAD : R.CONFLICT); };
                 if (others.length === 1) {
                     const q = pointOf([me, others[0]]);
-                    if (!q || past(q, [me, others[0]], lines, g) > 1) marks.push(c, i, j, R.CONFLICT);
+                    if (!q || past(q, [me, others[0]], lines, g) > 1) settle();
                     continue;
                 }
                 const q = pointOf(others);
@@ -460,7 +566,7 @@ function catchPass(tracks, cams, lines, joints) {
                     const rest = [me, ...others.filter((_, x) => x !== o)], r = pointOf(rest);
                     if (r && past(r, rest, lines, g) <= 1) fine = true;
                 }
-                if (!fine) marks.push(c, i, j, R.CONFLICT);
+                if (!fine) settle();
             }
         }
     });
@@ -471,6 +577,11 @@ function catchPass(tracks, cams, lines, joints) {
         if (marks[m + 3] === R.MISREAD) count.misread += 1; else count.conflict += 1;
     }
     return count;
+}
+
+/** Readings left out as a conflict back in, to be judged again. */
+function unconflict(tracks, joints) {
+    for (const tr of tracks) for (let i = 0; i < tr.n; i += 1) for (const j of joints) { const x = i * tr.J + j; if (tr.state[x] === R.CONFLICT) { tr.ok[x] = 1; tr.state[x] = R.KEPT; } }
 }
 
 /* ---- The grid: each joint's raw 3D -------------------------------------------------------------------------------------------------- */
@@ -771,7 +882,7 @@ function handPass(tracks, cams, lines, pose, grid, { ratio = 0.5 } = {}) {
                         if (others.length >= 2) { const q = pointOf(others); if (!q || past(q, others, lines, 5) > 1 || !C.projJ(cams[c], q.X, P)) return undefined; return Math.min(((P.u - me.u) ** 2 + (P.v - me.v) ** 2) / lines.loo[c][5] ** 2, 16); }
                         const q = pointOf([me, others[0]]); if (!q) return undefined;
                         if (p === 0 && j === HAND0[other] + p) wx = { X: q.X, side };
-                        return Math.min((q.err[0] / lines.agree[c][5]) ** 2 + (q.err[1] / lines.agree[others[0].c][5]) ** 2, 16);
+                        return Math.min((q.err[0] / pairLine(lines, c, others[0].c, 5)) ** 2 + (q.err[1] / pairLine(lines, others[0].c, c, 5)) ** 2, 16);
                     };
                     const a = cost(hasA, HAND0[side] + p), b2 = cost(hasB, HAND0[other] + p);
                     if (a === undefined || b2 === undefined) continue;
@@ -926,6 +1037,7 @@ function buildTruth(tracks, cams, opts = {}) {
     lap('lines');
     const swaps = opts.swaps === false ? tracks.map((tr) => new Uint8Array(tr.n)) : swapPass(tracks, cams, lines0);
     lap('swaps');
+    if (opts.path !== false) pathPass(tracks, POSE_JOINTS, opts.lines);
     const caught = { pose: catchPass(tracks, cams, lines0, POSE_JOINTS) };
     // (CAP-4's despike: on the hands only by default ('hands'; 'all', 'none'). On pose it dropped 6% of clean elbows on paper-moves (fast
     // arm circles leave a clean reading far from its neighbours' median) and caught nothing the views and the track don't.)
@@ -936,6 +1048,8 @@ function buildTruth(tracks, cams, opts = {}) {
     const boot = retest(tracks, cams, trackOf(raw, grid, POSE_JOINTS, null, opts.track), grid, POSE_JOINTS, opts.lines);
     let lines1 = sessionLines(tracks, cams, grid, POSE_JOINTS, opts.lines);
     if (opts.reweigh !== false) { reweigh(cams, lines1, [0, 1, 2, 3, 4]); lines1 = sessionLines(tracks, cams, grid, POSE_JOINTS, opts.lines); }
+    // (The first catch's conflicts are judged again on the session's own lines: with no track there (both views out) the retest can't.)
+    unconflict(tracks, POSE_JOINTS);
     caught.pose2 = catchPass(tracks, cams, lines1, POSE_JOINTS);
     lap('posecatch');
     gridPass(tracks, cams, grid, POSE_JOINTS, lines1, raw, one);
@@ -946,6 +1060,7 @@ function buildTruth(tracks, cams, opts = {}) {
     const handLines0 = sessionLines(tracks, cams, grid, HAND_JOINTS, opts.lines);
     const lines0h = withHands(lines1, handLines0);
     const flips = opts.swaps === false ? tracks.map((tr) => new Uint8Array(tr.n)) : handPass(tracks, cams, lines0h, pose1, grid);
+    if (opts.path !== false) pathPass(tracks, HAND_JOINTS, opts.lines);
     caught.hands = catchPass(tracks, cams, lines0h, HAND_JOINTS);
     despiked.hands = dsp === 'all' || dsp === 'hands' ? tracks.reduce((a, tr) => a + despike(tr, HAND_JOINTS), 0) : 0;
     const all = [...POSE_JOINTS, ...HAND_JOINTS];
@@ -955,6 +1070,7 @@ function buildTruth(tracks, cams, opts = {}) {
     let handLines = sessionLines(tracks, cams, grid, HAND_JOINTS, opts.lines);
     if (opts.reweigh !== false) { reweigh(cams, handLines, [5]); handLines = sessionLines(tracks, cams, grid, HAND_JOINTS, opts.lines); }
     const lines = withHands(lines1, handLines);
+    unconflict(tracks, HAND_JOINTS);
     caught.hands2 = catchPass(tracks, cams, lines, HAND_JOINTS);
     lap('hands');
     one = new Map();
@@ -1142,7 +1258,7 @@ function writeTruth(sessionDir, id, files) {
 module.exports = {
     TRUTH_V, POSE_N, HAND0, NJ, JOINT_NAMES, GROUPS, groupOf, POSE_JOINTS, HAND_JOINTS, PARTNER, SIDE, PARENT, ORDER, BONES, F, FLAG_NAMES, R, ONE_SIGMA_M,
     readTrack, put, exchange, swapPose, flipHands, sampleOk, newSample, viewsAt, viewOf, pointOf, upOf, handed,
-    gridOf, sessionLines, biasPass, swapPass, despike, catchPass, newSeries, has, isTruth, at3, set3, gridPass,
+    gridOf, sessionLines, pairLine, biasPass, swapPass, pathResidual, pathPass, offPath, despike, catchPass, unconflict, newSeries, has, isTruth, at3, set3, gridPass,
     smoothAxis, ldlSolve, sessionBones, holdBones, trackOf, trackAt, sideHands, handPass, retest, guessOnes, buildTruth,
     coverage, viewAngles, residualPattern, noiseFrom, truthId, frameLines, parseLines, writeTruth,
 };

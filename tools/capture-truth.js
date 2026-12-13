@@ -47,6 +47,24 @@ function camsOf(cal, ks, seg = null) {
     });
 }
 
+/**
+ * Refuses a calibration that can't be truth (CAP-5b: CAP-5 scored the add scene on a calibration written before CAP-4's add checks, its
+ * added camera a 17 px focal, and every point it saw went wrong): a used camera, in any segment, whose field of view isn't 40-120° (no lens
+ * the solve makes), or an added camera with no passed fit (the add's own median-miss bound). The caller leaves such a camera out with
+ * --cams or solves it again.
+ */
+function checkCalib(cal, ks, { fov = [40, 120], maxP50 = 8 } = {}) {
+    const why = new Set();
+    for (const list of [cal.cameras, ...(cal.segments || []).map((s) => s.cameras || [])]) for (const c of list) {
+        if (!ks.includes(c.k)) continue;
+        const deg = C.fovOfFocal(c.w, C.solverCam(c).f);
+        if (!(deg >= fov[0] && deg <= fov[1])) why.add(`camera ${c.k}'s field of view comes out at ${Number.isFinite(deg) ? deg.toFixed(1) : '?'}°`);
+    }
+    const a = cal.added;
+    if (a && ks.includes(a.k) && !(a.fit && a.fit.p50 <= maxP50)) why.add(`camera ${a.k} was added without passing the add's fit (${a.fit ? `median miss ${a.fit.p50} px` : 'none recorded'})`);
+    if (why.size) throw new Error(`${cal.id} can't be truth: ${[...why].join('; ')}. Leave the camera out with --cams, or solve it again`);
+}
+
 /** Planted swaps (a seeded per-mille share of each camera's frames), for testing the swap test past the scene's own few. */
 function plantSwaps(tracks, perMille, seed = 5) {
     const R = S.rng(seed);
@@ -148,6 +166,10 @@ function score(sessionDir, run, ks, fk = ks[0]) {
     const err = { track: G.map(() => []), raw: G.map(() => []), bridged: G.map(() => []), shoulderScale: G.map(() => []) };
     const joint = new Map([[13, []], [14, []], [15, []], [16, []]]);
     const cross = { hasTrack: [0, 0, 0, 0], hasRaw: [0, 0, 0, 0], truthCrossed: 0, measured: 0, right: 0, rightGap2cm: 0, measuredGap2cm: 0 };
+    // (By how many cameras read both elbows there (the scene's own visibility: in the picture and not missed, misreads included): two or
+    // more can make truth; fewer stay "seen by one". measured: the track has both forearms; truth: the views gave all four that sample.)
+    // (clean: the same, with a camera whose either elbow is a misread there not counted as seeing them.)
+    const seen = { two: { n: 0, measured: 0, truth: 0, right: 0 }, fewer: { n: 0, measured: 0, truth: 0, right: 0 }, twoClean: { n: 0, measured: 0, truth: 0, right: 0 } };
     const cell = () => ({ misread: 0, caught: 0, caughtCalled: 0, clean: 0, dropped: 0, called: 0, conflict: 0 });
     const catches = { pose: cell(), hand: cell(), byGroup: G.map(cell), handSided: { n: 0, right: 0 } };
     // (A reading left out is either called a misread (the catch, the despike, the track's retest) or left unsettled in a conflict (two
@@ -193,17 +215,32 @@ function score(sessionDir, run, ks, fk = ks[0]) {
                 const tc = crossOrder(P[0], P[1], P[2], P[3], f);
                 if (tc) {
                     cross.truthCrossed += 1;
+                    const tau = grid.t0 + i * grid.step;
+                    let nSee = 0, nClean = 0;
+                    tracks.forEach((tr, c) => {
+                        const t = tau + cams[c].d, k = C.frameAt(tr, t);
+                        if (k < 0) return;
+                        const b = k + 1 < tr.n && Math.abs(tr.at[k + 1] - t) < Math.abs(tr.at[k] - t) ? k + 1 : k;
+                        if (!(Math.abs(tr.at[b] - t) <= tr.dt && tr.read[b * tr.J + 13] && tr.read[b * tr.J + 14])) return;
+                        nSee += 1;
+                        const ev = events && events.get(`${ks[c]}:${tr.row[b]}`);
+                        if (!ev || !ev.misread.some((x) => x === 13 || x === 14)) nClean += 1;
+                    });
+                    const bins = [nSee >= 2 ? seen.two : seen.fewer, ...(nClean >= 2 ? [seen.twoClean] : [])];
+                    const allTruth = [13, 15, 14, 16].every((j) => T.isTruth(raw, i, j));
+                    for (const bin of bins) { bin.n += 1; if (allTruth) bin.truth += 1; }
                     const M = [13, 15, 14, 16].map((j) => (T.has(track, i, j) ? T.at3(track, i, j) : null));
                     M.forEach((m, q) => { if (m) cross.hasTrack[q] += 1; if (T.isTruth(raw, i, [13, 15, 14, 16][q])) cross.hasRaw[q] += 1; });
                     if (M.every(Boolean)) {
                         cross.measured += 1;
+                        for (const bin of bins) bin.measured += 1;
                         if (Math.abs(tc.gap) >= 0.02) cross.measuredGap2cm += 1;
                         const gap = (() => {
                             // (Mine at the same crossing point's share along each forearm: the closest points of the two segments.)
                             const cp = closest(M[0], M[1], M[2], M[3]);
                             return C.dot(C.sub(cp[0], cp[1]), f);
                         })();
-                        if (Math.sign(gap) === tc.order) { cross.right += 1; if (Math.abs(tc.gap) >= 0.02) cross.rightGap2cm += 1; }
+                        if (Math.sign(gap) === tc.order) { cross.right += 1; for (const bin of bins) bin.right += 1; if (Math.abs(tc.gap) >= 0.02) cross.rightGap2cm += 1; }
                     }
                 }
             }
@@ -261,7 +298,12 @@ function score(sessionDir, run, ks, fk = ks[0]) {
         wristElbow: { track: all('track'), raw: all('raw'), bridged: all('bridged'), shoulderScale: all('shoulderScale') },
         joints: Object.fromEntries([...joint].map(([j, l]) => [T.JOINT_NAMES[j], pcts(l)])),
         groups: { track: groups(err.track), raw: groups(err.raw), bridged: groups(err.bridged) },
-        crossing: { ...cross, orderRight: rate(cross.right, cross.measured), orderRightGap2cm: rate(cross.rightGap2cm, cross.measuredGap2cm) },
+        crossing: {
+            ...cross, orderRight: rate(cross.right, cross.measured), orderRightGap2cm: rate(cross.rightGap2cm, cross.measuredGap2cm),
+            seenByTwo: { ...seen.two, coverage: rate(seen.two.measured, seen.two.n), truthCoverage: rate(seen.two.truth, seen.two.n), orderRight: rate(seen.two.right, seen.two.measured) },
+            seenByTwoClean: { ...seen.twoClean, coverage: rate(seen.twoClean.measured, seen.twoClean.n), truthCoverage: rate(seen.twoClean.truth, seen.twoClean.n), orderRight: rate(seen.twoClean.right, seen.twoClean.measured) },
+            seenByFewer: { ...seen.fewer, coverage: rate(seen.fewer.measured, seen.fewer.n), orderRight: rate(seen.fewer.right, seen.fewer.measured) },
+        },
         misreads: {
             pose: rates(catches.pose), hand: rates(catches.hand),
             byGroup: Object.fromEntries(G.map((g, gi) => [g, rates(catches.byGroup[gi])])),
@@ -295,6 +337,7 @@ function run(sessionDir, readId) {
     const calibId = safeId(opt('calib'));
     const cal = readJson(path.join(sessionDir, 'calib', calibId, 'calib.json'));
     const ks = opt('cams') ? opt('cams').split(',').map(Number) : cal.cameras.map((c) => c.k);
+    checkCalib(cal, ks);
     const settings = settingsOf(ks);
     const id = T.truthId(readId, calibId, settings);
     // (A run with planted swaps is a test of sabotaged readings: never written as truth.)
@@ -313,7 +356,8 @@ function run(sessionDir, readId) {
     const tScore = Date.now();
     const rawText = T.frameLines(raw.s, raw.grid), trackText = T.frameLines(track.s, track.grid);
     const files = { 'raw.jsonl.gz': zlib.gzipSync(rawText), 'track.jsonl.gz': zlib.gzipSync(trackText) };
-    const rl = (o) => Object.fromEntries(Object.entries(o).map(([k2, v]) => [k2, Array.isArray(v) ? v.map((byG) => byG.map((x) => r(x))) : rl(v)]));
+    const rv = (v) => (Array.isArray(v) ? v.map(rv) : v == null || typeof v !== 'object' ? r(v) : rl(v));
+    const rl = (o) => Object.fromEntries(Object.entries(o).map(([k2, v]) => [k2, rv(v)]));
     const counts = R.parts.map((p) => p.res.counts), linesOut = R.parts.map((p) => ({ first: rl(p.res.lines.first), final: rl(p.res.lines.final), retest: rl(p.res.lines.retest) }));
     const meta = {
         kind: 'lbcbot-capture-truth3d', v: T.TRUTH_V, id, reader: readId, calib: calibId, settings, session: path.basename(sessionDir), made: new Date().toISOString(),
@@ -345,6 +389,7 @@ function subsets(sessionDir, readId) {
     const calibId = safeId(opt('calib'));
     const cal = readJson(path.join(sessionDir, 'calib', calibId, 'calib.json'));
     const ks = (opt('cams') || '0,1,2').split(',').map(Number);
+    checkCalib(cal, ks);
     const settings = settingsOf(ks);
     const hasTruth = fs.existsSync(path.join(sessionDir, 'truth.json'));
     const full = runTruth(sessionDir, readId, cal, ks, settings);
@@ -433,4 +478,4 @@ if (require.main === module) {
     try { main(); } catch (e) { console.error(process.env.TRUTH_DEBUG ? e.stack : e.message); process.exit(1); }
 }
 
-module.exports = { score, bestScale, crossOrder, closest, merged, runTruth, camsOf };
+module.exports = { score, bestScale, crossOrder, closest, merged, runTruth, camsOf, checkCalib };

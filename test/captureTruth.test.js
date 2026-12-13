@@ -183,7 +183,7 @@ test('the truth format: frame lines round-trip, the id names its inputs, and not
     const id = T.truthId('paper/1', 'c2-x', { a: 1, b: [2] });
     assert.equal(id, T.truthId('paper/1', 'c2-x', { b: [2], a: 1 }), 'settings in any order');
     assert.notEqual(id, T.truthId('paper/1', 'c2-x', { a: 2, b: [2] }), 'other settings, another id');
-    assert.match(id, /^t2-paper_1--c2-x-[0-9a-f]{8}$/);
+    assert.match(id, /^t3-paper_1--c2-x-[0-9a-f]{8}$/);
 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cap5-truth-')), sess = path.join(root, 'session'), outside = path.join(root, 'outside');
     fs.mkdirSync(sess); fs.mkdirSync(outside);
