@@ -253,8 +253,11 @@ on. `node tools/pack-verify.js dist/win-unpacked` checks both, and the workflow 
 hidden check on the packed code: `npx electron-builder --mac --dir`, then `VTUBER_APP=dist/mac-arm64/LBCBot.app/Contents/Resources/app.asar`.
 
 An installed app checks on launch and every six hours, downloads in the background, and then **waits**: the
-Settings pane offers a Restart button and the update otherwise applies on the next normal quit. Nothing restarts
-itself — this app is open while someone is live.
+Settings pane offers a Restart button, and otherwise the update installs the next time the app **opens**, before its
+window (a small "Updating LBCBot" window, the installer, then the new version; one attempt per version, see
+`src/main/updateLaunch.js`). Nothing restarts itself — this app is open while someone is live — and nothing installs
+while it closes: closing is when people shut down, and a shutdown that kills the installer half way deletes the app
+(Chris's PC, 2026-12-13, UPD-1).
 
 **Windows only.** Squirrel.Mac refuses to update an app that is not code-signed, so a mac build cannot
 self-update until there is a Developer ID certificate; the Settings pane says so there rather than pretending to
