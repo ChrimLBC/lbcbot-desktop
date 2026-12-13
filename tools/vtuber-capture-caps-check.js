@@ -150,8 +150,13 @@ async function launch(userData) {
         // ---- 1, 3 and 8 cameras -------------------------------------------------------------------------------------------------------
         await set(ONE);
         await page.click('.nav__item[data-pane="vtuber"]');
-        await set(ONE);
-        check('1 camera listed, its preview on', !!(await listed(1)));
+        // (The page may load again as the app settles, and its cameras with it: set again until the card lists them.)
+        const one = await until(async () => {
+            if (!(await page.evaluate(() => !!window.__fake && window.__fake.list.length === 1))) await page.evaluate(fakeCameras).then(() => set(ONE));
+            const c = await card();
+            return c.on && c.cams.length === 1 && c.cams[0].name === 'Logitech BRIO' && (c.cams[0].preview || c.cams[0].why) ? c : null;
+        }, 15000, 500);
+        check('1 camera listed, its preview on', !!one && one.cams[0].preview, one && one.cams);
         await shot('cams-1');
         await set(THREE);
         check('3 cameras listed', !!(await listed(3)));

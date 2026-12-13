@@ -88,8 +88,11 @@ function save(choices) {
 }
 
 async function listCams() {
+    // (Listings can overlap (a refresh, a devicechange): the newest wins, an older one that ends later is dropped.)
+    const seq = card.listSeq = (card.listSeq || 0) + 1;
     let devices = [];
     try { devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput' && d.deviceId); } catch { /* none */ }
+    if (seq !== card.listSeq) return;
     const r = C.listCams({ devices, standins: card.on ? card.standins || [] : [], picks: card.picks, savedFront: card.savedFront, old: card.cams, front: card.front });
     card.cams = r.cams;
     card.front = r.front;
@@ -516,7 +519,7 @@ function paint() {
     let warn = false;
     // (A session that stopped by itself keeps saying why until he acts; then the reason there's no Record.)
     if (!card.running && !card.starting && low && !(card.bad && card.msg)) { text = line.why; bad = true; }
-    else if (!card.running && !card.starting && lowStream && !(card.bad && card.msg) && !text) { text = C.diskLine({ ...d, moves: d.stream }, false).why; bad = true; } else if (!card.running && !card.starting && !included().length && card.cams.length) text = 'Pick a camera.';
+    else if (!card.running && !card.starting && lowStream && !(card.bad && card.msg)) { text = C.diskLine({ ...d, moves: d.stream }, false).why; bad = true; } else if (!card.running && !card.starting && !included().length && card.cams.length) text = 'Pick a camera.';
     else if (card.running && !text && st && st.level > 0) { text = 'Easing off so OBS stays smooth.'; warn = true; } else if (card.running && !text && card.mode === 'stream') text = 'Stream mode: recording quietly.';
     msg.textContent = text;
     msg.classList.toggle('is-bad', !!bad);
