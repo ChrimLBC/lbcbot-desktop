@@ -144,6 +144,7 @@ async function served(url, { hash = false } = {}) {
     }
     return {
         cacheControl: res.headers.get('cache-control'),
+        cacheStatus: res.headers.get('cf-cache-status'),
         contentType: res.headers.get('content-type'),
         size,
         sha512: hash ? h.digest('base64') : null,
@@ -164,18 +165,39 @@ async function retried(what, fn, waits = [15, 30, 45, 60]) {
     }
 }
 
-function expectHeader(name, got, want, url) {
-    if (got !== want) throw new Error(`${url}: ${name} is "${got}", want "${want}"`);
+/** The Cache-Control the object is stored with in the bucket: what this script set. */
+function storedCacheControl(key) {
+    return aws(['s3api', 'head-object', '--bucket', BUCKET, '--key', key, '--output', 'json'], { json: true }).CacheControl;
 }
 
-async function checkServedFile(url, { sha512, size, cacheControl }) {
+/**
+ * The served Cache-Control. An immutable file must be served exactly so. A no-cache one is stored no-cache (checked in the bucket),
+ * but the zone's Browser Cache TTL (4 h, seen in the 12-13 dry run) rewrites a shorter header to `max-age=14400` for browsers;
+ * Cloudflare's edge still doesn't keep it (never a cache HIT, and the body is checked to be the one just uploaded), and the updater asks
+ * for latest.yml with a fresh `?noCache=` query each time. So for no-cache: no-cache, or that rewrite, never a HIT.
+ */
+function expectCacheControl(s, want, url, key) {
+    if (want === NO_CACHE) {
+        const stored = storedCacheControl(key);
+        if (stored !== NO_CACHE) throw new Error(`${key} is stored with Cache-Control "${stored}", want "${NO_CACHE}"`);
+        const rewritten = /^max-age=(\d+)$/.exec(s.cacheControl || '');
+        if (s.cacheControl !== NO_CACHE && !(rewritten && Number(rewritten[1]) <= 14400)) {
+            throw new Error(`${url}: Cache-Control is "${s.cacheControl}", want "${NO_CACHE}" (or the zone's max-age=14400 at most)`);
+        }
+        if (/^hit$/i.test(s.cacheStatus || '')) throw new Error(`${url}: served from Cloudflare's cache (${s.cacheStatus})`);
+        return;
+    }
+    if (s.cacheControl !== want) throw new Error(`${url}: Cache-Control is "${s.cacheControl}", want "${want}"`);
+}
+
+async function checkServedFile(url, key, { sha512, size, cacheControl }) {
     const s = await retried(url, async () => {
         const r = await served(url, { hash: true });
         if (r.size !== size || r.sha512 !== sha512) throw new Error(`served ${r.size} bytes that don't match latest.yml (${size})`);
         return r;
     });
-    expectHeader('Cache-Control', s.cacheControl, cacheControl, url);
-    console.log(`  ok   ${url}  ${s.size} bytes, sha512 matches, ${s.cacheControl}`);
+    expectCacheControl(s, cacheControl, url, key);
+    console.log(`  ok   ${url}  ${s.size} bytes, sha512 matches, ${s.cacheControl} (cf ${s.cacheStatus})`);
 }
 
 function sha512File(file) {
@@ -207,7 +229,7 @@ async function publish({ prefix, dir }) {
         const liveInfo = live && yaml.load(live.body.toString('utf8'));
         if (liveInfo && String(liveInfo.version) === version) {
             const named = new URL(liveInfo.path, `${base}/`).href;
-            await checkServedFile(named, { sha512: liveInfo.sha512, size: liveInfo.files[0].size, cacheControl: IMMUTABLE });
+            await checkServedFile(named, `${prefix}/${String(liveInfo.path)}`, { sha512: liveInfo.sha512, size: liveInfo.files[0].size, cacheControl: IMMUTABLE });
             console.log(`  ok   ${prefix}/ already serves ${version} (an earlier run's build): left as it is`);
             return;
         }
@@ -220,13 +242,13 @@ async function publish({ prefix, dir }) {
 
     put(installer, `${prefix}/${version}/${file}`, IMMUTABLE, 'application/octet-stream');
     put(blockmap, `${prefix}/${version}/${file}.blockmap`, IMMUTABLE, 'application/octet-stream');
-    await checkServedFile(`${base}/${version}/${file}`, { sha512: feed.sha512, size: feed.size, cacheControl: IMMUTABLE });
+    await checkServedFile(`${base}/${version}/${file}`, `${prefix}/${version}/${file}`, { sha512: feed.sha512, size: feed.size, cacheControl: IMMUTABLE });
     const bm = await retried('blockmap', () => served(`${base}/${version}/${file}.blockmap`));
     if (bm.size !== fs.statSync(blockmap).size) throw new Error('the served blockmap differs from the built one');
-    expectHeader('Cache-Control', bm.cacheControl, IMMUTABLE, `${base}/${version}/${file}.blockmap`);
+    expectCacheControl(bm, IMMUTABLE, `${base}/${version}/${file}.blockmap`);
 
     put(installer, `${prefix}/${file}`, NO_CACHE, 'application/octet-stream');
-    await checkServedFile(`${base}/${file}`, { sha512: feed.sha512, size: feed.size, cacheControl: NO_CACHE });
+    await checkServedFile(`${base}/${file}`, `${prefix}/${file}`, { sha512: feed.sha512, size: feed.size, cacheControl: NO_CACHE });
 
     // Last: only now does the feed name the new version, and every file it names is already served. Checked for a newer version
     // once more: a second tag's run may have finished while this one uploaded.
@@ -240,10 +262,10 @@ async function publish({ prefix, dir }) {
         if (r.body.toString('utf8') !== feed.text) throw new Error(`${base}/latest.yml is not the file just uploaded`);
         return r;
     });
-    expectHeader('Cache-Control', y.cacheControl, NO_CACHE, `${base}/latest.yml`);
+    expectCacheControl(y, NO_CACHE, `${base}/latest.yml`, `${prefix}/latest.yml`);
     const named = new URL(yaml.load(feed.text).path, `${base}/`).href;
     if (named !== `${base}/${version}/${file}`) throw new Error(`latest.yml names ${named}, not the checked file`);
-    console.log(`  ok   ${base}/latest.yml names ${version}, served as uploaded, ${y.cacheControl}`);
+    console.log(`  ok   ${base}/latest.yml names ${version}, served as uploaded, ${y.cacheControl} (stored no-cache, cf ${y.cacheStatus})`);
 }
 
 function prune({ prefix, version, keep, expect }) {
