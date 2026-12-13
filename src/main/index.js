@@ -2,6 +2,7 @@
 
 const { app, BrowserWindow, dialog, ipcMain, shell, screen, session, desktopCapturer, systemPreferences, globalShortcut, webContents, MessageChannelMain, powerSaveBlocker } = require('electron');
 const path = require('node:path');
+const { execFile } = require('node:child_process');
 const store = require('./store');
 const sites = require('./sites');
 const { LbcBot } = require('./lbcbot');
@@ -228,6 +229,16 @@ function openUpdatingWindow(version) {
     return win;
 }
 
+/** Whether the update installer (the artifact's own name) is running: a launch then leaves it to reopen LBCBot. */
+function installerRunning() {
+    return new Promise((resolve) => {
+        const args = ['/FI', 'IMAGENAME eq LBCBot-Setup.exe', '/NH', '/FO', 'CSV'];
+        execFile('tasklist', args, { windowsHide: true, timeout: 5000 }, (error, out) => {
+            resolve(!error && /"LBCBot-Setup\.exe"/i.test(String(out)));
+        });
+    });
+}
+
 /** Set when Windows ends the session during the launch install's check: the install must not start then. */
 let sessionEnding = false;
 /** The updating window while it is up; startup done (the main window made once), for a second launch to come back to. */
@@ -277,11 +288,13 @@ async function updateBeforeOpening() {
             log,
             cache: async () => readPendingCache((await autoUpdater.getOrCreateDownloadHelper()).cacheDirForPendingUpdate),
             onUpdating: (v) => { version = v; win = openUpdatingWindow(v); },
+            installerRunning,
             // The Restart button's install: silent, and the new version opens by itself after it, as the window says.
             install: () => {
                 if (isQuitting || sessionEnding || !autoUpdater.installerPath) return false;
                 autoUpdater.quitAndInstall(true, true);
-                return true;
+                // (False when it could not start: electron-updater clears this then, and the app opens instead.)
+                return autoUpdater.quitAndInstallCalled === true;
             },
         });
     } catch (error) {
@@ -292,6 +305,10 @@ async function updateBeforeOpening() {
         out = { install: false };
     }
     if (out.install) return { stop: true };
+    if (out.quit) {
+        app.quit();
+        return { stop: true };
+    }
     if (win && !win.isDestroyed()) win.loadFile(UPDATING_HTML, { query: { s: 'fallback', v: app.getVersion() } });
     return { stop: false, window: win, autoUpdater, downloading: out.downloading ? version : null };
 }
@@ -1722,7 +1739,14 @@ function registerIpc() {
         return updater.status;
     });
 
-    ipcMain.handle('restart-for-update', async () => updater.restartAndInstall());
+    ipcMain.handle('restart-for-update', async () => {
+        // A capture session's files are closed first (10 s at most), as a quit does: the installer closes LBCBot
+        // within seconds and would cut them off. The pane already says the install is starting.
+        if (updater.status.state === 'ready' && capture && capture.s) {
+            await Promise.race([capture.stop('update'), new Promise((r) => { setTimeout(r, 10000); })]);
+        }
+        return updater.restartAndInstall();
+    });
 
     ipcMain.handle('update-settings', async (_event, rawPatch) => {
         // GreenSplit's address and on/off change only through connect/disconnect/forget below: the address is where

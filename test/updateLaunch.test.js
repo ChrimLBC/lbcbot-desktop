@@ -51,14 +51,17 @@ const offers = (version, sha = SHA, size = 100) => (u) => {
     u.emit('update-available', { version, files: [{ url: 'LBCBot-Setup.exe', sha512: sha, size }], sha512: sha });
 };
 
-function run({ mark, current = '1.3.24', updater, cache = async () => ({ sha512: SHA, size: 100 }), install, timeoutMs = 2000 }) {
+function run({
+    mark, current = '1.3.24', updater, cache = async () => ({ sha512: SHA, size: 100 }), install, timeoutMs = 2000,
+    installerRunning = async () => false,
+}) {
     const dir = tmpDir();
     const marks = L.markStore(dir);
     if (mark) marks.write(mark);
     const lines = [];
     const events = { updating: [], installs: 0 };
     const p = L.launchUpdate({
-        marks, current, updater, cache, timeoutMs,
+        marks, current, updater, cache, timeoutMs, installerRunning,
         log: (l) => lines.push(l),
         onUpdating: (v) => events.updating.push(v),
         install: install || (() => { events.installs += 1; return true; }),
@@ -201,6 +204,21 @@ test('one attempt per version: opened again still on the old version, the mark i
         { mark: { version: '1.3.26', state: 'ready' }, write: true, atLaunch: true });
     // The new version opening forgets its mark.
     assert.equal(L.decideLaunch({ version: '1.3.25', state: 'trying' }, '1.3.25').action, 'forget');
+});
+
+test('opened while the silent installer runs: this copy leaves at once, the mark untouched, nothing checked', async () => {
+    const u = fakeUpdater(offers('1.3.25'));
+    const r = await run({ mark: { version: '1.3.25', state: 'trying' }, updater: u, installerRunning: async () => true });
+    assert.deepEqual(r.out, { install: false, quit: true });
+    assert.deepEqual(r.mark, { version: '1.3.25', state: 'trying' });
+    assert.equal(u.calls.check, 0);
+    assert.equal(r.events.updating.length, 0);
+    assert.match(r.lines.join('\n'), /1\.3\.25 is installing now; LBCBot reopens by itself/);
+    // A ready mark never asks (no install of ours can be running before its `trying` is written).
+    let asked = 0;
+    const installerRunning = async () => { asked += 1; return true; };
+    await run({ mark: { version: '1.3.25', state: 'ready' }, updater: fakeUpdater(offers('1.3.25')), installerRunning });
+    assert.equal(asked, 0);
 });
 
 test('no mark, or an unreadable one, starts normally', async () => {

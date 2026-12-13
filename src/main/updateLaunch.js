@@ -191,10 +191,11 @@ function waitForCached({ updater, version, cache, timeoutMs }) {
 
 /**
  * The launch decision, carried out. Returns { install: true } once the install has been started (the app is quitting),
- * or { install: false, why?, downloading? } to open the app normally.
+ * { install: false, quit: true } when the installer is running already (this copy must leave), or
+ * { install: false, why?, downloading? } to open the app normally.
  *
  * deps: marks (markStore), current (app version), updater, cache() → readPendingCache result, timeoutMs, log,
- *       onUpdating(version) (shows the window), install() (quitAndInstall(true, true): silent, reopens).
+ *       onUpdating(version) (shows the window), installerRunning() (async), install() (quitAndInstall(true, true): silent, reopens).
  */
 async function launchUpdate(deps) {
     const { marks, current, log } = deps;
@@ -210,6 +211,12 @@ async function launchUpdate(deps) {
         return { install: false };
     }
     if (d.action === 'spend') {
+        // Opened while the silent install runs (the old copy is gone, nothing on screen): this copy leaves at once and
+        // the mark stays, since the installer reopens LBCBot itself. Opening now would run on files being replaced.
+        if (deps.installerRunning && await deps.installerRunning()) {
+            log(`Update: ${d.version} is installing now; LBCBot reopens by itself after it.`);
+            return { install: false, quit: true };
+        }
         marks.write({ version: d.version, state: 'spent' });
         log(`Update: ${d.why}. Settings → Restart to update installs it.`);
         return { install: false, why: d.why };
