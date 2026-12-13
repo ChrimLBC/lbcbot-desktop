@@ -221,45 +221,66 @@ function openUpdatingWindow(version) {
     win.loadFile(UPDATING_HTML, { query: { s: 'updating', v: version } });
     win.webContents.on('will-navigate', (event) => event.preventDefault());
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    // Windows ending the session (shutdown, restart, log off) never sends before-quit: noted here so no install starts then.
+    win.on('query-session-end', () => { sessionEnding = true; });
+    win.on('session-end', () => { sessionEnding = true; });
     return win;
 }
 
+/** Set when Windows ends the session during the launch install's check: the install must not start then. */
+let sessionEnding = false;
+
 /**
  * UPD-1: an update downloaded last time installs now, before anything else starts — never as the app closes (see
- * updateLaunch.js for why). Only on an installed Windows copy, and only with a mark. The single-instance lock is held
- * while this decides and installs, so a second copy opened meanwhile (a double click) closes instead of deciding too.
- * Returns { stop: true } when the app is quitting (installing, or another copy is), else what the normal start needs.
+ * updateLaunch.js for why). Only on an installed Windows copy, and only with a mark.
+ *
+ * An installed Windows copy runs once: a second launch shows the first one's window and closes. Otherwise a second
+ * copy could act on the mark while the first runs — and the installer closes every LBCBot it finds, mid-stream included.
+ * Returns { stop: true } when this copy is quitting (installing, or another copy runs), else what the normal start needs.
  */
 async function updateBeforeOpening() {
     if (!Updater.supported) return { stop: false };
-    const marks = markStore(app.getPath('userData'));
-    if (!marks.exists()) return { stop: false };
     if (!app.requestSingleInstanceLock()) {
-        log('Update: another LBCBot is opening or installing an update; this copy closes.');
         app.quit();
         return { stop: true };
     }
+    app.on('second-instance', () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+    });
+    const marks = markStore(app.getPath('userData'));
+    if (!marks.exists()) return { stop: false };
     // eslint-disable-next-line global-require
     const { autoUpdater } = require('electron-updater');
     configureUpdater(autoUpdater, { autoDownload: false, log });
     let win = null;
     let version = null;
-    const out = await launchUpdate({
-        marks,
-        current: app.getVersion(),
-        updater: autoUpdater,
-        log,
-        cache: async () => readPendingCache((await autoUpdater.getOrCreateDownloadHelper()).cacheDirForPendingUpdate),
-        onUpdating: (v) => { version = v; win = openUpdatingWindow(v); },
-        // The Restart button's install: the installer shows itself, and the new version opens after it.
-        install: () => {
-            if (isQuitting || !autoUpdater.installerPath) return false;
-            autoUpdater.quitAndInstall(false, true);
-            return true;
-        },
-    });
+    let out;
+    try {
+        out = await launchUpdate({
+            marks,
+            current: app.getVersion(),
+            updater: autoUpdater,
+            log,
+            cache: async () => readPendingCache((await autoUpdater.getOrCreateDownloadHelper()).cacheDirForPendingUpdate),
+            onUpdating: (v) => { version = v; win = openUpdatingWindow(v); },
+            // The Restart button's install: the installer shows itself, and the new version opens after it.
+            install: () => {
+                if (isQuitting || sessionEnding || !autoUpdater.installerPath) return false;
+                autoUpdater.quitAndInstall(false, true);
+                return true;
+            },
+        });
+    } catch (error) {
+        // A mark that can't be written (a file held by antivirus, a full disk) never stops the app opening, and nothing
+        // installs without its `trying` mark on disk: the mark goes, and the Restart button still works.
+        try { marks.clear(); } catch (_) { /* the next launch meets it again, and opens the same way */ }
+        log(`Update: opened without installing: ${error.message}`);
+        out = { install: false };
+    }
     if (out.install) return { stop: true };
-    app.releaseSingleInstanceLock();
     if (win && !win.isDestroyed()) win.loadFile(UPDATING_HTML, { query: { s: 'fallback', v: app.getVersion() } });
     return { stop: false, window: win, autoUpdater, downloading: out.downloading ? version : null };
 }
