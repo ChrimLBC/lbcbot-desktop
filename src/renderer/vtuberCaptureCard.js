@@ -223,7 +223,8 @@ async function openPreview(c) {
     }
     if (!wantPreviews() || !card.cams.includes(c)) { stream.getTracks().forEach((t) => t.stop()); return; }
     C.settle(c, { stream, picks: card.picks });
-    if (c.include && !included().some((x) => x.key === card.front)) card.front = c.key;
+    // (Back from a failure: his saved Front is his Front again, ticked.)
+    if (c.include && (c.pick === card.savedFront || !included().some((x) => x.key === card.front))) card.front = c.key;
     c.stream = stream;
     c.el.video.srcObject = stream;
     c.el.video.play().catch(() => {});
@@ -514,7 +515,8 @@ function paint() {
     let text = card.msg, bad = card.bad;
     let warn = false;
     // (A session that stopped by itself keeps saying why until he acts; then the reason there's no Record.)
-    if (!card.running && !card.starting && low && !(card.bad && card.msg)) { text = line.why; bad = true; } else if (!card.running && !card.starting && !included().length && card.cams.length) text = 'Pick a camera.';
+    if (!card.running && !card.starting && low && !(card.bad && card.msg)) { text = line.why; bad = true; }
+    else if (!card.running && !card.starting && lowStream && !(card.bad && card.msg) && !text) { text = C.diskLine({ ...d, moves: d.stream }, false).why; bad = true; } else if (!card.running && !card.starting && !included().length && card.cams.length) text = 'Pick a camera.';
     else if (card.running && !text && st && st.level > 0) { text = 'Easing off so OBS stays smooth.'; warn = true; } else if (card.running && !text && card.mode === 'stream') text = 'Stream mode: recording quietly.';
     msg.textContent = text;
     msg.classList.toggle('is-bad', !!bad);
@@ -542,17 +544,14 @@ function wire() {
     $('vt-cap-rec').addEventListener('click', () => (card.running ? stopRec() : record('moves')));
     $('vt-cap-stream').addEventListener('click', () => { if (!card.running) record('stream'); });
     $('vt-cap-again').addEventListener('click', lookAgain);
-    // The cap, autosaved: a whole number of GB in range as it's typed (after a pause) and on leaving the box; anything else puts it back.
+    // The cap, autosaved: a whole number of GB in range on Enter or leaving the box (never a part-typed one); anything else puts it back.
     const cap = $('vt-cap-cap');
-    let capT = null;
     const saveCap = (final) => {
-        clearTimeout(capT);
         const v = Number(cap.value);
         if (Number.isInteger(v) && v >= card.capMin && v <= card.capMax) {
             if (v !== card.capGb) { card.capGb = v; save({ capGb: v }).then(() => refreshDisk()); }
         } else if (final) cap.value = String(card.capGb);
     };
-    cap.addEventListener('input', () => { clearTimeout(capT); capT = setTimeout(() => saveCap(false), 600); });
     cap.addEventListener('change', () => saveCap(true));
     $('vt-cap-back').addEventListener('click', back);
     $('vt-cap-pause').addEventListener('click', pause);
