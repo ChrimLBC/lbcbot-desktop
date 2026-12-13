@@ -72,7 +72,7 @@ function checkCalib(cal, ks, { fov = [40, 120], maxP50 = 8 } = {}) {
         if (!(deg >= fov[0] && deg <= fov[1])) why.add(`camera ${c.k}'s field of view comes out at ${Number.isFinite(deg) ? deg.toFixed(1) : '?'}°`);
     }
     const a = cal.added;
-    if (a && ks.includes(a.k) && !(a.fit && a.fit.p50 <= maxP50)) why.add(`camera ${a.k} was added without passing the add's fit (${a.fit ? `median miss ${a.fit.p50} px` : 'none recorded'})`);
+    if (a && ks.includes(a.k) && !(a.fit && Number.isFinite(a.fit.p50) && a.fit.p50 <= maxP50)) why.add(`camera ${a.k} was added without passing the add's fit (${a.fit ? `median miss ${a.fit.p50} px` : 'none recorded'})`);
     if (why.size) throw new Error(`${cal.id} can't be truth: ${[...why].join('; ')}. Leave the camera out with --cams, or solve it again`);
 }
 

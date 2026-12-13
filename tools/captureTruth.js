@@ -305,8 +305,9 @@ function sessionLines(tracks, cams, grid, joints, { k = 3, minPx = 15, every = 3
 /** The line a solve of these views is held to: the two-view line, or the line for its count. */
 const fitOf = (lines, n) => (n <= 2 ? lines.agree : lines.fit[n] || lines.loo);
 /** Camera a's line in a two-view solve with camera b. */
-// (Never under the camera's own two-view line: a pair's line is learnt mostly where a third view also reads, the easy frames, and on
-// render-1 a 15 px pair line under a 38 px camera line split its crossings into conflicts: crossing measured 104 → 37.)
+// (No floor: a pair's line is learnt mostly where a third view also reads, the easy frames. On render-1 a 15 px pair line under a 38 px
+// camera line split its crossings into conflicts (measured 104 → 37); flooring it at the camera's line let wrong order in (93%). So the
+// pair lines are used only with --two-view.)
 const pairLine = (lines, a, b, g) => (lines.pair && lines.pair[a] && lines.pair[a][b] ? lines.pair[a][b][g] : lines.agree[a][g]);
 /**
  * Each camera's spread per group (px, the views' weights) from the session itself: its leave-one-out median over 1.1774 (a 2D error's
