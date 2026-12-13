@@ -754,37 +754,34 @@ function handPass(tracks, cams, lines, pose, grid, { ratio = 0.5 } = {}) {
             if (!hasL && !hasR) continue;
             const tau = tr.at[i] - cams[c].d;
             const poseW = { l: trackAt(pose, grid, 15, tau), r: trackAt(pose, grid, 16, tau) };
-            // (My point read as `side`'s: its cost; null when no other view sees that side's point; undefined when they disagree.)
-            const sideCost = (me, side, p) => {
-                const others = viewsAt(tracks, cams, HAND0[side] + p, tau, c, smp);
-                if (others.length >= 2) {
-                    const q = pointOf(others);
-                    if (!q || past(q, others, lines, 5) > 1 || !C.projJ(cams[c], q.X, P)) return undefined;
-                    return Math.min(((P.u - me.u) ** 2 + (P.v - me.v) ** 2) / lines.loo[c][5] ** 2, 16);
-                }
-                if (others.length === 1) {
-                    const q = pointOf([me, others[0]]);
-                    if (!q) return undefined;
-                    let cost = Math.min((q.err[0] / lines.agree[c][5]) ** 2 + (q.err[1] / lines.agree[others[0].c][5]) ** 2, 16);
-                    if (p === 0 && poseW[side]) cost += Math.min((C.norm(C.sub(q.X, poseW[side])) / 0.05) ** 2, 16);
-                    return cost;
-                }
-                return null;
-            };
-            // (Each key point under both labellings together, as the swap test does: a labelling no other view can measure costs the cap;
-            // a point neither can measure, or whose views disagree among themselves, counts for neither. CAP-5 review: one misread knuckle
-            // flipped a lone hand in every camera when the exchange cost nothing.)
-            let c0 = 0, c1 = 0, used = 0;
-            for (const mine of ['l', 'r']) {
-                if (!tr.ok[i * tr.J + HAND0[mine]]) continue;
-                const other = mine === 'l' ? 'r' : 'l';
+            // (Each key point under both labellings together, as the swap test does. CAP-5 review: one misread knuckle flipped a lone hand
+            // in every camera when the exchange cost nothing; two cameras disagreeing on a hand's side flipped both.)
+            // (Per side the other views see: my hand of that side against it (as sided) and my other hand (exchanged); a hand I lack costs the cap.)
+            let c0 = 0, c1 = 0, used = 0, multi = 0, wx = null;
+            for (const side of ['l', 'r']) {
+                const other = side === 'l' ? 'r' : 'l';
                 for (const p of HAND_KEYS) {
-                    if (!tr.ok[i * tr.J + HAND0[mine] + p]) continue;
-                    const me = viewOf(tracks, cams, c, i, HAND0[mine] + p);
-                    const a = sideCost(me, mine, p), b = sideCost(me, other, p);
-                    if (a === undefined || b === undefined || (a === null && b === null)) continue;
-                    c0 += a === null ? 16 : a; c1 += b === null ? 16 : b; used += 1;
+                    const hasA = tr.ok[i * tr.J + HAND0[side] + p], hasB = tr.ok[i * tr.J + HAND0[other] + p];
+                    if (!hasA && !hasB) continue;
+                    const others = viewsAt(tracks, cams, HAND0[side] + p, tau, c, smp);
+                    if (!others.length) continue;
+                    const cost = (has, j) => {
+                        if (!has) return 16;
+                        const me = viewOf(tracks, cams, c, i, j);
+                        if (others.length >= 2) { const q = pointOf(others); if (!q || past(q, others, lines, 5) > 1 || !C.projJ(cams[c], q.X, P)) return undefined; return Math.min(((P.u - me.u) ** 2 + (P.v - me.v) ** 2) / lines.loo[c][5] ** 2, 16); }
+                        const q = pointOf([me, others[0]]); if (!q) return undefined;
+                        if (p === 0 && j === HAND0[other] + p) wx = { X: q.X, side };
+                        return Math.min((q.err[0] / lines.agree[c][5]) ** 2 + (q.err[1] / lines.agree[others[0].c][5]) ** 2, 16);
+                    };
+                    const a = cost(hasA, HAND0[side] + p), b2 = cost(hasB, HAND0[other] + p);
+                    if (a === undefined || b2 === undefined) continue;
+                    c0 += a; c1 += b2; used += 1; if (others.length >= 2) multi += 1;
                 }
+            }
+            if (used >= 2 && c0 >= used && c1 < ratio * c0 && multi < 1) {
+                // (Only one other view: either could be the mis-sided one; the pose wrists decide, or nothing is changed.)
+                const o = wx && (wx.side === 'l' ? 'r' : 'l');
+                if (!wx || !poseW[wx.side] || !poseW[o] || !(C.norm(C.sub(wx.X, poseW[wx.side])) < C.norm(C.sub(wx.X, poseW[o])))) continue;
             }
             if (used >= 2 && c0 >= used && c1 < ratio * c0) found[c][i] = 1;
         }

@@ -221,14 +221,16 @@ test('hands: a misread knuckle never re-sides a lone hand, and a lone hand read 
     };
     const cams = [lookAt([0, 1.4, -1.2], 1300, 0), lookAt([-0.9, 1.45, -0.85], 1200, 1), lookAt([0.9, 1.4, -0.85], 1250, 2)];
     const hand = (t) => Array.from({ length: 21 }, (_, p) => [-0.2 + 0.01 * p + 0.02 * Math.sin(0.002 * t), 1.2 + 0.005 * p, -0.1]);
-    // (Only the left hand is in view; `slot` says which side each camera reads it as.)
-    const make = (slot) => cams.map((cam) => {
+    // (`seen(k)`: the true hands camera k sees and the side it reads each as; the right hand is 0.4 m to the left hand's right.)
+    const make = (seen) => cams.map((cam) => {
         const rows = [];
         for (let i = 0; i < 60; i += 1) rows.push({ at: i * 33.333, n: i, w: W, h: H, pose: { img: [] }, hands: [] });
         const tr = T.readTrack(rows, cam), P = C.newProj(false);
         for (let i = 0; i < tr.n; i += 1) {
-            const X = hand(tr.at[i]);
-            for (let p = 0; p < 21; p += 1) { C.projJ(cam, X[p], P); T.put(tr, i, T.HAND0[slot(cam.k)] + p, P.u, P.v, 0.9); }
+            const X = hand(tr.at[i]), map = seen(cam.k);
+            for (const [s, slot] of Object.entries(map)) {
+                for (let p = 0; p < 21; p += 1) { C.projJ(cam, s === 'l' ? X[p] : C.add(X[p], [0.4, 0, 0]), P); T.put(tr, i, T.HAND0[slot] + p, P.u, P.v, 0.9); }
+            }
         }
         return tr;
     });
@@ -236,12 +238,19 @@ test('hands: a misread knuckle never re-sides a lone hand, and a lone hand read 
     const grid = { hz: 60, step: 1000 / 60, t0: 0, n: 120 }, pose = T.newSeries(grid.n);
     const frames = (found) => found.map((a) => a.reduce((s, v) => s + v, 0));
 
-    const one = make(() => 'l');
+    const one = make(() => ({ l: 'l' }));
     one[0].pos[(30 * T.NJ + T.HAND0.l + 5) * 2] += 40; // (one knuckle 40 px off in camera 0)
     assert.deepEqual(frames(T.handPass(one, cams, lines, pose, grid)), [0, 0, 0], 'a misread knuckle re-sides nothing');
 
-    const wrong = make((k) => (k === 0 ? 'r' : 'l'));
+    const wrong = make((k) => ({ l: k === 0 ? 'r' : 'l' }));
     const n = frames(T.handPass(wrong, cams, lines, pose, grid));
     assert.ok(n[0] >= 55, `camera 0's lone hand put back on the left: ${n[0]} of 60`);
     assert.deepEqual(n.slice(1), [0, 0], 'the cameras that read it right are left alone');
+
+    const two = make((k) => (k === 0 ? { l: 'r' } : k === 1 ? { l: 'l' } : {}));
+    assert.deepEqual(frames(T.handPass(two, cams, lines, pose, grid)), [0, 0, 0], 'two cameras that disagree, nothing to judge them: left alone');
+
+    const both = make((k) => (k === 0 ? { l: 'r', r: 'l' } : { l: 'l' }));
+    const nb = frames(T.handPass(both, cams, lines, pose, grid));
+    assert.ok(nb[0] >= 55, `camera 0's two hands, exchanged, put back: ${nb[0]} of 60`);
 });
