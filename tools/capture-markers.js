@@ -38,12 +38,21 @@ const opt = (name, dflt = null) => { const i = argv.indexOf(`--${name}`); return
 const flag = (name) => argv.includes(`--${name}`);
 const r = (x, k = 100) => (x == null || !Number.isFinite(x) ? null : Math.round(x * k) / k);
 const readLines = (file) => zlib.gunzipSync(fs.readFileSync(file)).toString('utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+const { parseIndex } = require('../src/main/vtuberCapture');
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const safeId = (id) => { if (!/^[A-Za-z0-9._-]+$/.test(String(id || '')) || /^\.+$/.test(id)) throw new Error(`not an id: ${id}`); return id; };
 const pcts = (l) => ({ n: l.length, p50: r(C.quantile(l, 0.5)), p95: r(C.quantile(l, 0.95)) });
 const log = (...a) => console.error(`[${new Date().toISOString().slice(11, 19)}]`, ...a);
 const readerRows = (dir, readId, k) => readLines(path.join(dir, 'read', safeId(readId), `cam-${k}.jsonl.gz`)).filter((x) => x.n != null && Number.isFinite(x.at));
 const markerRows = (dir, fid, k) => readLines(path.join(dir, 'marker', safeId(fid), `cam-${k}.jsonl.gz`));
+const bridged = (tr, i, j) => !!(tr.flags && tr.flags[i * T.NJ + j] & T.F.BRIDGED);
+/** A calibration the stickers can use: CAP-4's checks, and one pose a camera for the session (a bumped camera's segments: not yet). */
+const calibOf = (dir, calibId, ks) => {
+    const cal = readJson(path.join(dir, 'calib', safeId(calibId), 'calib.json'));
+    if (Array.isArray(cal.segments) && cal.segments.length > 1) throw new Error(`calibration ${calibId} has ${cal.segments.length} segments (a camera moved): the stickers use one pose a camera`);
+    if (ks) CT.checkCalib(cal, ks);
+    return cal;
+};
 const camsIn = (dir, fid) => fs.readdirSync(path.join(dir, 'marker', safeId(fid))).map((f) => /^cam-(\d+)\.jsonl\.gz$/.exec(f)).filter(Boolean).map((m) => Number(m[1])).sort((a, b) => a - b);
 
 /* ---- find --------------------------------------------------------------------------------------------------------------------------- */
@@ -52,19 +61,24 @@ const camsIn = (dir, fid) => fs.readdirSync(path.join(dir, 'marker', safeId(fid)
 async function findCam(dir, readId, k, model, { seconds = Infinity, priorFn = M.priorOf } = {}) {
     const rows = readerRows(dir, readId, k), byN = new Map(rows.map((x) => [x.n, x]));
     if (!rows.length) throw new Error(`camera ${k}: no reader rows`);
+    // (ffmpeg's k-th frame is the index's k-th KEPT row: a dropped row has no bytes in the video, as capture-read.js reads it.)
+    const sc = readJson(path.join(dir, 'session.json')).cameras.find((c) => c.k === k);
+    if (!sc) throw new Error(`camera ${k}: not in session.json`);
+    const kept = parseIndex(fs.readFileSync(path.join(dir, sc.index), 'utf8')).filter((x) => !x.dropped && x.size > 0);
     const w = rows[0].w, h = rows[0].h, size = w * h * 3, t0 = rows[0].at;
-    const ff = spawn('ffmpeg', ['-v', 'error', '-f', 'h264', '-i', path.join(dir, `cam-${k}.h264`), '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let errText = '';
-    ff.stderr.on('data', (d) => { errText += d; });
+    const ff = spawn('ffmpeg', ['-v', 'error', '-f', 'h264', '-i', path.join(dir, sc.video || `cam-${k}.h264`), '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let errText = '', spawnErr = null;
+    ff.stderr.on('data', (d) => { errText = (errText + d).slice(-2000); });
+    ff.on('error', (e) => { spawnErr = e; });
     const frames = [], ns = [], buf = Buffer.allocUnsafe(size), began = Date.now();
     let fill = 0, n = 0, stop = false, overflow = 0, missing = 0;
     const handle = () => {
-        const row = byN.get(n);
+        const rn = kept[n] ? kept[n].n : null, row = rn == null ? null : byN.get(rn);
         if (row && row.at - t0 > seconds * 1000) { stop = true; return; }
         if (!row) { missing += 1; return; }
         const f = M.frameOf(buf, w, h, model, priorFn(row, k), row.at);
         if (f.overflow) overflow += 1;
-        frames.push(f); ns.push(n);
+        frames.push(f); ns.push(rn);
     };
     for await (const chunk of ff.stdout) {
         let off = 0;
@@ -76,7 +90,9 @@ async function findCam(dir, readId, k, model, { seconds = Infinity, priorFn = M.
         }
         if (stop) { ff.kill('SIGTERM'); break; }
     }
-    await new Promise((res) => { if (ff.exitCode != null || ff.signalCode != null) res(); else ff.on('close', res); });
+    await new Promise((res) => { if (ff.exitCode != null || ff.signalCode != null || spawnErr) res(); else { ff.on('close', res); ff.on('error', res); } });
+    if (spawnErr) throw new Error(`camera ${k}: ffmpeg didn't start: ${spawnErr.message}`);
+    if (!stop && n !== kept.length) throw new Error(`camera ${k}: ${n} frames decoded, the index keeps ${kept.length}`);
     if (!stop && ff.exitCode !== 0) throw new Error(`camera ${k}: ffmpeg ${ff.exitCode}: ${errText.slice(0, 300)}`);
     const named = M.nameFrames(frames), out = named.map((m, i) => ({ n: ns[i], at: frames[i].at, m: m.map((q) => (q ? [r(q[0]), r(q[1]), q[2]] : null)), ...(frames[i].swapped ? { sw: 1 } : {}) }));
     const found = named.reduce((a, m) => a + m.filter(Boolean).length, 0);
@@ -86,7 +102,7 @@ async function findCam(dir, readId, k, model, { seconds = Infinity, priorFn = M.
 
 /**
  * The naming's prior a frame (M.priorOf's shape): `reader`, the reader's joints in that frame; `truth`, the markerless truth's joints
- * (--truth <id> --calib <id>: three or more views' 3D, not one view's guess) projected into the camera at the frame's instant, the
+ * (--truth <id> [--calib <id>, the truth's own by default]: its multi-view samples only, a bridged one left out) projected into the camera at the frame's instant, the
  * reader's where the truth has none; `scene`, a made scene's own joints (a check of the colour alone, never for truth).
  */
 function priorOf(dir, kind) {
@@ -115,8 +131,9 @@ function priorOf(dir, kind) {
         };
     }
     if (kind === 'truth') {
-        const tid = safeId(opt('truth')), calibId = safeId(opt('calib')), cal = readJson(path.join(dir, 'calib', calibId, 'calib.json'));
-        const meta = readJson(path.join(dir, 'truth', tid, 'meta.json')), g = meta.grid;
+        const tid = safeId(opt('truth')), meta = readJson(path.join(dir, 'truth', tid, 'meta.json')), g = meta.grid;
+        const calibId = safeId(opt('calib') || meta.calib), cal = calibOf(dir, calibId);
+        if (meta.calib && meta.calib !== calibId) throw new Error(`truth ${tid} was made with calibration ${meta.calib}, not ${calibId}`);
         const tr = T.parseLines(zlib.gunzipSync(fs.readFileSync(path.join(dir, 'truth', tid, 'track.jsonl.gz'))).toString('utf8'), g.n);
         const camOf = new Map();
         return {
@@ -125,7 +142,7 @@ function priorOf(dir, kind) {
                 if (!camOf.has(k)) camOf.set(k, CT.camsOf(cal, [k])[0]);
                 const cam = camOf.get(k), f = (row.at - cam.d - g.t0) / g.stepMs, i = Math.floor(f), u = f - i;
                 const pts = M.POSE_OF.map((j) => {
-                    if (!(i >= 0 && i + 1 < g.n) || !T.has(tr, i, j) || !T.has(tr, i + 1, j)) return null;
+                    if (!(i >= 0 && i + 1 < g.n) || !T.has(tr, i, j) || !T.has(tr, i + 1, j) || bridged(tr, i, j) || bridged(tr, i + 1, j)) return null;
                     const a = T.at3(tr, i, j), b = T.at3(tr, i + 1, j), X = [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
                     return C.projJ(cam, X, P) ? [P.u, P.v] : null;
                 });
@@ -144,7 +161,7 @@ async function findCmd(dir, readId) {
     const ks = opt('cams') ? opt('cams').split(',').map(Number) : fs.readdirSync(path.join(dir, 'read', safeId(readId))).map((f) => /^cam-(\d+)\.jsonl\.gz$/.exec(f)).filter(Boolean).map((m) => Number(m[1])).sort((a, b) => a - b);
     const seconds = opt('seconds') ? Number(opt('seconds')) : Infinity;
     const priorKind = opt('prior', opt('truth') ? 'truth' : 'reader'), { priorFn, priorInfo } = priorOf(dir, priorKind);
-    const fid = `m${M.FINDER_V}-${priorKind}-${crypto.createHash('sha256').update(JSON.stringify({ readId, col: spec.col, v: M.FINDER_V, seconds, priorInfo })).digest('hex').slice(0, 10)}`;
+    const fid = `m${M.FINDER_V}-${priorKind}-${crypto.createHash('sha256').update(JSON.stringify({ readId, ks, col: spec.col, v: M.FINDER_V, seconds, priorInfo })).digest('hex').slice(0, 10)}`;
     const outDir = path.join(dir, 'marker', fid);
     if (fs.existsSync(outDir)) throw new Error(`${outDir} is there already`);
     const tmp = `${outDir}.part-${process.pid}`;
@@ -220,11 +237,13 @@ function stickersAt(track, t) {
 }
 
 async function truthCmd(dir, fid) {
-    const calibId = safeId(opt('calib')), cal = readJson(path.join(dir, 'calib', calibId, 'calib.json'));
-    const ks = opt('cams') ? opt('cams').split(',').map(Number) : camsIn(dir, fid).filter((k) => cal.cameras.some((c) => c.k === k));
+    const calibId = safeId(opt('calib')), cal0 = readJson(path.join(dir, 'calib', calibId, 'calib.json'));
+    const ks = opt('cams') ? opt('cams').split(',').map(Number) : camsIn(dir, fid).filter((k) => cal0.cameras.some((c) => c.k === k));
+    const cal = calibOf(dir, calibId, ks);
     const scene = fs.existsSync(path.join(dir, 'truth.json')) ? readJson(path.join(dir, 'truth.json')) : null;
     let cams = CT.camsOf(cal, ks);
     const trueCams = flag('true-cams');
+    if (trueCams && !scene) throw new Error('--true-cams needs a made scene (truth.json)');
     if (trueCams) {
         // (The scene's own cameras in the front's axes, at the solved offsets: the method's floor.)
         const front = scene.cameras.find((c) => c.k === ks[0]);
@@ -252,8 +271,10 @@ async function truthCmd(dir, fid) {
     if (scene && scene.stickers) out.score = scoreTruth(dir, scene, ks, cams, tracks, rows, series, J, truthId, tmeta);
     // (Written as truth: the joints 11-16 in the truth's lines, source marker. A --true-cams run is a check, never written.)
     if (!trueCams) {
-        const odir = path.join(dir, 'marker', fid, `truth-${calibId}`);
-        fs.mkdirSync(odir, { recursive: true });
+        const key = crypto.createHash('sha256').update(JSON.stringify({ calibId, ks, truthId, grid })).digest('hex').slice(0, 8);
+        const odir = path.join(dir, 'marker', fid, `truth-${calibId}-${key}`), tmp = `${odir}.part-${process.pid}`;
+        if (fs.existsSync(odir)) throw new Error(`${odir} is there already`);
+        fs.mkdirSync(tmp, { recursive: true });
         const s = T.newSeries(grid.n);
         for (let i = 0; i < grid.n; i += 1) for (let j = 0; j < 6; j += 1) {
             const x = (i * 6 + j) * 3;
@@ -263,9 +284,12 @@ async function truthCmd(dir, fid) {
             s.sig[q] = Math.max(1e-4, (series.err[i * 6 + j] || 1) / cams[0].f * 2.5);
             s.nv[q] = series.nv[i * 6 + j];
         }
-        fs.writeFileSync(path.join(odir, 'track.jsonl.gz'), zlib.gzipSync(T.frameLines(s, grid)));
-        fs.writeFileSync(path.join(odir, 'meta.json'), JSON.stringify({ ...out, score: undefined, format: 'track.jsonl.gz: the truth\'s lines {i, t, j: [[joint, x, y, z, sigma, views, flags]]} (0.1 mm), joints 11-16 (shoulders, elbows, wrists) from the stickers and the offsets; sigma: the worst reprojection (px) at the front\'s focal, ×2.5 m', joints: M.POSE_OF }, null, 1));
-        if (out.score) fs.writeFileSync(path.join(odir, 'score.json'), JSON.stringify(out.score, null, 1));
+        try {
+        fs.writeFileSync(path.join(tmp, 'track.jsonl.gz'), zlib.gzipSync(T.frameLines(s, grid)));
+        fs.writeFileSync(path.join(tmp, 'meta.json'), JSON.stringify({ ...out, score: undefined, format: 'track.jsonl.gz: the truth\'s lines {i, t, j: [[joint, x, y, z, sigma, views, flags]]} (0.1 mm), joints 11-16 (shoulders, elbows, wrists) from the stickers and the offsets; sigma: the worst reprojection (px) at the front\'s focal, ×2.5 m', joints: M.POSE_OF }, null, 1));
+        if (out.score) fs.writeFileSync(path.join(tmp, 'score.json'), JSON.stringify(out.score, null, 1));
+        fs.renameSync(tmp, odir);
+        } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); throw e; }
         out.dir = odir;
     }
     console.log(JSON.stringify({ ...out, offsets: Object.fromEntries(Object.entries(off.sides).map(([s, o]) => [s, { le: r(o.le, 1e4), F: r(o.F, 1e4), ls: r(o.ls, 1e4), lw: o.lw, n: o.n, range: r(o.range, 1e4), solvedLe: o.solvedLe, solvedLs: o.solvedLs }])), width: r(off.width, 1e4), swing: off.swing && off.swing.map((x) => r(x)) }, null, 1));

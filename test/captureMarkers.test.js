@@ -94,6 +94,9 @@ const CAMS = [
 // (Each side's true offsets: ls shoulder joint to its band, le elbow band to the elbow, lw wrist band to the wrist; the arm's lengths.)
 const TRUE = { l: { ls: 0.07, le: 0.045, lw: 0.02, U: 0.28, F: 0.25 }, r: { ls: 0.062, le: 0.05, lw: 0.02, U: 0.27, F: 0.26 } };
 
+/** An elbow band's shift toward the shoulder at (side, t); none but in its own test. */
+let elbowSlide = () => 0;
+
 /** The arms at t (s): joints S, E, W and the bands b_sh, b_el, b_wr a side (world m); `slide(s, t)`: a wrist band's shift toward the elbow. */
 function armsAt(t, slide = () => 0) {
     const out = {};
@@ -106,7 +109,7 @@ function armsAt(t, slide = () => 0) {
         const v = [0, 0, -1], p = C.unit(C.sub(v, C.scale(u, C.dot(v, u)))), th = 1.2 + 0.95 * Math.sin((2 * Math.PI * t) / (s === 'l' ? 3.1 : 3.7) + ph);
         const f = C.add(C.scale(u, Math.cos(th)), C.scale(p, Math.sin(th)));
         const Wj = C.add(E, C.scale(f, o.F));
-        out[s] = { S, E, W: Wj, b: [C.add(S, C.scale(u, o.ls)), C.sub(E, C.scale(u, o.le)), C.sub(Wj, C.scale(f, o.lw + slide(s, t)))] };
+        out[s] = { S, E, W: Wj, b: [C.add(S, C.scale(u, o.ls)), C.sub(E, C.scale(u, o.le + elbowSlide(s, t))), C.sub(Wj, C.scale(f, o.lw + slide(s, t)))] };
     }
     return out;
 }
@@ -166,4 +169,16 @@ test('a sliding band is flagged where it slid', () => {
     near(x.shift, -0.03, 0.006, 'the shift (the forearm reads shorter)');
     // (The slid samples don't move the session's offsets.)
     near(off.sides.l.le, TRUE.l.le, 0.003, 'left elbow offset with the slide');
+});
+
+test('an elbow band that slides is named the elbow, not the shoulder', () => {
+    // (The left elbow band pushed 3 cm toward the shoulder from 15 s to 24 s: the upper arm's bands read closer, and at most bends the
+    // forearm's distance hardly moves, so only the refit le (which moves with the band) tells it from the shoulder band.)
+    elbowSlide = (s, t) => (s === 'l' && t >= 15 && t < 24 ? 0.03 : 0);
+    try {
+        const series = seriesOf(40), off = M.solveOffsets(series), list = M.slides(series, off, { hz: 30 });
+        assert.equal(list.length, 1, JSON.stringify(list));
+        assert.equal(list[0].name, 'l_elbow', JSON.stringify(list));
+        near(list[0].shift, -0.03, 0.006, 'the shift (the upper arm reads shorter)');
+    } finally { elbowSlide = () => 0; }
 });

@@ -422,16 +422,15 @@ function solveOffsets(series, { lw = OFFSETS.lw, minRange = 0.06, minN = 50 } = 
         for (let i = 0; i < series.n; i += 1) {
             const bs = at3(series, i, s * 3), be = at3(series, i, s * 3 + 1), bw = at3(series, i, s * 3 + 2);
             if (!bs || !be || !bw) continue;
-            const u = C.unit(C.sub(be, bs)), d = C.sub(bw, be);
-            xs.push(C.dot(d, u)); ys.push(C.dot(d, d));
+            const u = C.unit(C.sub(be, bs)), d = C.sub(bw, be), x = C.dot(d, u), y = C.dot(d, d);
+            if (Number.isFinite(x) && Number.isFinite(y)) { xs.push(x); ys.push(y); }
         }
         const range = xs.length ? C.quantile(xs, 0.95) - C.quantile(xs, 0.05) : 0;
         let le = OFFSETS.le, F = null, solved = false;
         if (xs.length >= minN && range >= minRange) {
             const L = robustLine(xs, ys);
-            le = L.b / 2;
-            F = Math.sqrt(Math.max(0, L.a + le * le));
-            solved = true;
+            // (Kept only when it is a forearm's: a bad fit falls back to the placement's, never NaN through every elbow and wrist.)
+            if (Number.isFinite(L.b / 2) && L.b / 2 > -0.05 && L.b / 2 < 0.15) { le = L.b / 2; F = Math.sqrt(Math.max(0, L.a + le * le)); solved = true; }
         }
         if (F === null) { const f = []; xs.forEach((x, i) => f.push(Math.sqrt(Math.max(0, ys[i] - 2 * le * x + le * le)))); F = f.length ? med(f) : null; }
         out.sides[s ? 'r' : 'l'] = { le, F, lw, ls: OFFSETS.ls, n: xs.length, range, solvedLe: solved, solvedLs: false };
@@ -464,7 +463,9 @@ function solveOffsets(series, { lw = OFFSETS.lw, minRange = 0.06, minN = 50 } = 
                 p = p.map((x, a) => x + step[a]);
                 if (Math.hypot(...step) < 1e-7) break;
             }
-            out.sides.l.ls = p[0]; out.sides.r.ls = p[1]; out.sides.l.solvedLs = true; out.sides.r.solvedLs = true;
+            if (p.every(Number.isFinite) && p[0] > -0.03 && p[0] < 0.15 && p[1] > -0.03 && p[1] < 0.15 && p[2] > 0.15 && p[2] < 0.7) {
+                out.sides.l.ls = p[0]; out.sides.r.ls = p[1]; out.sides.l.solvedLs = true; out.sides.r.solvedLs = true;
+            } else p = [OFFSETS.ls, OFFSETS.ls, med(rows.map((r) => C.norm(diff(r, [OFFSETS.ls, OFFSETS.ls]))))];
         }
         out.width = p[2];
         out.swing = spread;
@@ -520,9 +521,23 @@ function slides(series, off, { hz = 60, windowS = 3, line = 0.015, minN = 30 } =
             while (e + 1 < wins.length && (offA[e + 1] || offF[e + 1])) e += 1;
             if (e > k) {
                 const a = offA.slice(k, e + 1).filter(Boolean).length > (e - k + 1) / 2, f = offF.slice(k, e + 1).filter(Boolean).length > (e - k + 1) / 2;
-                const joint = a && f ? 'elbow' : a ? 'shoulder' : 'wrist';
+                let joint = a && f ? 'elbow' : a ? 'shoulder' : 'wrist', or = null;
                 const shift = med(wins.slice(k, e + 1).map((w) => (joint === 'wrist' ? w.F - mF : w.A - mA)).filter(Number.isFinite));
-                out.push({ name: `${s ? 'r' : 'l'}_${joint}`, from: wins[k].from, to: wins[e].to, shift });
+                if (joint === 'shoulder') {
+                    // (A alone moved: the shoulder band, or the elbow band at a bend that hides it from F. le refitted on the span tells.)
+                    const xs = [], ys = [];
+                    for (let i = wins[k].from; i < wins[e].to; i += 1) {
+                        const bs = at3(series, i, s * 3), be = at3(series, i, s * 3 + 1), bw = at3(series, i, s * 3 + 2);
+                        if (!bs || !be || !bw) continue;
+                        const u = C.unit(C.sub(be, bs)), d = C.sub(bw, be), x = C.dot(d, u), y = C.dot(d, d);
+                        if (Number.isFinite(x) && Number.isFinite(y)) { xs.push(x); ys.push(y); }
+                    }
+                    if (xs.length >= minN && C.quantile(xs, 0.95) - C.quantile(xs, 0.05) >= 0.06 && Number.isFinite(shift)) {
+                        const dLe = robustLine(xs, ys).b / 2 - o.le;
+                        if (Math.abs(dLe + shift) < Math.abs(dLe)) joint = 'elbow';
+                    } else or = 'elbow';
+                }
+                out.push({ name: `${s ? 'r' : 'l'}_${joint}`, ...(or ? { or: `${s ? 'r' : 'l'}_${or}` } : {}), from: wins[k].from, to: wins[e].to, shift });
             }
             k = e + 1;
         }
