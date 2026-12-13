@@ -228,7 +228,8 @@ async function launchUpdate(deps) {
     // the app opens, since nothing else will.
     const out = waited.ok && deps.install() === false ? { ok: false, why: 'the installer could not be started' } : waited;
     if (out.ok) return { install: true };
-    marks.write({ version: d.version, state: 'spent' });
+    // (Not fatal: left at `trying`, the next launch spends it the same way.)
+    try { marks.write({ version: d.version, state: 'spent' }); } catch (e) { log(`Update: could not note ${d.version} as tried: ${e.message}`); }
     log(`Update: opened without installing ${d.version}: ${out.why}. Settings → Restart to update installs it.`);
     return { install: false, why: out.why, downloading: out.downloading };
 }

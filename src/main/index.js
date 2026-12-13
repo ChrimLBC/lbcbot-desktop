@@ -224,11 +224,15 @@ function openUpdatingWindow(version) {
     // Windows ending the session (shutdown, restart, log off) never sends before-quit: noted here so no install starts then.
     win.on('query-session-end', () => { sessionEnding = true; });
     win.on('session-end', () => { sessionEnding = true; });
+    updatingWindow = win;
     return win;
 }
 
 /** Set when Windows ends the session during the launch install's check: the install must not start then. */
 let sessionEnding = false;
+/** The updating window while it is up; startup done (the main window made once), for a second launch to come back to. */
+let updatingWindow = null;
+let appStarted = false;
 
 /**
  * UPD-1: an update downloaded last time installs now, before anything else starts — never as the app closes (see
@@ -245,10 +249,17 @@ async function updateBeforeOpening() {
         return { stop: true };
     }
     app.on('second-instance', () => {
-        if (!mainWindow || mainWindow.isDestroyed()) return;
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
+        // The window in front: the app's own, or the updating one during the launch check. With the app's window closed
+        // and a dashboard still open, a launch opens it again, as the dock's activate does.
+        const live = (w) => (w && !w.isDestroyed() ? w : null);
+        const win = live(mainWindow) || live(updatingWindow);
+        if (!win) {
+            if (appStarted && !isQuitting) createWindow();
+            return;
+        }
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
     });
     const marks = markStore(app.getPath('userData'));
     if (!marks.exists()) return { stop: false };
@@ -276,7 +287,7 @@ async function updateBeforeOpening() {
     } catch (error) {
         // A mark that can't be written (a file held by antivirus, a full disk) never stops the app opening, and nothing
         // installs without its `trying` mark on disk: the mark goes, and the Restart button still works.
-        try { marks.clear(); } catch (_) { /* the next launch meets it again, and opens the same way */ }
+        marks.clear();
         log(`Update: opened without installing: ${error.message}`);
         out = { install: false };
     }
@@ -2128,7 +2139,8 @@ async function scrubDashboardStorage() {
 app.whenReady().then(async () => {
     // First, before anything connects or opens: a remembered update installs now (UPD-1).
     const launch = await updateBeforeOpening();
-    if (launch.stop) return;
+    // (Quitting already: the updating window was closed, or Windows is ending the session.)
+    if (launch.stop || isQuitting || sessionEnding) return;
     // The keychain only answers once the app is ready, and every credential read below is served from what this loads.
     await store.load();
     buildServices();
@@ -2239,6 +2251,7 @@ app.whenReady().then(async () => {
     registerPickerIpc();
     watchTwitchSessionCookie();
     createWindow();
+    appStarted = true;
     if (launch.window) {
         // The updating window goes once the app's own window has its page (or after 5 s): never a moment with neither.
         const splash = launch.window;
