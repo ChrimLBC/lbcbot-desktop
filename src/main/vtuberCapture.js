@@ -36,7 +36,18 @@ const { makeGiveWay, GIVE_WAY, KEEP_EVERY } = require('./vtuberCaptureGiveWay');
 const CAPTURE_DIR = 'vtuber-capture';
 const SESSION_KIND = 'lbcbot-capture', SESSION_V = 1;
 const MAX_CAMERAS = 8;
-const BITRATE = Object.freeze({ default: 10e6, min: 1e6, max: 50e6 });
+const BITRATE = Object.freeze({ default: 4e6, min: 1e6, max: 50e6 });
+/**
+ * Each mode's bitrate (CAP-S, 12-13): the lowest of 4, 6, 8 and 10 Mbps that keeps the compression line (the joints move within 2× the trackers'
+ * own floor, p50 and p99) on the CAP-3 reels and the render, moves and stream (the gate's sparse frames) alike. It was 10 Mbps for both.
+ */
+const MODE_BITRATE = Object.freeze({ moves: 4e6, stream: 4e6 });
+/** The recordings' cap, "Use at most N GB" on the card (GB of 1e9 bytes): 250 GB unless he sets another. */
+const CAP = Object.freeze({ defaultGb: 250, minGb: 1, maxGb: 100000 });
+/** A session's own bytes an hour are believed once it has run this long; each camera's are kept for the next session's estimate. */
+const MEASURE_AFTER_MS = 60000;
+/** The most names kept with a tick (the card's) and with a measured rate (a mode's): the oldest go first. */
+const PICKS_MAX = 64, RATES_MAX = 32;
 const KEY_EVERY_US = 1e6;
 const FLUSH_MS = 1000;
 /** Below this much free space a session stops; one starts only with room for an hour above it. */
@@ -95,7 +106,8 @@ function cleanStart(opts, { allowStandins = false, now = Date.now() } = {}) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const list = Array.isArray(o.cameras) ? o.cameras : null;
     if (!list || !list.length || list.length > MAX_CAMERAS) return { why: `1 to ${MAX_CAMERAS} cameras` };
-    const bitrate = o.bitrate == null ? BITRATE.default : o.bitrate;
+    const askedMode = o.mode == null ? 'moves' : o.mode;
+    const bitrate = o.bitrate == null ? (MODES.includes(askedMode) ? MODE_BITRATE[askedMode] : BITRATE.default) : o.bitrate;
     if (!Number.isInteger(bitrate) || bitrate < BITRATE.min || bitrate > BITRATE.max) return { why: 'bitrate out of range' };
     const cameras = [];
     const seen = new Set();
@@ -107,13 +119,13 @@ function cleanStart(opts, { allowStandins = false, now = Date.now() } = {}) {
                 && Number.isFinite(s.offsetMs) && s.offsetMs >= 0 && s.offsetMs <= 1000
                 && Number.isFinite(s.jitterMs) && s.jitterMs >= 0 && s.jitterMs < 1000 / s.fps;
             if (!ok) return { why: 'not a stand-in' };
-            cameras.push({ k: cameras.length, standin: { fps: s.fps, offsetMs: s.offsetMs, jitterMs: s.jitterMs } });
+            cameras.push({ k: cameras.length, standin: { fps: s.fps, offsetMs: s.offsetMs, jitterMs: s.jitterMs }, ...(okName(c.name) ? { name: c.name } : {}) });
             continue;
         }
         if (typeof c.deviceId !== 'string' || !c.deviceId || c.deviceId.length > 512 || /[\0-\x1f]/.test(c.deviceId) || seen.has(c.deviceId)) return { why: 'not a camera' };
         if (c.fps != null && c.fps !== 30 && c.fps !== 60) return { why: 'fps 30 or 60' };
         seen.add(c.deviceId);
-        cameras.push({ k: cameras.length, deviceId: c.deviceId, ...(c.fps ? { fps: c.fps } : {}) });
+        cameras.push({ k: cameras.length, deviceId: c.deviceId, ...(c.fps ? { fps: c.fps } : {}), ...(okName(c.name) ? { name: c.name } : {}) });
     }
     const front = o.front == null ? null : o.front;
     if (front !== null && !int(front, 0, cameras.length - 1)) return { why: 'not a front camera' };
@@ -128,6 +140,8 @@ function cleanStart(opts, { allowStandins = false, now = Date.now() } = {}) {
 }
 
 const fin = (v) => typeof v === 'number' && Number.isFinite(v);
+/** A camera's name as the card shows it (its label): the key its tick and its measured rate are kept under, never a file's name. */
+const okName = (v, max = 200) => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\0-\x1f]/.test(v) && !['__proto__', 'constructor', 'prototype'].includes(v);
 /**
  * A time on the page's clock (ms since 1970): after 1970 and not a day past main's. No floor against now: the page's clock is its load time
  * plus a monotonic count, which stands still while the Mac sleeps, so an app open for days (with nights asleep) reads well behind.
@@ -179,9 +193,9 @@ function cleanCardStart(raw, offered = []) {
         if (!c || typeof c !== 'object') return { why: 'not a camera' };
         if (c.standin !== undefined) {
             if (!int(c.standin, 0, offered.length - 1)) return { why: 'not a camera' };
-            cameras.push({ standin: { ...offered[c.standin] } });
+            cameras.push({ standin: { ...offered[c.standin] }, ...(okName(c.name) ? { name: c.name } : {}) });
         } else if (typeof c.deviceId === 'string' && c.deviceId && c.deviceId.length <= 512 && !/[\0-\x1f]/.test(c.deviceId)) {
-            cameras.push({ deviceId: c.deviceId });
+            cameras.push({ deviceId: c.deviceId, ...(okName(c.name) ? { name: c.name } : {}) });
         } else {
             return { why: 'not a camera' };
         }
@@ -256,6 +270,102 @@ async function freeBytes(statfs, dir) {
     return Number(s.bavail) * Number(s.bsize);
 }
 const roomToStart = (free, need, floor = FLOOR_BYTES) => free >= need + floor;
+
+/**
+ * Bytes an hour for `cameras` ({ name?, fps? }) in `mode`: each camera's last measured rate in that mode (`rates`, as saved: { mode: { name:
+ * { bph } } }), or the padded estimate at `bitrate` (the mode's). Returns { bytes, measured (how many cameras had a measured rate) }.
+ */
+function hourFor(cameras, mode, rates, bitrate = MODE_BITRATE[mode] || BITRATE.default) {
+    const r = rates && typeof rates === 'object' && rates[mode] && typeof rates[mode] === 'object' ? rates[mode] : {};
+    let bytes = 0, measured = 0;
+    for (const c of cameras) {
+        const m = c && okName(c.name) && Object.prototype.hasOwnProperty.call(r, c.name) ? r[c.name] : null;
+        if (m && fin(m.bph) && m.bph > 0) { bytes += m.bph; measured += 1; } else bytes += hourBytes([{ fps: (c && c.fps) || 30 }], bitrate);
+    }
+    return { bytes: Math.ceil(bytes), measured };
+}
+
+/**
+ * The room left for recordings: the smaller of the cap's (cap - used) and the disk's (free - floor), `by` whichever it was, the hours that
+ * is at `hour` bytes an hour, and whether an hour fits (a session starts only with an hour's room, as at the floor).
+ */
+function roomOf({ free, floor = FLOOR_BYTES, cap = null, used = 0, hour }) {
+    const disk = fin(free) ? Math.max(0, free - floor) : null;
+    const under = fin(cap) ? Math.max(0, cap - (used || 0)) : null;
+    // (A disk that can't be read gives no hours: the cap alone would promise room that may not be there.)
+    const left = disk === null ? null : under === null ? disk : Math.min(disk, under);
+    const by = left === null ? null : under !== null && under <= disk ? 'cap' : 'disk';
+    return { left, by, hours: left === null || !(hour > 0) ? null : left / hour, canStart: disk !== null && left !== null && hour > 0 && left >= hour };
+}
+
+/**
+ * Bytes the recordings take: every file under each session's folder (readdir and a stat a file, links never followed). Read when the card
+ * reads the disk and at Record, never each second: a session's own bytes are main's count of what it wrote.
+ */
+async function usedBytes(root, { fsp = fs.promises, depth = 3 } = {}) {
+    const walk = async (dir, d) => {
+        let names = [];
+        try { names = await fsp.readdir(dir, { withFileTypes: true }); } catch { return 0; }
+        let n = 0;
+        for (const e of names) {
+            const p = path.join(dir, e.name);
+            if (e.isFile()) { try { n += (await fsp.lstat(p)).size; } catch { /* gone */ } } else if (e.isDirectory() && d > 0) n += await walk(p, d - 1);
+        }
+        return n;
+    };
+    let ids = [];
+    try { ids = await fsp.readdir(root); } catch { return 0; }
+    let total = 0;
+    for (const id of ids) if (ID_RE.test(id)) total += await walk(path.join(root, id), depth);
+    return total;
+}
+
+/** The cap in bytes from what's saved (the default when nothing valid is). */
+const capGbOf = (saved) => (saved && int(saved.capGb, CAP.minGb, CAP.maxGb) ? saved.capGb : CAP.defaultGb);
+
+/**
+ * The card's choices (index.js's 'vtuber-capture-prefs'), checked and merged into what's saved: { patch } or { why }. `capGb` a whole number
+ * of GB; `picks` { name: ticked } (merged, the newest last, at most PICKS_MAX kept); `front` a name or null.
+ */
+function cleanPrefs(raw, saved = {}) {
+    const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+    if (!o) return { why: 'not a choice' };
+    const patch = {};
+    if (o.capGb !== undefined) {
+        if (!int(o.capGb, CAP.minGb, CAP.maxGb)) return { why: `${CAP.minGb} to ${CAP.maxGb} GB` };
+        patch.capGb = o.capGb;
+    }
+    if (o.picks !== undefined) {
+        if (!o.picks || typeof o.picks !== 'object' || Array.isArray(o.picks)) return { why: 'not a pick' };
+        const entries = Object.entries(o.picks);
+        if (entries.length > PICKS_MAX) return { why: 'too many picks' };
+        const picks = {};
+        const was = saved && saved.picks && typeof saved.picks === 'object' && !Array.isArray(saved.picks) ? saved.picks : {};
+        for (const [k, v] of Object.entries(was)) if (okName(k, 220) && typeof v === 'boolean') picks[k] = v;
+        for (const [k, v] of entries) {
+            if (!okName(k, 220) || typeof v !== 'boolean') return { why: 'not a pick' };
+            delete picks[k];
+            picks[k] = v;
+        }
+        const keys = Object.keys(picks);
+        for (const k of keys.slice(0, Math.max(0, keys.length - PICKS_MAX))) delete picks[k];
+        patch.picks = picks;
+    }
+    if (o.front !== undefined) {
+        if (o.front !== null && !okName(o.front, 220)) return { why: 'not a camera' };
+        patch.front = o.front;
+    }
+    if (!Object.keys(patch).length) return { why: 'nothing to save' };
+    return { patch };
+}
+
+/** What the card is told of the saved choices: { capGb, picks, front }, each checked. */
+function prefsOut(saved) {
+    const s = saved && typeof saved === 'object' ? saved : {};
+    const picks = {};
+    if (s.picks && typeof s.picks === 'object' && !Array.isArray(s.picks)) for (const [k, v] of Object.entries(s.picks)) if (okName(k, 220) && typeof v === 'boolean') picks[k] = v;
+    return { capGb: capGbOf(s), picks, front: okName(s.front, 220) ? s.front : null, min: CAP.minGb, max: CAP.maxGb };
+}
 const roomToGoOn = (free, floor = FLOOR_BYTES) => free >= floor;
 
 /* ---- A camera's two files ----------------------------------------------------------------------------------------------------------- */
@@ -276,10 +386,13 @@ async function openCameraFiles(dir, k, { fsp = fs.promises, pendingMax = PENDING
         if (index) await index.close().catch(() => {});
         throw e;
     }
+    let indexBytes = Buffer.byteLength(INDEX_HEAD);
     let bytes = 0, written = 0, rowsWritten = 0, rowsLost = 0, pendingBytes = 0, bufs = [], rows = [], closed = false, failed = null, chain = Promise.resolve();
     let broken = false;
     return {
         get bytes() { return written; },
+        /** The index's bytes on disk. */
+        get indexBytes() { return indexBytes; },
         get rows() { return rowsWritten; },
         get rowsLost() { return rowsLost; },
         get pending() { return pendingBytes; },
@@ -344,6 +457,7 @@ async function openCameraFiles(dir, k, { fsp = fs.promises, pendingMax = PENDING
                         at += w;
                     }
                     rowsWritten += r.length;
+                    indexBytes += text.length;
                 }
             } catch (e) {
                 failed = e;
@@ -442,6 +556,64 @@ class VtuberCapture {
         }
     }
 
+    /** The card's saved choices and the measured rates (deps.prefs: { get, save }; none in a test without it). */
+    saved() {
+        try { return (this.deps.prefs && this.deps.prefs.get()) || {}; } catch { return {}; }
+    }
+
+    /** The recordings' cap in bytes. */
+    capBytes() { return capGbOf(this.saved()) * 1e9; }
+
+    /** Bytes the recordings take now (the test hook's number when a check set one). */
+    async used() {
+        if (Number.isFinite(this.testUsed)) return this.testUsed;
+        return usedBytes(this.deps.root);
+    }
+
+    /** A session's own bytes so far: every camera's video and index, and the live record. Main's count of what it wrote: no stat. */
+    sessionBytes(s) {
+        let n = s.live ? s.live.bytes || 0 : 0;
+        for (const c of s.cameras) if (c.files) n += c.files.bytes + c.files.indexBytes;
+        return n;
+    }
+
+    /**
+     * The disk while a session runs: what's free, the cap, the recordings' bytes, and the hours left at the session's own bytes an hour once it
+     * has run MEASURE_AFTER_MS (its estimate before).
+     */
+    diskNow(s) {
+        const ms = s.start ? Date.now() - Date.parse(s.start.wall) : 0;
+        const bytes = this.sessionBytes(s);
+        const measured = ms >= MEASURE_AFTER_MS && bytes > 0;
+        const hour = measured ? Math.round((bytes / ms) * 3600e3) : s.need;
+        const used = (s.usedStart || 0) + bytes;
+        const r = roomOf({ free: s.free, floor: this.deps.floor, cap: s.cap, used, hour });
+        return { free: s.free, floor: this.deps.floor, hour, measured, cap: s.cap, used, bytes, left: r.left, by: r.by, hours: r.hours };
+    }
+
+    /** Each camera's bytes an hour in this session's mode, kept for the next session's estimate (a session that ran MEASURE_AFTER_MS). */
+    keepRates(s) {
+        const p = this.deps.prefs;
+        const ms = s.start && s.stop ? Date.parse(s.stop.wall) - Date.parse(s.start.wall) : 0;
+        if (!p || ms < MEASURE_AFTER_MS) return;
+        const on = s.cameras.filter((c) => c.files && c.kept > 0 && okName(c.ask.name || c.label));
+        if (!on.length) return;
+        // (The live record shared out between the cameras: the sum of their rates is the session's.)
+        const live = (s.live ? s.live.bytes || 0 : 0) / on.length;
+        const saved = this.saved();
+        const all = saved.rates && typeof saved.rates === 'object' && !Array.isArray(saved.rates) ? { ...saved.rates } : {};
+        const mine = all[s.mode] && typeof all[s.mode] === 'object' ? { ...all[s.mode] } : {};
+        for (const c of on) {
+            const name = c.ask.name || c.label;
+            delete mine[name];
+            mine[name] = { bph: Math.round(((c.files.bytes + c.files.indexBytes + live) / ms) * 3600e3), at: new Date().toISOString() };
+        }
+        const keys = Object.keys(mine);
+        for (const k of keys.slice(0, Math.max(0, keys.length - RATES_MAX))) delete mine[k];
+        all[s.mode] = mine;
+        try { p.save({ rates: all }); } catch (e) { this.deps.log(`Capture: rates not kept: ${e.message}`); }
+    }
+
     /** Free bytes where sessions go (the test hook's number when a check set one). */
     async free() {
         if (Number.isFinite(this.testFree)) return this.testFree;
@@ -454,10 +626,12 @@ class VtuberCapture {
         const clean = cleanStart(opts, { allowStandins: this.deps.allowStandins });
         if (clean.why) return { ok: false, why: clean.why };
         const { cameras, bitrate, front, pageOrigin, pageClock, mode } = clean;
-        const need = hourBytes(cameras, bitrate);
+        const need = hourFor(cameras.map((c) => ({ name: c.name, fps: (c.standin && c.standin.fps) || c.fps || 60 })), mode, this.saved().rates, bitrate).bytes;
         let free;
         try { await fs.promises.mkdir(this.deps.root, { recursive: true, mode: 0o700 }); free = await this.free(); } catch (e) { return { ok: false, why: `The disk can't be read: ${e.code || e.message}` }; }
-        if (!roomToStart(free, need, this.deps.floor)) return { ok: false, why: 'Not enough room on the disk for an hour.', free, need };
+        const cap = this.capBytes(), usedStart = await this.used();
+        const room = roomOf({ free, floor: this.deps.floor, cap, used: usedStart, hour: need });
+        if (!room.canStart) return { ok: false, why: room.by === 'cap' ? `Under an hour left of your ${Math.round(cap / 1e9)} GB.` : 'Not enough room on the disk for an hour.', free, need };
         // (NVIDIA's video encoders are shared with OBS's: what's in use now, read before any camera opens (null: not known, nothing refused).)
         let encoders = null;
         if (this.deps.encoders) { try { encoders = await this.deps.encoders(); } catch { encoders = null; } }
@@ -468,7 +642,7 @@ class VtuberCapture {
         const id = sessionId();
         const dir = sessionDir(this.deps.root, id);
         const s = this.s = {
-            id, dir, bitrate, need, cameras: cameras.map((c) => ({
+            id, dir, bitrate, need, cap, usedStart, cameras: cameras.map((c) => ({
                 k: c.k, ask: c, label: null, asked: null, got: null, codec: null, hw: null, standin: null, state: 'opening', why: null,
                 files: null, fit: makeFit(), frames: 0, kept: 0, drops: [0, 0, 0, 0, 0, 0, 0], lost: 0, prevTs: null, excess: 0, lastFrames: 0, fps: 0,
                 lastKept: 0, keptFps: 0, still: [], isStill: false,
@@ -706,6 +880,8 @@ class VtuberCapture {
             try { free = await this.free(); } catch { /* unknown: go on */ }
             s.free = free;
             if (free !== null && !roomToGoOn(free, this.deps.floor)) { s.ticking = false; this.stop('disk nearly full'); return; }
+            // (The cap stops it the same way: the recordings' bytes at Record and this session's own, counted as written.)
+            if (fin(s.cap) && s.usedStart + this.sessionBytes(s) >= s.cap) { s.ticking = false; this.stop(`at your ${Math.round(s.cap / 1e9)} GB cap`); return; }
             if (s.dirty) { s.dirty = false; this.writeJson(s).catch((e) => this.deps.log(`Capture: session.json not written: ${e.code || e.message}`)); }
             this.tell();
         } finally {
@@ -804,6 +980,7 @@ class VtuberCapture {
         if (open && open.end === null) open.cut = why;
         for (const c of s.cameras) { const x = c.still[c.still.length - 1]; if (x && x.end === null) x.cut = why; }
         s.stop = { wall: new Date().toISOString(), why };
+        this.keepRates(s);
         await this.writeJson(s).catch((e) => this.deps.log(`Capture: session.json not written: ${e.code || e.message}`));
         const out = this.status();
         out.running = false;
@@ -890,14 +1067,25 @@ class VtuberCapture {
         return { ok: true, marks: s.marks.length, open: now && now.end === null ? now.move : null };
     }
 
-    /** The disk where sessions go: { free, floor, hour (bytes an hour for `cameras` at 30 fps), hours (room above the floor) }. */
-    async room(cameras = 1, bitrate = BITRATE.default) {
-        const n = Math.max(1, Math.min(MAX_CAMERAS, cameras | 0));
-        const hour = hourBytes(Array.from({ length: n }, () => ({ fps: 30 })), bitrate);
+    /**
+     * The disk where sessions go, for the card: { free, floor, cap, used, and per mode { hour (bytes an hour for these cameras: measured or
+     * the estimate), measured, left, by ('cap' or 'disk'), hours, canStart } }, and the moves mode's hour, hours and canStart at the top.
+     * `ask`: { names: [the ticked cameras' names] }, or a count of cameras (names unknown: the estimate).
+     */
+    async room(ask = 1) {
+        const names = ask && typeof ask === 'object' && Array.isArray(ask.names) ? ask.names.slice(0, MAX_CAMERAS) : null;
+        const n = names ? Math.max(1, names.length) : Math.max(1, Math.min(MAX_CAMERAS, Number.isInteger(ask) ? ask : 1));
+        const cams = Array.from({ length: n }, (_, i) => ({ name: names && okName(names[i]) ? names[i] : null, fps: 30 }));
         let free = null;
         try { await fs.promises.mkdir(this.deps.root, { recursive: true, mode: 0o700 }); free = await this.free(); } catch { /* unknown */ }
-        const floor = this.deps.floor;
-        return { free, floor, hour, hours: free === null ? null : Math.max(0, (free - floor) / hour), canStart: free !== null && roomToStart(free, hour, floor) };
+        const floor = this.deps.floor, cap = this.capBytes(), used = await this.used(), rates = this.saved().rates;
+        const out = { free, floor, cap, used };
+        for (const mode of MODES) {
+            const h = hourFor(cams, mode, rates);
+            const r = roomOf({ free, floor, cap, used, hour: h.bytes });
+            out[mode] = { hour: h.bytes, measured: h.measured, left: r.left, by: r.by, hours: r.hours, canStart: free !== null && r.canStart };
+        }
+        return { ...out, hour: out.moves.hour, hours: out.moves.hours, canStart: out.moves.canStart };
     }
 
     /** session.json, one write after another (two at once would share its temporary file). */
@@ -971,7 +1159,7 @@ class VtuberCapture {
                 leftOut: { gaveWay: dropOf(c, DROP.gaveWay), still: dropOf(c, DROP.still) }, keptFps: c.keptFps, still: !!c.isStill,
                 bytes: c.files ? c.files.bytes : 0, pending: c.files ? c.files.pending : 0, rowsLost: c.files ? c.files.rowsLost : 0, fitMs: c.fit.offsetMs, waitMs: Math.round(c.excess * 1000) / 1000,
             })),
-            disk: { free: s.free, floor: this.deps.floor, hour: s.need }, bad: s.bad, errors: s.errors || 0, orphans: s.orphans || 0,
+            disk: this.diskNow(s), bad: s.bad, errors: s.errors || 0, orphans: s.orphans || 0,
             mode: s.mode, level: s.level || 0, giveWay: (() => {
                 const steps = s.steps || [];
                 return { level: s.level || 0, steps: steps.length, last: steps[steps.length - 1] || null, obs: s.obs ? { ...s.obs, last: undefined } : null, load: this.loadOf(s), off: !!this.giveWayOff };
@@ -984,7 +1172,7 @@ class VtuberCapture {
 }
 
 module.exports = {
-    CAPTURE_DIR, SESSION_KIND, SESSION_V, MAX_CAMERAS, BITRATE, FLOOR_BYTES, PENDING_MAX, INDEX_COLUMNS, DROP, LOST_CODES, THUMB_MAX, MARKS_MAX, MODES,
+    CAPTURE_DIR, SESSION_KIND, SESSION_V, MAX_CAMERAS, BITRATE, MODE_BITRATE, CAP, MEASURE_AFTER_MS, PICKS_MAX, RATES_MAX, FLOOR_BYTES, PENDING_MAX, INDEX_COLUMNS, DROP, LOST_CODES, THUMB_MAX, MARKS_MAX, MODES,
     VtuberCapture, sessionId, sessionDir, cleanStart, cleanCardStart, fromPage, cleanRow, indexRow, parseIndex, makeFit, hourBytes, freeBytes, roomToStart, roomToGoOn,
-    openCameraFiles, writeSessionJson, recoverSession, countCodes,
+    openCameraFiles, writeSessionJson, recoverSession, countCodes, hourFor, roomOf, usedBytes, cleanPrefs, prefsOut, okName,
 };

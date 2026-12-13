@@ -16,6 +16,9 @@ const L = nodeRequire(path.join(ROOT, 'tools/captureReadLib.js'));
 const { parseIndex } = nodeRequire(path.join(ROOT, 'src/main/vtuberCapture.js'));
 const { frameOut } = nodeRequire(path.join(ROOT, 'src/main/vtuberRecord.js'));
 const Q = nodeRequire(path.join(ROOT, 'src/renderer/vtuberCaptureQueue.js'));
+const G = nodeRequire(path.join(ROOT, 'src/renderer/vtuberCaptureGate.js'));
+/** While a camera is still (gate on), a keyframe this many times less often (renderer/vtuberCapture.js's STILL_KEY_TIMES). */
+const STILL_KEY_TIMES = 10;
 
 const send = (m) => ipcRenderer.send('capread', m);
 /** The Pose model's bytes: the shipped lite one, or the file --pose-model gave (main's `poseFile`, an offline reading only). */
@@ -180,6 +183,42 @@ async function originals(src, seconds, onFrame) {
 }
 
 /**
+ * --hold: the source paused at `at` s for `seconds` s (a still camera), each held frame the paused picture with fresh noise like a
+ * sensor's (about normal, sd `noise` of 255 a channel, from a table at a random place a frame); the frames after it come that much later.
+ */
+function withHold(hold, fps, onFrame, heldTs) {
+    if (!hold) return onFrame;
+    const N = (1 << 20) + 7, table = new Int8Array(N);
+    for (let i = 0; i < N; i += 1) table[i] = Math.round((Math.random() + Math.random() + Math.random() - 1.5) * 2 * hold.noise);
+    const shift = Math.round(hold.seconds * 1e6), cv = new OffscreenCanvas(16, 16);
+    let done = false;
+    const later = (vf) => { const out = new VideoFrame(vf, { timestamp: vf.timestamp + shift }); vf.close(); return onFrame(out); };
+    return async (vf) => {
+        if (done) return later(vf);
+        if (vf.timestamp < hold.at * 1e6) return onFrame(vf);
+        done = true;
+        const W = vf.displayWidth, H = vf.displayHeight;
+        cv.width = W; cv.height = H;
+        const c = cv.getContext('2d', { willReadFrequently: true });
+        c.drawImage(vf, 0, 0);
+        const base = c.getImageData(0, 0, W, H).data;
+        for (let i = 0, n = Math.round(hold.seconds * fps); i < n; i += 1) {
+            const img = new ImageData(new Uint8ClampedArray(base), W, H), d = img.data;
+            for (let p = 0, o = (Math.random() * N) | 0; p < d.length; p += 1) {
+                if ((p & 3) === 3) continue;
+                d[p] += table[o];
+                o = o + 1 === N ? 0 : o + 1;
+            }
+            c.putImageData(img, 0, 0);
+            const ts = vf.timestamp + Math.round((i * 1e6) / fps);
+            heldTs.add(ts);
+            await onFrame(new VideoFrame(cv, { timestamp: ts }));
+        }
+        return later(vf);
+    };
+}
+
+/**
  * The tracker's pose and hand models as it makes them (its own options), but in IMAGE mode: each frame read on its own, with no tracking
  * from the frame before and no smoothing, so two readings of one frame differ only by its picture. One reads every lane (it keeps no state).
  */
@@ -242,14 +281,23 @@ async function bitrateCheck() {
         c.putImageData(img, 0, 0);
         return [ref, new VideoFrame(touchCanvas, { timestamp: vf.timestamp })];
     };
+    // (--gate: stream mode's motion gate as the capture window runs it (its look five times a second at 64x36, 'medium' scaling): only
+    // the frames it keeps are encoded, read and compared. `stillTs`: the frames it kept while the camera was still, scored apart too.)
+    const gate = job.gate ? G.makeGate({ on: true }) : null;
+    const gateCx = gate ? new OffscreenCanvas(G.GATE.w, G.GATE.h).getContext('2d', { willReadFrequently: true }) : null;
+    const stillTs = new Set();
+    // (--hold: the held frames, scored apart (kept densely, or sparsely while still), with the floor on them alone.)
+    const heldTs = new Set(), touchHeld = [];
+    let gateAt = -Infinity, total = 0, stillFrames = 0;
     const lanes = [];
     for (const bitrate of job.rates) {
-        const lane = { bitrate, t: await newLaneReader(), got: new Map(), lastKey: -Infinity, enc: null, dec: null, error: null, chunks: 0, bytes: 0 };
+        const lane = { bitrate, t: await newLaneReader(), got: new Map(), lastKey: -Infinity, enc: null, dec: null, error: null, chunks: 0, bytes: 0, stillBytes: 0 };
         lane.dec = new VideoDecoder({ output: (vf) => { lane.got.set(vf.timestamp, joints(lane.t, vf)); vf.close(); }, error: (e) => { lane.error = e; } });
         lane.enc = new VideoEncoder({
             output: (chunk, meta) => {
                 if (meta && meta.decoderConfig && lane.dec.state === 'unconfigured') lane.dec.configure({ codec: meta.decoderConfig.codec, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true });
                 lane.chunks += 1; lane.bytes += chunk.byteLength;
+                if (stillTs.has(chunk.timestamp)) lane.stillBytes += chunk.byteLength;
                 lane.dec.decode(chunk);
             },
             error: (e) => { lane.error = e; },
@@ -258,19 +306,39 @@ async function bitrateCheck() {
     }
     const before = new Map();
     let configured = false, frames = 0, w = 0, h = 0;
-    const fps = await originals(job.src, job.seconds, async (vf) => {
+    const fps = await originals(job.src, job.seconds, withHold(job.hold, job.src.fps || 30, async (vf) => {
         if (!configured) {
             w = vf.displayWidth; h = vf.displayHeight;
+            // (--codec hevc, measured only: Main profile, level 4.1, Annex B as the H.264 is.)
+            const codec = job.codec === 'hevc' ? { codec: 'hvc1.1.6.L123.B0', hevc: { format: 'annexb' } } : { codec: Q.codecFor(w, h, job.src.fps || 30), avc: { format: 'annexb' } };
             for (const lane of lanes) {
                 // (The capture window's settings (renderer/vtuberCapture.js configure), at this lane's rate.)
-                const base = { codec: Q.codecFor(w, h, job.src.fps || 30), width: w, height: h, bitrate: lane.bitrate, framerate: job.src.fps || 30, latencyMode: job.latency || 'quality', avc: { format: 'annexb' }, ...(job.bitrateMode ? { bitrateMode: job.bitrateMode } : {}) };
+                const base = { ...codec, width: w, height: h, bitrate: lane.bitrate, framerate: job.src.fps || 30, latencyMode: job.latency || 'quality', ...(job.bitrateMode ? { bitrateMode: job.bitrateMode } : {}) };
                 // (job.src.fps: the session's camera rate, or the y4m header's, which main reads.)
                 let conf = { ...base, hardwareAcceleration: 'prefer-hardware' };
-                if (!(await VideoEncoder.isConfigSupported(conf)).supported) conf = { ...base, hardwareAcceleration: 'no-preference' };
+                lane.support = { preferHardware: (await VideoEncoder.isConfigSupported(conf)).supported };
+                if (!lane.support.preferHardware) {
+                    conf = { ...base, hardwareAcceleration: 'no-preference' };
+                    lane.support.any = (await VideoEncoder.isConfigSupported(conf)).supported;
+                }
                 lane.enc.configure(conf);
                 lane.conf = conf;
             }
             configured = true;
+        }
+        total += 1;
+        if (gate) {
+            const t = vf.timestamp / 1000;
+            if (t - gateAt >= G.GATE.everyMs) {
+                gateAt = t;
+                const bmp = await createImageBitmap(vf, { resizeWidth: G.GATE.w, resizeHeight: G.GATE.h, resizeQuality: 'medium' });
+                gateCx.drawImage(bmp, 0, 0);
+                bmp.close();
+                gate.sample(t, G.lumaOf(gateCx.getImageData(0, 0, G.GATE.w, G.GATE.h).data));
+            }
+            if (gate.still) stillFrames += 1;
+            if (!gate.keep(t)) { vf.close(); return; }
+            if (gate.still) stillTs.add(vf.timestamp);
         }
         const a = joints(tO, vf);
         before.set(vf.timestamp, a);
@@ -279,10 +347,12 @@ async function bitrateCheck() {
         if (touchCanvas && a && frames % 2 === 0) {
             const [r, t] = touchPair(vf), x = joints(tO, r), y = joints(tO, t);
             r.close(); t.close();
-            if (x && y) L.jointDistances(x, y, touch);
+            if (x && y) { L.jointDistances(x, y, touch); if (heldTs.has(vf.timestamp)) L.jointDistances(x, y, touchHeld); }
         }
+        const keyEvery = gate && gate.still ? 1e6 * STILL_KEY_TIMES : 1e6;
         for (const lane of lanes) {
-            const key = vf.timestamp - lane.lastKey >= 1e6;
+            if (lane.enc.state !== 'configured') continue; // (a codec this machine can't encode: the lane's error says so)
+            const key = vf.timestamp - lane.lastKey >= keyEvery;
             if (key) lane.lastKey = vf.timestamp;
             lane.enc.encode(vf, { keyFrame: key });
         }
@@ -290,8 +360,8 @@ async function bitrateCheck() {
         frames += 1;
         if (frames % 150 === 0) send({ type: 'progress', frames });
         for (let spin = 0; lanes.some((l) => l.enc.encodeQueueSize > 2 || l.dec.decodeQueueSize > 2) && spin < 2000; spin += 1) await new Promise((r) => setTimeout(r, 2));
-    });
-    for (const lane of lanes) { await lane.enc.flush(); if (lane.dec.state === 'configured') await lane.dec.flush(); }
+    }, heldTs));
+    for (const lane of lanes) { if (lane.enc.state === 'configured') await lane.enc.flush(); if (lane.dec.state === 'configured') await lane.dec.flush(); }
     const r2 = (x) => (x == null ? null : Math.round(x * 1000) / 1000);
     if (dotTruth) {
         // (Each frame's dot against where it was drawn: before the encoder (the finder's own error) and after it at each rate.)
@@ -313,23 +383,37 @@ async function bitrateCheck() {
         send({ type: 'done', result: { w, h, fps, mode: 'dot', before: pc(beforeErr), results } });
         return;
     }
+    // (Mbps over the whole run: every frame's time, kept or not; without the gate `total` is `frames`.)
+    const mbpsOf = (bytes, n) => (n > 0 ? Math.round(((bytes * 8) / (n / fps)) / 1e4) / 100 : null);
     const results = lanes.map((lane) => {
-        const d = [];
+        const d = [], ds = [], dense = [], sparse = [];
         let compared = 0, missing = 0;
         for (const [ts, a] of before) {
             const b = lane.got.get(ts);
             if (!b || !a) { missing += 1; continue; }
             compared += 1;
             L.jointDistances(a, b, d);
+            if (stillTs.has(ts)) L.jointDistances(a, b, ds);
+            if (heldTs.has(ts)) L.jointDistances(a, b, stillTs.has(ts) ? sparse : dense);
         }
         return {
             bitrate: lane.bitrate, frames, compared, missing, joints: d.length, p50: r2(L.quantile(d, 0.5)), p90: r2(L.quantile(d, 0.9)), p99: r2(L.quantile(d, 0.99)),
-            max: r2(d.length ? Math.max(...d) : null), mbps: Math.round(((lane.bytes * 8) / (frames / fps)) / 1e4) / 100, hw: lane.conf && lane.conf.hardwareAcceleration,
-            codec: lane.conf && lane.conf.codec, error: lane.error ? String(lane.error.message || lane.error) : null,
+            max: r2(d.length ? Math.max(...d) : null), mbps: mbpsOf(lane.bytes, total), hw: lane.conf && lane.conf.hardwareAcceleration,
+            codec: lane.conf && lane.conf.codec, support: lane.support || null, error: lane.error ? String(lane.error.message || lane.error) : null,
+            gate: gate ? {
+                total, kept: frames, stillKept: stillTs.size, stillS: Math.round((stillFrames / fps) * 10) / 10, stillJoints: ds.length,
+                stillP50: r2(L.quantile(ds, 0.5)), stillP99: r2(L.quantile(ds, 0.99)),
+                mbpsMoving: mbpsOf(lane.bytes - lane.stillBytes, total - stillFrames), mbpsStill: mbpsOf(lane.stillBytes, stillFrames),
+            } : null,
+            held: heldTs.size ? {
+                dense: { joints: dense.length, p50: r2(L.quantile(dense, 0.5)), p99: r2(L.quantile(dense, 0.99)) },
+                sparse: { joints: sparse.length, p50: r2(L.quantile(sparse, 0.5)), p99: r2(L.quantile(sparse, 0.99)) },
+            } : null,
         };
     });
     const seen = [...before.values()].filter((a) => a && a.pose).length;
     send({ type: 'done', result: { w, h, fps, mode: job.video ? 'video' : 'still', delegate, framesWithPose: seen, floorPx: floor.length ? Math.max(...floor) : null,
+        touchHeld: touchHeld.length ? { joints: touchHeld.length, p50: r2(L.quantile(touchHeld, 0.5)), p99: r2(L.quantile(touchHeld, 0.99)) } : null,
         touch: touch.length ? { joints: touch.length, p50: Math.round(L.quantile(touch, 0.5) * 1000) / 1000, p90: Math.round(L.quantile(touch, 0.9) * 1000) / 1000, p99: Math.round(L.quantile(touch, 0.99) * 1000) / 1000 } : null, results } });
 }
 

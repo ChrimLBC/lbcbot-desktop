@@ -107,7 +107,7 @@ function countFrames(file) {
         check('the card shows with the test tools on, the stand-ins listed', !!listed && (await shown('#vt-cap')), listed && listed.cams.map((c) => `${c.kind}:${c.name}`));
         const preview = await until(async () => (await card()).cams.some((c) => c.kind === 'device' && c.preview), 10000);
         check("the clip camera's preview is on before Record", !!preview);
-        check('the disk line', /free · about \d+ h/.test(await text('#vt-cap-disk')), await text('#vt-cap-disk'));
+        check('the disk line', /(free|left of \d+ GB) · about \d+ h/.test(await text('#vt-cap-disk')), await text('#vt-cap-disk'));
 
         // The card open (its previews; the tracker off): the cost.
         const o0 = await mark();

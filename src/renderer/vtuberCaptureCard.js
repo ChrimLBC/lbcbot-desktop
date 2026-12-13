@@ -12,9 +12,15 @@
  * <p>CAP-R: a second button records while he streams (stream mode: no prompter, the window may be minimised; one click on, Stop off,
  * never on by itself). A hint says which camera is OBS's and how to share it (OBS's Virtual Camera, set to that one webcam). After each
  * session the quick report's lines (main/vtuberCaptureReport.js) show under the bar until the next Record.
+ *
+ * <p>CAP-S: virtual cameras (OBS's, NVIDIA Broadcast's…) start unticked; the ticks and Front are saved in main by each camera's name, so the
+ * page and the app can close and open again; the hours count only the ticked cameras, at their measured bytes an hour; "Use at most N GB" caps
+ * the recordings. A camera that failed (OBS's before its Virtual Camera is started) is tried again every few seconds, and by the refresh
+ * button (vtuberCaptureCams.js holds the list's rules).
  */
 
 const api = window.lbcbot.vtuber.capture;
+const C = window.vtuberCaptureCams;
 const $ = (id) => document.getElementById(id);
 const PREVIEW = { width: { ideal: 320 }, height: { ideal: 180 }, frameRate: { ideal: 15, max: 15 } };
 const TICK_MS = 200;
@@ -23,7 +29,9 @@ const sessionNow = () => performance.timeOrigin + performance.now();
 const card = {
     on: false, running: false, starting: false, picked: false, ending: false,
     /** { key, kind 'device' | 'standin', id, i, name, include, k (its number in the session, or null), stream, opening, why, el } */
-    cams: [], front: null, picks: new Map(),
+    cams: [], front: null,
+    /** The ticks and Front as saved in main ({ name: ticked }, a name), and the cap (GB). */
+    picks: {}, savedFront: null, capGb: 250, capMin: 1, capMax: 100000, retryT: null,
     moves: [], disk: null, status: null, msg: '', bad: false, mode: 'moves', reportId: null, report: null,
     p: { i: -1, paused: false, done: false, due: 0, len: 1 }, t0: 0, timer: null,
     /** The tracker as this session found it: { started, wasOn, starting, held (the last session's wasOn, while it still had the tracker) }, one per session (a late start of the last never touches the next's). */
@@ -32,8 +40,8 @@ const card = {
 /** How long Record waits on a preview still opening (a camera prompt left open, a hung camera) before it goes on without it. */
 const OPEN_WAIT_MS = 2000;
 /** OBS's own camera, as each system lists it. */
-const OBS_CAM = /OBS Virtual Camera|OBS-Camera/i;
-const BUSY = 'Another app is using this camera.';
+const OBS_CAM = C.OBS;
+const BUSY = C.BUSY;
 let tracker = null;
 
 /** `t`: the VTuber page's tracker: { on(), start(cameraId|null), stop(), onScreen() }. */
@@ -47,37 +55,77 @@ export function initCaptureCard(t) {
 
 const included = () => card.cams.filter((c) => c.include);
 
+/** What main is asked for the disk: the ticked cameras' names, for their measured rates. */
+const diskAsk = () => ({ names: included().map((c) => c.name) });
+
 async function refresh() {
-    const g = await api.get(Math.max(1, included().length)).catch(() => null);
+    const g = await api.get(diskAsk()).catch(() => null);
     card.on = !!(g && g.on);
     if (card.on) {
         card.moves = Array.isArray(g.moves) ? g.moves : [];
         card.disk = g.disk || null;
         card.standins = Array.isArray(g.standins) ? g.standins : [];
+        takePrefs(g.prefs);
         if (g.status && g.status.running && !card.running) { card.running = true; card.status = g.status; }
     }
+    // (The hours for the cameras just listed, as ticked: read again however they came out.)
+    card.diskNames = null;
     await listCams();
+}
+
+function takePrefs(p) {
+    if (!p) return;
+    card.picks = p.picks && typeof p.picks === 'object' ? { ...p.picks } : {};
+    card.savedFront = typeof p.front === 'string' ? p.front : null;
+    if (Number.isInteger(p.capGb)) card.capGb = p.capGb;
+    if (Number.isInteger(p.min)) card.capMin = p.min;
+    if (Number.isInteger(p.max)) card.capMax = p.max;
+}
+
+/** Save a choice in main (autosaved: a tick, Front, the cap). */
+function save(choices) {
+    return api.prefs(choices).then((r) => { if (r && r.ok) takePrefs(r.prefs); return r; }).catch(() => null);
 }
 
 async function listCams() {
     let devices = [];
     try { devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput' && d.deviceId); } catch { /* none */ }
-    const list = [
-        ...devices.map((d, i) => ({ key: `d:${d.deviceId}`, kind: 'device', id: d.deviceId, name: d.label || `Camera ${i + 1}` })),
-        ...(card.on ? card.standins || [] : []).map((s) => ({ key: `s:${s.i}`, kind: 'standin', i: s.i, name: `Stand-in ${s.i + 1} · ${s.fps} fps` })),
-    ];
-    const old = new Map(card.cams.map((c) => [c.key, c]));
-    const same = list.length === card.cams.length && list.every((c, j) => card.cams[j].key === c.key);
-    card.cams = list.map((c) => {
-        const was = old.get(c.key);
-        if (was) { was.name = c.name; return was; }
-        return { ...c, include: card.picks.has(c.key) ? card.picks.get(c.key) : true, k: null, stream: null, opening: false, why: '', el: null };
-    });
-    for (const [key, c] of old) if (!card.cams.some((x) => x.key === key)) closePreview(c);
-    if (!card.cams.some((c) => c.key === card.front)) card.front = (card.cams.find((c) => c.kind === 'device') || card.cams[0] || {}).key || null;
-    if (!same) build();
+    const r = C.listCams({ devices, standins: card.on ? card.standins || [] : [], picks: card.picks, savedFront: card.savedFront, old: card.cams, front: card.front });
+    card.cams = r.cams;
+    card.front = r.front;
+    for (const c of r.gone) closePreview(c);
+    if (!r.same) build();
     syncPreviews();
     paint();
+    diskIfChanged();
+}
+
+/** The hours read again when the ticked cameras changed (a re-list; a camera that failed, or came back). */
+function diskIfChanged() {
+    if (card.on && included().map((c) => c.name).join('\n') !== card.diskNames) refreshDisk();
+}
+
+/** The refresh button: the cameras listed again, and every one that failed tried again. */
+async function lookAgain() {
+    if (busy()) return;
+    await listCams();
+    if (wantPreviews()) for (const c of card.cams) if (c.kind === 'device' && c.why && !c.opening && !c.stream) { c.tried = Date.now(); c.openP = openPreview(c); }
+    refreshDisk();
+}
+
+const busy = () => card.running || card.starting || card.picked || card.ending;
+
+/** A camera that failed, tried again every few seconds while the card is on screen and not recording: one at a time, only failed ones. */
+function scheduleRetry() {
+    const want = wantPreviews() && card.cams.some((c) => c.kind === 'device' && c.why && !c.stream);
+    if (!want) { clearTimeout(card.retryT); card.retryT = null; return; }
+    if (card.retryT) return;
+    card.retryT = setTimeout(() => {
+        card.retryT = null;
+        const c = C.retryNext(card.cams, { now: Date.now(), onScreen: wantPreviews(), busy: busy() });
+        if (c) { c.tried = Date.now(); c.openP = openPreview(c); }
+        scheduleRetry();
+    }, C.RETRY_MS);
 }
 
 /* ---- The cameras' tiles --------------------------------------------------------------------------------------------------------------- */
@@ -96,9 +144,28 @@ function build() {
             why: tile.querySelector('.vt-cap__why'), inc: tile.querySelector('.vt-cap__inc input'), name: tile.querySelector('.vt-cap__inc span'),
             frontBox: tile.querySelector('.vt-cap__front'), front: tile.querySelector('.vt-cap__front input'),
         };
-        el.inc.addEventListener('change', () => { c.include = el.inc.checked; card.picks.set(c.key, c.include); if (!c.include && card.front === c.key) card.front = (included()[0] || {}).key || null; if (c.include && !included().some((x) => x.key === card.front)) card.front = c.key; card.msg = ''; paint(); refreshDisk(); });
-        el.front.addEventListener('change', () => { if (el.front.checked) { card.front = c.key; paint(); } });
+        el.inc.addEventListener('change', () => {
+            c.include = el.inc.checked; c.hand = true; c.auto = false;
+            const was = card.front;
+            if (!c.include && card.front === c.key) card.front = (included()[0] || {}).key || null;
+            if (c.include && !included().some((x) => x.key === card.front)) card.front = c.key;
+            // (Saved by name, so the next time the page or the app opens it's ticked as he left it.)
+            const choice = {};
+            if (C.savable(c.pick)) { card.picks[c.pick] = c.include; choice.picks = { [c.pick]: c.include }; }
+            const f = card.cams.find((x) => x.key === card.front);
+            if (card.front !== was && f && C.savable(f.pick)) { card.savedFront = f.pick; choice.front = f.pick; }
+            if (Object.keys(choice).length) save(choice);
+            card.msg = ''; paint(); refreshDisk();
+        });
+        el.front.addEventListener('change', () => {
+            if (!el.front.checked) return;
+            card.front = c.key;
+            if (C.savable(c.pick)) { card.savedFront = c.pick; save({ front: c.pick }); }
+            paint();
+        });
         c.el = el;
+        // (A camera kept through a re-list keeps its picture in its new tile.)
+        if (c.stream) { el.video.srcObject = c.stream; el.video.play().catch(() => {}); }
         if (c.kind === 'standin') standinPicture(c);
         box.appendChild(tile);
     }
@@ -114,7 +181,8 @@ function standinPicture(c) {
 
 async function refreshDisk() {
     if (card.running) return;
-    const g = await api.get(Math.max(1, included().length)).catch(() => null);
+    card.diskNames = included().map((c) => c.name).join('\n');
+    const g = await api.get(diskAsk()).catch(() => null);
     if (g && g.on) { card.disk = g.disk; paint(); }
 }
 
@@ -129,6 +197,7 @@ function syncPreviews() {
         if (want && !c.stream && !c.opening && !c.why) c.openP = openPreview(c);
         else if (!want) closePreview(c);
     }
+    scheduleRetry();
 }
 
 async function openPreview(c) {
@@ -143,22 +212,25 @@ async function openPreview(c) {
     // (A session that has taken its picks owns the cameras: a late failure (its camera held by the capture window) changes nothing.)
     if (!stream && (card.picked || card.running)) return;
     if (!stream) {
-        c.why = failed.name === 'NotReadableError' || failed.name === 'AbortError' ? BUSY : "This camera won't open.";
-        // (A camera that won't open is left out, unless it was picked by hand: a Record would only get a session without it.)
-        if (!card.picks.has(c.key)) {
-            c.include = false;
-            if (card.front === c.key) card.front = (included()[0] || {}).key || null;
-        }
+        // (A camera that won't open is left out, unless he ticked it (here or saved): a Record would only get a session without it. Said in
+        // words: OBS's camera with its Virtual Camera not started, another app holding it, or no picture.)
+        C.settle(c, { err: failed, picks: card.picks });
+        if (!c.include && card.front === c.key) card.front = (included()[0] || {}).key || null;
         paint();
+        scheduleRetry();
+        diskIfChanged();
         return;
     }
     if (!wantPreviews() || !card.cams.includes(c)) { stream.getTracks().forEach((t) => t.stop()); return; }
+    C.settle(c, { stream, picks: card.picks });
+    if (c.include && !included().some((x) => x.key === card.front)) card.front = c.key;
     c.stream = stream;
     c.el.video.srcObject = stream;
     c.el.video.play().catch(() => {});
     // (Labels come once a camera has been opened here: the names are read again.)
     if (/^Camera \d+$/.test(c.name)) listCams();
     paint();
+    diskIfChanged();
 }
 
 function closePreview(c) {
@@ -174,7 +246,7 @@ async function record(mode = 'moves') {
     if (!included().length || card.running || card.starting) return;
     card.mode = mode === 'stream' ? 'stream' : 'moves';
     card.reportId = null; card.report = null;
-    if (card.disk && card.disk.canStart === false) return;
+    if (card.disk && card.disk[card.mode] && card.disk[card.mode].canStart === false) return;
     card.starting = true;
     card.msg = 'Opening the cameras…'; card.bad = false;
     // (A last session's tracker still starting hasn't been put back: this session puts it back to how that one found it.)
@@ -196,7 +268,7 @@ async function record(mode = 'moves') {
     if (tracker.on() && picks.some((c) => c.kind === 'device')) await tracker.stop();
     const front = picks.findIndex((c) => c.key === card.front);
     const r = await api.start({
-        cameras: picks.map((c) => (c.kind === 'device' ? { deviceId: c.id } : { standin: c.i })),
+        cameras: picks.map((c) => (c.kind === 'device' ? { deviceId: c.id, name: c.name } : { standin: c.i, name: c.name })),
         front: front >= 0 ? front : null, pageOrigin: performance.timeOrigin, pageNow: sessionNow(), mode: card.mode,
     }).catch((e) => ({ ok: false, why: String((e && e.message) || e) }));
     card.starting = false; card.picked = false;
@@ -340,7 +412,6 @@ const clock = (s) => {
     const t = Math.max(0, Math.floor(s)), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), x = String(t % 60).padStart(2, '0');
     return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`;
 };
-const gb = (b) => `${(b / 1e9).toFixed(b >= 100e9 ? 0 : 1)} GB`;
 
 function paintClock() {
     const secs = card.running ? (performance.now() - card.t0) / 1000 : 0;
@@ -360,13 +431,20 @@ function paint() {
     // The disk: what's free and the hours it holds (recording: what's free now).
     const disk = $('vt-cap-disk');
     const d = card.disk;
-    let low = false;
-    if (card.running && st && st.disk && Number.isFinite(st.disk.free)) disk.textContent = `${gb(st.disk.free)} free`;
-    else if (d && Number.isFinite(d.free)) {
-        low = d.canStart === false;
-        disk.textContent = low ? `Disk nearly full: ${gb(d.free)} free` : `${gb(d.free)} free · about ${Math.floor(d.hours)} h`;
-    } else disk.textContent = '';
-    disk.classList.toggle('is-bad', low);
+    // (Recording: the session's own bytes an hour once it has run a minute; before: the ticked cameras' last measured rates, or the estimate.)
+    const line = card.running ? C.diskLine(st && st.disk, true) : C.diskLine(d, false);
+    const low = !card.running && line.low;
+    const lowStream = !card.running && !!(d && d.stream && d.stream.canStart === false);
+    disk.textContent = line.text;
+    disk.title = card.running && st && st.disk ? (st.disk.measured ? 'At this session’s own rate' : 'At the estimate, until a minute has run') : '';
+    const nearCap = card.running && st && st.disk && st.disk.by === 'cap' && Number.isFinite(st.disk.hours) && st.disk.hours < 0.25;
+    disk.classList.toggle('is-bad', low || nearCap);
+    // The cap and the refresh button, before Record only.
+    const cap = $('vt-cap-cap');
+    $('vt-cap-capbox').hidden = card.running || card.starting;
+    if (document.activeElement !== cap) cap.value = String(card.capGb);
+    cap.min = String(card.capMin); cap.max = String(card.capMax);
+    $('vt-cap-again').hidden = card.running || card.starting || card.ending;
     $('vt-cap-none').hidden = card.cams.length > 0;
     $('vt-cap-cams').hidden = !card.cams.length;
     const busy = card.running || card.starting || card.ending;
@@ -415,7 +493,7 @@ function paint() {
     // Stream mode: its own button to start; Stop is the one Stop.
     const sb = $('vt-cap-stream');
     sb.hidden = card.running || card.starting;
-    sb.disabled = rec.disabled;
+    sb.disabled = card.starting || card.ending || (!card.running && (!included().length || lowStream));
     $('vt-cap-time').hidden = !card.running;
     ['vt-cap-back', 'vt-cap-pause', 'vt-cap-next-btn'].forEach((id) => { $(id).hidden = !card.running; });
     $('vt-cap-pause').setAttribute('aria-pressed', String(card.p.paused));
@@ -435,7 +513,8 @@ function paint() {
     const msg = $('vt-cap-msg');
     let text = card.msg, bad = card.bad;
     let warn = false;
-    if (!card.running && !card.starting && low) { text = 'Not enough room on the disk for an hour.'; bad = true; } else if (!card.running && !card.starting && !included().length && card.cams.length) text = 'Pick a camera.';
+    // (A session that stopped by itself keeps saying why until he acts; then the reason there's no Record.)
+    if (!card.running && !card.starting && low && !(card.bad && card.msg)) { text = line.why; bad = true; } else if (!card.running && !card.starting && !included().length && card.cams.length) text = 'Pick a camera.';
     else if (card.running && !text && st && st.level > 0) { text = 'Easing off so OBS stays smooth.'; warn = true; } else if (card.running && !text && card.mode === 'stream') text = 'Stream mode: recording quietly.';
     msg.textContent = text;
     msg.classList.toggle('is-bad', !!bad);
@@ -462,6 +541,19 @@ function paint() {
 function wire() {
     $('vt-cap-rec').addEventListener('click', () => (card.running ? stopRec() : record('moves')));
     $('vt-cap-stream').addEventListener('click', () => { if (!card.running) record('stream'); });
+    $('vt-cap-again').addEventListener('click', lookAgain);
+    // The cap, autosaved: a whole number of GB in range as it's typed (after a pause) and on leaving the box; anything else puts it back.
+    const cap = $('vt-cap-cap');
+    let capT = null;
+    const saveCap = (final) => {
+        clearTimeout(capT);
+        const v = Number(cap.value);
+        if (Number.isInteger(v) && v >= card.capMin && v <= card.capMax) {
+            if (v !== card.capGb) { card.capGb = v; save({ capGb: v }).then(() => refreshDisk()); }
+        } else if (final) cap.value = String(card.capGb);
+    };
+    cap.addEventListener('input', () => { clearTimeout(capT); capT = setTimeout(() => saveCap(false), 600); });
+    cap.addEventListener('change', () => saveCap(true));
     $('vt-cap-back').addEventListener('click', back);
     $('vt-cap-pause').addEventListener('click', pause);
     $('vt-cap-next-btn').addEventListener('click', () => next('button'));
@@ -502,5 +594,6 @@ function wire() {
 window.captureCardState = () => ({
     on: card.on, running: card.running, starting: card.starting, msg: card.msg, front: card.front, move: card.p.i, paused: card.p.paused, done: card.p.done,
     mode: card.mode, report: card.report, hint: $('vt-cap-hint').hidden ? '' : $('vt-cap-hint').textContent,
-    cams: card.cams.map((c) => ({ key: c.key, kind: c.kind, name: c.name, include: c.include, k: c.k, why: c.why, preview: !!c.stream })),
+    disk: $('vt-cap-disk').textContent, capGb: card.capGb, retrying: !!card.retryT,
+    cams: card.cams.map((c) => ({ key: c.key, kind: c.kind, name: c.name, pick: c.pick, virtual: c.virtual, include: c.include, k: c.k, why: c.why, preview: !!c.stream, front: card.front === c.key })),
 });

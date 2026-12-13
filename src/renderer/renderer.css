@@ -1641,8 +1641,14 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .nav__rec-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--bad); animation: vt-cap-blink 1.2s steps(2, start) infinite; }
 @keyframes vt-cap-blink { to { visibility: hidden; } }
 
-.vt-cap__disk { opacity: 1; color: var(--muted); }
+.vt-cap__disk { margin-left: auto; opacity: 1; color: var(--muted); }
 .vt-cap__disk.is-bad { color: var(--bad); }
+/* CAP-S: look for cameras again (before Record only), and the cap on what the recordings take. */
+.vt-cap__again { margin-left: 0; }
+.vt-cap__again[hidden], .vt-cap__cap[hidden] { display: none; }
+.vt-cap__cap { display: flex; align-items: center; gap: 7px; margin-top: 10px; padding: 0 2px; color: var(--muted); font-size: 12.5px; }
+.vt-cap__cap input { width: 78px; height: 26px; padding: 0 8px; border: 0; border-radius: 3px; background: var(--raised); color: var(--ink); font-size: 13px; font-variant-numeric: tabular-nums; }
+.vt-cap__cap input:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.55); outline-offset: 0; }
 .vt-cap__cams { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
 .vt-cap__cam { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .vt-cap__pic { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 8px; background: #0d0e12; }

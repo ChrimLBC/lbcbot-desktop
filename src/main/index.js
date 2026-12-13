@@ -18,7 +18,7 @@ const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
 const { RECORD_DIR } = require('./vtuberRecord');
-const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage } = require('./vtuberCapture');
+const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage, cleanPrefs, prefsOut } = require('./vtuberCapture');
 const { CaptureReport } = require('./vtuberCaptureReport');
 const { readNvencSessions, nvencBudget, NVENC_LIMIT, localObsStats } = require('./vtuberCaptureGiveWay');
 const { MOVES, MOVES_ID } = require('./vtuberCaptureMoves');
@@ -2079,10 +2079,20 @@ function registerIpc() {
         if (!fromMainPage(event)) return null;
         // (Test tools off: the card stays hidden, unless a session still runs, which it always shows.)
         if (!store.settings().testTools && !capture.s) return { on: false };
-        const n = Number.isInteger(cameras) ? cameras : 1;
+        // (The ticked cameras' names (the card's), or a count: room() checks either.)
+        const ask = Number.isInteger(cameras) || (cameras && typeof cameras === 'object' && Array.isArray(cameras.names)) ? cameras : 1;
         return {
-            on: true, status: capture.status(), moves: MOVES, standins: capture.offered.map((x, i) => ({ i, fps: x.fps })), disk: await capture.room(n),
+            on: true, status: capture.status(), moves: MOVES, standins: capture.offered.map((x, i) => ({ i, fps: x.fps })), disk: await capture.room(ask),
+            prefs: prefsOut(store.capture()),
         };
+    });
+    // (CAP-S: the card's cap, ticks and Front, autosaved; checked in vtuberCapture.js. Only from the card's page with the tools on.)
+    ipcMain.handle('vtuber-capture-prefs', async (event, raw) => {
+        if (!fromCardPage(event)) return { ok: false, why: 'Not allowed.' };
+        const r = cleanPrefs(raw, store.capture());
+        if (r.why) return { ok: false, why: r.why };
+        store.saveCapture(r.patch);
+        return { ok: true, prefs: prefsOut(store.capture()) };
     });
     ipcMain.handle('vtuber-capture-start', async (event, raw) => {
         if (!fromCardPage(event)) return { ok: false, why: 'Not allowed.' };
@@ -2187,6 +2197,8 @@ app.whenReady().then(async () => {
         // (Stand-in cameras, and the check's hooks, only in a hidden test run from source.)
         allowStandins: TEST.hidden,
         moves: MOVES, movesId: MOVES_ID,
+        // (The card's saved choices, and each camera's measured rate, kept by the session that measured it.)
+        prefs: { get: () => store.capture(), save: (patch) => store.saveCapture(patch) },
         // (The card's page, while it's there: the status each second, and each camera's preview as a small JPEG, copied.)
         onStatus: (status) => {
             if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtuber-capture-status', status);
@@ -2226,6 +2238,8 @@ app.whenReady().then(async () => {
             mark: (move, at, by) => capture.mark(move, at, by),
             start: (o) => capture.start(o), stop: () => capture.stop(), status: () => capture.status(),
             setFree: (n) => { capture.testFree = n; },
+            // (The recordings' bytes as a check sets them: a session running takes them as its bytes at Record.)
+            setUsed: (n) => { capture.testUsed = n; if (capture.s && Number.isFinite(n)) capture.s.usedStart = n; },
             giveWayOff: (on) => { capture.giveWayOff = on === true; },
             // (The encoder sessions' check: the budget's reading off (null: no budget) or back on (main's own), to see the driver refuse.)
             budgetOff: (off) => { capture.deps.encoders = off === true ? null : budgetOf; },

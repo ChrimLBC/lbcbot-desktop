@@ -498,8 +498,10 @@
                 <div class="card__head">
                     <h3>Capture</h3>
                     <span class="card__meta vt-cap__disk" id="vt-cap-disk"></span>
+                    <button type="button" class="icon-btn vt-cap__again" id="vt-cap-again" title="Look for cameras again" aria-label="Look for cameras again"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></button>
                 </div>
                 <div class="vt-cap__cams" id="vt-cap-cams"></div>
+                <label class="vt-cap__cap" id="vt-cap-capbox" title="The most the recordings may take on this disk: a session stops when they reach it">Use at most <input type="number" id="vt-cap-cap" min="1" max="100000" step="1" inputmode="numeric" aria-label="Most GB for recordings" /> GB for recordings</label>
                 <p class="vt-cap__none" id="vt-cap-none" hidden>No camera found. Plug one in and it shows here.</p>
                 <p class="hint vt-cap__hint" id="vt-cap-hint" hidden></p>
                 <div class="vt-cap__tape" id="vt-cap-tape" title="Coloured tape on your sleeves makes a second, more exact record of your arms"><svg class="vt-cap__tape-pic" viewBox="0 0 48 40" aria-hidden="true"><circle cx="24" cy="8" r="5" class="vt-cap__tape-body"/><path d="M17 38 L16.5 18 Q16.5 15 19.5 15 L28.5 15 Q31.5 15 31.5 18 L31 38 Z" class="vt-cap__tape-body"/><path d="M13 17 L10.5 27 L9.5 36" class="vt-cap__tape-arm"/><path d="M35 17 L37.5 27 L38.5 36" class="vt-cap__tape-arm"/><g class="vt-cap__tape-l"><line x1="9.53" y1="19.32" x2="14.97" y2="20.68"/><line x1="8.28" y1="24.32" x2="13.72" y2="25.68"/><line x1="6.92" y1="33.89" x2="12.48" y2="34.51"/></g><g class="vt-cap__tape-r"><line x1="38.47" y1="19.32" x2="33.03" y2="20.68"/><line x1="39.72" y1="24.32" x2="34.28" y2="25.68"/><line x1="41.08" y1="33.89" x2="35.52" y2="34.51"/></g></svg><p class="hint">For a tape session: wrap matte neon tape, about 2 cm wide, round your sleeves: green on your left arm, pink on your right, high on the upper arm, just above the elbow and at the wrist.</p></div>
@@ -569,6 +571,7 @@
 </div>
 
 <script src="renderer.js"></script>
+<script src="vtuberCaptureCams.js"></script>
 <script type="module" src="vtuber.js"></script>
 </body>
 </html>

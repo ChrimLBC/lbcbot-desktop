@@ -295,5 +295,236 @@ test("the disk for the card: what's free, hours above the floor, and whether an 
     const low = new C.VtuberCapture({ root: tmp(), floor, statfs: async () => ({ bavail: 2, bsize: 1e9 }), BrowserWindow: null, MessageChannelMain: null });
     assert.equal((await low.room(1)).canStart, false);
     const broken = new C.VtuberCapture({ root: tmp(), floor, statfs: async () => { throw new Error('no'); }, BrowserWindow: null, MessageChannelMain: null });
-    assert.deepEqual(await broken.room(1), { free: null, floor, hour: one.hour, hours: null, canStart: false });
+    const unread = { hour: one.hour, measured: 0, left: null, by: null, hours: null, canStart: false };
+    assert.deepEqual(await broken.room(1), { free: null, floor, cap: C.CAP.defaultGb * 1e9, used: 0, moves: unread, stream: unread, hour: one.hour, hours: null, canStart: false }, 'no disk read: no hours, even under the cap');
+});
+
+/* ---- CAP-S: what will record, its hours, the cap ---------------------------------------------------------------------------------- */
+
+const Cams = require('../src/renderer/vtuberCaptureCams');
+
+test('virtual cameras by name: OBS, NVIDIA Broadcast and the common others; a lens is not one', () => {
+    for (const n of ['OBS Virtual Camera', 'OBS-Camera', 'NVIDIA Broadcast', 'Camera (NVIDIA Broadcast)', 'Snap Camera', 'ManyCam Virtual Webcam', 'mmhmm', 'Camo',
+        'NDI Webcam Input', 'DroidCam Source 3', 'Iriun Webcam', 'EpocCam', 'SplitCam Video Driver', 'XSplit VCam', 'Logi Capture', 'VTube Studio Cam', 'Animaze Virtual Camera',
+        'Streamlabs Desktop Virtual Webcam', 'vMix Video', 'CamTwist', 'Prism Lens', 'Elgato Virtual Camera', 'Unity Video Capture (virtual)']) assert.equal(Cams.isVirtual(n), true, n);
+    for (const n of ['Logitech BRIO', 'HD Pro Webcam C920', 'Elgato Facecam', 'FaceTime HD Camera', 'Razer Kiyo Pro', 'USB Video Device', 'Insta360 Link', 'Cam Link 4K', 'Camera 2', '']) {
+        assert.equal(Cams.isVirtual(n), false, n);
+    }
+});
+
+const dev = (id, label) => ({ deviceId: id, label, kind: 'videoinput' });
+
+test("the list: real cameras ticked, virtual ones not; a camera seen before keeps its saved tick; the same label twice is 'label #2'", () => {
+    const devices = [dev('a', 'Logitech BRIO'), dev('b', 'OBS Virtual Camera'), dev('c', 'HD Pro Webcam C920'), dev('d', 'HD Pro Webcam C920'), dev('e', 'NVIDIA Broadcast')];
+    const r = Cams.listCams({ devices });
+    assert.deepEqual(r.cams.map((c) => [c.pick, c.virtual, c.include]), [
+        ['Logitech BRIO', false, true], ['OBS Virtual Camera', true, false], ['HD Pro Webcam C920', false, true], ['HD Pro Webcam C920 #2', false, true], ['NVIDIA Broadcast', true, false]]);
+    assert.equal(r.front, 'd:a', 'the first ticked camera is Front');
+    // Saved: OBS's ticked by hand, the second C920 left out.
+    const saved = Cams.listCams({ devices, picks: { 'OBS Virtual Camera': true, 'HD Pro Webcam C920 #2': false, 'Gone Cam': true }, savedFront: 'HD Pro Webcam C920' });
+    assert.deepEqual(saved.cams.map((c) => c.include), [true, true, true, false, false]);
+    assert.equal(saved.front, 'd:c', 'Front from its saved name');
+    assert.equal(Cams.pickKeys(['A', 'B', 'A', 'A']).join('|'), 'A|B|A #2|A #3');
+    assert.equal(Cams.savable('Camera 2'), false, 'a camera listed before it has a label');
+    assert.equal(Cams.savable('Logitech BRIO'), true);
+});
+
+test('the page opened again: the ticks and Front come back as he left them, from what main saved', () => {
+    // He unticks the BRIO, ticks OBS's camera and picks the C920 as Front; the card saves each choice by name in main (cleanPrefs).
+    const devices = [dev('a', 'Logitech BRIO'), dev('b', 'OBS Virtual Camera'), dev('c', 'HD Pro Webcam C920')];
+    let store = {};
+    for (const choice of [{ picks: { 'Logitech BRIO': false } }, { picks: { 'OBS Virtual Camera': true } }, { front: 'HD Pro Webcam C920' }]) {
+        const r = C.cleanPrefs(choice, store);
+        assert.ok(r.patch, JSON.stringify(r));
+        store = { ...store, ...r.patch };
+    }
+    // The page (or the app) closes; the next one starts with nothing but what main hands it, and the system may list the cameras with new ids.
+    const out = C.prefsOut(JSON.parse(JSON.stringify(store)));
+    assert.deepEqual(out, { capGb: C.CAP.defaultGb, picks: { 'Logitech BRIO': false, 'OBS Virtual Camera': true }, front: 'HD Pro Webcam C920', min: C.CAP.minGb, max: C.CAP.maxGb });
+    const again = Cams.listCams({ devices: devices.map((d) => ({ ...d, deviceId: `${d.deviceId}2` })), picks: out.picks, savedFront: out.front });
+    assert.deepEqual(again.cams.map((c) => [c.name, c.include]), [['Logitech BRIO', false], ['OBS Virtual Camera', true], ['HD Pro Webcam C920', true]]);
+    assert.equal(again.front, 'd:c2');
+    // A camera never seen before follows the default.
+    const more = Cams.listCams({ devices: [...devices, dev('n', 'Razer Kiyo'), dev('v', 'Snap Camera')], picks: out.picks, savedFront: out.front });
+    assert.deepEqual(more.cams.slice(3).map((c) => c.include), [true, false]);
+});
+
+test('a re-list keeps every tick and Front, even one not saved; a label that came late reads its saved tick', () => {
+    const first = Cams.listCams({ devices: [dev('a', 'Logitech BRIO'), dev('b', '')] });
+    assert.equal(first.cams[1].name, 'Camera 2');
+    first.cams[0].include = false; first.cams[0].hand = true;
+    const again = Cams.listCams({ devices: [dev('a', 'Logitech BRIO'), dev('b', 'OBS Virtual Camera')], old: first.cams, front: 'd:b', picks: {} });
+    assert.equal(again.cams[0], first.cams[0], 'the same camera, kept as it was');
+    assert.equal(again.cams[0].include, false, 'his untick');
+    assert.equal(again.cams[1].include, false, 'its label came: OBS, unticked by default');
+    assert.equal(again.front, 'd:b', 'Front kept');
+    assert.equal(again.same, true);
+    const gone = Cams.listCams({ devices: [dev('b', 'OBS Virtual Camera')], old: again.cams, front: 'd:a' });
+    assert.deepEqual(gone.gone.map((c) => c.key), ['d:a']);
+    assert.equal(gone.same, false);
+});
+
+test("a camera that failed: why in words, tried again and cleared; a failure he didn't tick is left out until it opens", () => {
+    const err = (name) => Object.assign(new Error(name), { name });
+    assert.equal(Cams.whyOf(err('NotReadableError'), 'Logitech BRIO'), Cams.BUSY);
+    assert.equal(Cams.whyOf(err('AbortError'), 'Logitech BRIO'), 'This camera sends no picture.', 'not "in use"');
+    assert.equal(Cams.whyOf(err('OverconstrainedError'), 'Logitech BRIO'), "This camera won't open.");
+    for (const e of ['NotReadableError', 'AbortError', 'NotFoundError']) assert.equal(Cams.whyOf(err(e), 'OBS Virtual Camera'), Cams.OBS_OFF, e);
+    assert.match(Cams.OBS_OFF, /start the Virtual Camera in OBS/);
+    const [c] = Cams.listCams({ devices: [dev('a', 'Logitech BRIO')] }).cams;
+    Cams.settle(c, { err: err('NotReadableError') });
+    assert.deepEqual([c.why, c.include, c.auto], [Cams.BUSY, false, true]);
+    Cams.settle(c, { stream: {} });
+    assert.deepEqual([c.why, c.include, c.auto], ['', true, false], 'opened on a retry: the why goes, the tick comes back');
+    // Ticked by hand (here or saved): a failure keeps the tick.
+    const [o] = Cams.listCams({ devices: [dev('b', 'OBS Virtual Camera')], picks: { 'OBS Virtual Camera': true } }).cams;
+    Cams.settle(o, { err: err('AbortError'), picks: { 'OBS Virtual Camera': true } });
+    assert.deepEqual([o.why, o.include], [Cams.OBS_OFF, true]);
+});
+
+test('the retry: only while on screen and not recording, only failed cameras, one at a time, each at most every 5 s', () => {
+    const cams = Cams.listCams({ devices: [dev('a', 'A'), dev('b', 'B'), dev('c', 'C')] }).cams;
+    cams[0].why = Cams.BUSY; cams[0].tried = 1000;
+    cams[2].why = Cams.BUSY; cams[2].tried = 0;
+    const at = (now, o = {}) => (Cams.retryNext(cams, { now, ...o }) || {}).key || null;
+    assert.equal(at(5000), 'd:c', 'the longest waiting first');
+    assert.equal(at(5999, { busy: true }), null, 'not while recording');
+    assert.equal(at(5999, { onScreen: false }), null, 'not off screen');
+    cams[2].tried = 5000;
+    assert.equal(at(5999), null, 'A tried 4999 ms ago');
+    assert.equal(at(6000), 'd:a');
+    assert.equal(at(5500), null, 'none due');
+    cams[2].opening = true;
+    assert.equal(at(20000), null, 'one at a time');
+    cams[2].opening = false;
+    assert.equal(Cams.listCams({ devices: [dev('a', 'A')] }).cams.some((c) => Cams.retryNext([c], { now: 1e9 })), false, 'a camera that opened is never tried');
+});
+
+test('the hours count only the ticked cameras, by mode: the measured rate when there is one, else the estimate at the mode\'s bitrate', () => {
+    const est = (fps = 30, mode = 'moves') => C.hourBytes([{ fps }], C.MODE_BITRATE[mode]);
+    assert.equal(C.MODE_BITRATE.moves, 4e6);
+    assert.equal(C.MODE_BITRATE.stream, 4e6);
+    assert.deepEqual(C.hourFor([{ name: 'A' }, { name: 'B' }, { name: 'C' }], 'moves', {}), { bytes: 3 * est(), measured: 0 });
+    const rates = { stream: { A: { bph: 1.5e9 } }, moves: { A: { bph: 2e9 }, B: { bph: 'x' } } };
+    assert.deepEqual(C.hourFor([{ name: 'A' }, { name: 'B' }], 'moves', rates), { bytes: 2e9 + est(), measured: 1 });
+    assert.deepEqual(C.hourFor([{ name: 'A' }], 'stream', rates), { bytes: 1.5e9, measured: 1 });
+    assert.deepEqual(C.hourFor([{ name: '__proto__' }], 'moves', rates), { bytes: est(), measured: 0 });
+    // His 3 cameras: 6.8 GB an hour at 4 Mbps (it was 45 GB for 8 listed at 10).
+    assert.equal(Math.round(C.hourFor([{ name: 'A' }, { name: 'B' }, { name: 'C' }], 'moves', {}).bytes / 1e8) / 10, 6.8);
+});
+
+test('the cap math: the smaller of (cap - used) and (free - floor); a session starts only with an hour in it', () => {
+    const hour = 7e9;
+    assert.deepEqual(C.roomOf({ free: 1200e9, floor: 2e9, cap: 250e9, used: 0, hour }), { left: 250e9, by: 'cap', hours: 250e9 / hour, canStart: true });
+    assert.deepEqual(C.roomOf({ free: 100e9, floor: 2e9, cap: 250e9, used: 0, hour }), { left: 98e9, by: 'disk', hours: 98e9 / hour, canStart: true });
+    assert.deepEqual(C.roomOf({ free: 1200e9, floor: 2e9, cap: 250e9, used: 244e9, hour }), { left: 6e9, by: 'cap', hours: 6e9 / hour, canStart: false });
+    assert.deepEqual(C.roomOf({ free: 1200e9, floor: 2e9, cap: 250e9, used: 300e9, hour }), { left: 0, by: 'cap', hours: 0, canStart: false });
+    assert.equal(C.roomOf({ free: 1200e9, floor: 2e9, cap: 250e9, used: 243e9, hour }).canStart, true, 'exactly an hour');
+    assert.deepEqual(C.roomOf({ free: null, cap: 250e9, used: 0, hour }), { left: null, by: null, hours: null, canStart: false });
+    // The card's words for each.
+    const d = (m, over = {}) => ({ free: 1200e9, cap: 250e9, moves: m, stream: m, ...over });
+    assert.equal(Cams.diskLine(d({ left: 250e9, by: 'cap', hours: 36.9, canStart: true })).text, '250 GB left of 250 GB · about 36 h');
+    assert.equal(Cams.diskLine(d({ left: 98e9, by: 'disk', hours: 14, canStart: true }, { free: 100e9 })).text, '100 GB free · about 14 h');
+    assert.deepEqual(Cams.diskLine(d({ left: 6e9, by: 'cap', hours: 0.86, canStart: false })), { text: '6.0 GB left of 250 GB', low: true, why: 'Under an hour left of your 250 GB.' });
+    assert.equal(Cams.diskLine(d({ left: 0.5e9, by: 'disk', hours: 0.1, canStart: false }, { free: 2.5e9 })).why, 'Not enough room on the disk for an hour.');
+    assert.equal(Cams.diskLine({ free: 1200e9, cap: 250e9, by: 'cap', left: 3e9, hours: 0.4 }, true).text, '3.0 GB left of 250 GB · about 24 min left');
+    assert.equal(Cams.diskLine({ free: 1200e9, cap: 250e9, moves: { left: 250e9, by: 'cap', hours: 36.9, canStart: true }, stream: { left: 250e9, by: 'cap', hours: 120, canStart: true } }).text,
+        '250 GB left of 250 GB · about 36 h · 120 h streaming');
+});
+
+test("the card's choices: a whole number of GB in range; ticks and Front by name; nothing else, and never a key that isn't a name", () => {
+    assert.deepEqual(C.cleanPrefs({ capGb: 400 }), { patch: { capGb: 400 } });
+    for (const capGb of [0, 100001, 1.5, '400', NaN, null]) assert.ok(C.cleanPrefs({ capGb }).why, String(capGb));
+    for (const picks of [[], 'x', { a: 'yes' }, JSON.parse('{"__proto__": true}'), { 'a\nb': true }, Object.fromEntries(Array.from({ length: C.PICKS_MAX + 1 }, (_, i) => [`c${i}`, true]))]) {
+        assert.ok(C.cleanPrefs({ picks }).why, JSON.stringify(picks));
+    }
+    assert.ok(C.cleanPrefs({ front: 7 }).why);
+    assert.ok(C.cleanPrefs({}).why, 'nothing');
+    assert.ok(C.cleanPrefs([]).why);
+    assert.deepEqual(C.cleanPrefs({ front: null }), { patch: { front: null } });
+    // Merged with what's saved, the newest last, at most PICKS_MAX kept.
+    let saved = {};
+    for (let i = 0; i < C.PICKS_MAX + 5; i++) saved = { ...saved, ...C.cleanPrefs({ picks: { [`cam ${i}`]: i % 2 === 0 } }, saved).patch };
+    assert.equal(Object.keys(saved.picks).length, C.PICKS_MAX);
+    assert.equal(saved.picks[`cam ${C.PICKS_MAX + 4}`], true);
+    assert.equal(saved.picks['cam 0'], undefined, 'the oldest goes');
+    assert.equal(C.prefsOut({ capGb: 'x', picks: { a: 1, b: false }, front: 5 }).capGb, C.CAP.defaultGb);
+    assert.deepEqual(C.prefsOut({ capGb: 'x', picks: { a: 1, b: false }, front: 5 }).picks, { b: false });
+});
+
+test("the recordings' bytes: every file in each session's folder, links never followed", async () => {
+    const root = tmp();
+    const a = path.join(root, '20261213-100000-ab12cd'), b = path.join(root, '20261213-110000-cd34ef');
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    fs.writeFileSync(path.join(a, 'cam-0.h264'), Buffer.alloc(1000));
+    fs.writeFileSync(path.join(a, 'cam-0.idx'), Buffer.alloc(200));
+    fs.writeFileSync(path.join(b, 'cam-0.h264'), Buffer.alloc(3000));
+    const big = path.join(tmp(), 'big'); fs.writeFileSync(big, Buffer.alloc(50000));
+    fs.symlinkSync(big, path.join(b, 'link'));
+    fs.writeFileSync(path.join(root, 'stray.txt'), Buffer.alloc(9999));
+    assert.equal(await C.usedBytes(root), 4200);
+    assert.equal(await C.usedBytes(path.join(root, 'none')), 0);
+});
+
+/** A running session, as start() leaves it, without a window: `bytes` per camera written so far, started `ms` ago. */
+function fakeSession(cap, { ms, bytes, mode = 'moves', live = 0, names = ['A', 'B', 'C'], capB = 250e9, usedStart = 0 }) {
+    const t0 = Date.now() - ms;
+    cap.s = {
+        id: 'x', mode, need: C.hourFor(names.map((name) => ({ name, fps: 30 })), mode, {}).bytes, cap: capB, usedStart, free: 1200e9, live: live ? { bytes: live, flush: async () => {} } : null,
+        start: { wall: new Date(t0).toISOString() }, stop: null, cameras: names.map((name, k) => ({ k, ask: { name }, label: name, kept: 10, files: { bytes, indexBytes: 0, flush: async () => {} } })),
+    };
+    return cap.s;
+}
+
+test("the measured rate takes over: a session's own bytes an hour after a minute; kept per camera and mode for the next estimate", async () => {
+    let saved = {};
+    const prefs = { get: () => saved, save: (p) => { saved = { ...saved, ...p }; } };
+    const cap = new C.VtuberCapture({ root: tmp(), prefs, statfs: async () => ({ bavail: 1200, bsize: 1e9 }), BrowserWindow: null, MessageChannelMain: null });
+    // 30 s in: still the estimate.
+    let s = fakeSession(cap, { ms: 30e3, bytes: 5e6 });
+    let d = cap.diskNow(s);
+    assert.deepEqual([d.measured, d.hour], [false, s.need]);
+    // 2 min in, 3 cameras at 20 MB each and a 3 MB live record: 63 MB in 120 s is 1.89 GB an hour.
+    s = fakeSession(cap, { ms: 120e3, bytes: 20e6, live: 3e6 });
+    d = cap.diskNow(s);
+    assert.equal(d.measured, true);
+    assert.ok(Math.abs(d.hour - 1.89e9) / 1.89e9 < 0.01, String(d.hour));
+    assert.equal(d.by, 'cap');
+    assert.ok(Math.abs(d.hours - (250e9 - 63e6) / d.hour) < 0.01);
+    // It ends: each camera's rate is kept, the live record shared out; the next estimate for those cameras is theirs.
+    s.stop = { wall: new Date().toISOString() };
+    cap.keepRates(s);
+    assert.ok(Math.abs(saved.rates.moves.A.bph - 0.63e9) / 0.63e9 < 0.01, JSON.stringify(saved.rates));
+    assert.equal(saved.rates.stream, undefined, 'only its own mode');
+    cap.s = null;
+    const r = await cap.room({ names: ['A', 'B', 'C'] });
+    assert.equal(r.moves.measured, 3);
+    assert.ok(Math.abs(r.moves.hour - 1.89e9) / 1.89e9 < 0.01);
+    assert.equal(r.stream.measured, 0, 'stream still the estimate');
+    assert.equal(r.stream.hour, 3 * C.hourBytes([{ fps: 30 }], C.MODE_BITRATE.stream));
+    // A short session keeps nothing.
+    const before = JSON.stringify(saved);
+    s = fakeSession(cap, { ms: 20e3, bytes: 1e6, mode: 'stream' });
+    s.stop = { wall: new Date().toISOString() };
+    cap.keepRates(s);
+    assert.equal(JSON.stringify(saved), before);
+});
+
+test('a session stops at the cap the way it stops at the floor, with the reason; it never starts without an hour under the cap', async () => {
+    let saved = { capGb: 10 };
+    const prefs = { get: () => saved, save: (p) => { saved = { ...saved, ...p }; } };
+    const cap = new C.VtuberCapture({ root: tmp(), prefs, flushMs: 1000, statfs: async () => ({ bavail: 1200, bsize: 1e9 }), BrowserWindow: null, MessageChannelMain: null });
+    let stopped = null;
+    cap.stop = (why) => { stopped = why; };
+    cap.tell = () => {};
+    fakeSession(cap, { ms: 60e3, bytes: 2e9, capB: 10e9, usedStart: 3e9 });
+    await cap.tick();
+    assert.equal(stopped, null, '9 GB of 10');
+    cap.s.cameras[0].files.bytes = 3e9;
+    await cap.tick();
+    assert.equal(stopped, 'at your 10 GB cap');
+    cap.s = null;
+    cap.testUsed = 9.5e9;
+    const r = await cap.start({ cameras: [{ deviceId: 'a', name: 'A' }] });
+    assert.deepEqual([r.ok, r.why], [false, 'Under an hour left of your 10 GB.']);
 });

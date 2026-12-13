@@ -19,11 +19,18 @@
  *     the shipped lite one: offline truth only, never shipped. The models' sha then hashes that file (so the reader id differs), `reads` names
  *     it (lite / full / heavy, by the file's name), and read.json and each camera file's header record its name and sha256. Absent: unchanged.
  *   node tools/capture-read.js --bitrate <out.json> (--src <session dir>:<k> | --y4m <file>) [--rates 5,10,20] [--seconds 20] [--delegate CPU|GPU] [--video] [--bitrate-mode constant] [--latency quality] [--touch] [--dot <dots.json>]
+ *       [--gate] [--hold <at s>:<s>[:<noise>]] [--codec h264|hevc]
  *     the bitrate check (risk 5): the same frames read before encoding and after encoding at each rate (Mbps) with the capture window's
  *     encoder settings, the joints' distances (px) as p50 / p99 a rate. Each frame is read on its own (the tracker's pose and hand models in
  *     IMAGE mode), so the distances are the picture's; --video reads as the reader does, where any change to a frame also moves where the
  *     tracker looks next. --touch also reads every other frame with -1, 0 or +1 of 255 added at random to each channel, against the
  *     same frame through the same canvas untouched: the models' own floor, a change no one can see, to set the compression's against.
+ *     --gate: stream mode (CAP-S): the capture window's motion gate (src/renderer/vtuberCaptureGate.js) runs on the frames as it does live,
+ *     and only the frames it keeps are encoded, read and compared (while still, one a second, a keyframe ten times less often); each rate
+ *     also scores the frames kept while still apart, and splits its Mbps into moving and still. --hold 8:60: the source paused 8 s in
+ *     for 60 s (a still camera), each held frame with fresh noise like a sensor's (sd 3 of 255 a channel, or the third number); --seconds
+ *     counts the source's, so the run is that much longer; the held frames are scored apart (kept densely, kept sparsely while still) with
+ *     the floor on them alone. --codec hevc: the same check with HEVC (Main, Annex B), measured only: the app records H.264.
  *
  * Run it under the timing lock (lockf -k -t 1800 /private/tmp/claude-501/gamefeel-timing.lock node tools/capture-read.js …).
  */
@@ -318,10 +325,21 @@ async function bitrateCheck() {
     const build = trackerBuild(DELEGATE);
     const meter = cpuMeter();
     // (--dot: a made reel's known dot (tools/capture-calib.js dotreel), the wand's finder in place of the trackers.)
-    const r = await runWindow({ mode: 'bitrate', root: ROOT, poseFile: POSE_FILE, build, src, rates, seconds, video: flag('video'), touch: flag('touch'), bitrateMode: opt('bitrate-mode') || null, latency: opt('latency') || null, dot: opt('dot') ? path.resolve(opt('dot')) : null }, (m) => log(`  ${m.frames} frames`));
+    const codec = opt('codec', 'h264');
+    if (codec !== 'h264' && codec !== 'hevc') return fail('--codec h264 or hevc');
+    let hold = null;
+    if (opt('hold')) {
+        const [at, s, noise = 3] = opt('hold').split(':').map(Number);
+        if (!(at >= 0) || !(s > 0) || !(noise >= 0)) return fail('--hold <at s>:<s>[:<noise>]');
+        hold = { at, seconds: s, noise };
+    }
+    const r = await runWindow({
+        mode: 'bitrate', root: ROOT, poseFile: POSE_FILE, build, src, rates, seconds, video: flag('video'), touch: flag('touch'), bitrateMode: opt('bitrate-mode') || null,
+        latency: opt('latency') || null, dot: opt('dot') ? path.resolve(opt('dot')) : null, gate: flag('gate'), hold, codec,
+    }, (m) => log(`  ${m.frames} frames`));
     const cores = meter.stop();
     const doc = { kind: 'lbcbot-capture-bitrate', reader: build, src: { kind: src.kind, name: path.basename(src.file || src.dir) }, seconds, cores, ...r.result };
-    doc.encoder = { bitrateMode: opt('bitrate-mode') || 'variable', latency: opt('latency') || 'quality' };
+    doc.encoder = { bitrateMode: opt('bitrate-mode') || 'variable', latency: opt('latency') || 'quality', codec, mode: flag('gate') ? 'stream' : 'moves', hold };
     doc.pick = opt('dot') ? null : L.pickBitrate(doc.results);
     fs.writeFileSync(outFile, JSON.stringify(doc, null, 1));
     log(JSON.stringify(doc.results));

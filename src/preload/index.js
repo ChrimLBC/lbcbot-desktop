@@ -80,6 +80,7 @@ contextBridge.exposeInMainWorld('lbcbot', {
             start: (request) => ipcRenderer.invoke('vtuber-capture-start', request),
             stop: () => ipcRenderer.invoke('vtuber-capture-stop'),
             mark: (move, at, by) => ipcRenderer.invoke('vtuber-capture-mark', move, at, by),
+            prefs: (choices) => ipcRenderer.invoke('vtuber-capture-prefs', choices),
             onStatus: (handler) => {
                 const listener = (_event, status) => handler(status);
                 ipcRenderer.on('vtuber-capture-status', listener);

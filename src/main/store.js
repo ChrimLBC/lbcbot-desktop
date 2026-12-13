@@ -87,7 +87,7 @@ const DEFAULTS = {
 /** Keys only this module writes: a renderer's settings patch never reaches them, and `settings()` never answers them. */
 const PRIVATE = ['credential', 'obsPassword', 'obsPasswords', 'greensplitToken', 'accounts', 'activeAccount'];
 /** Keys a renderer may read but not write: they change only through their own calls. */
-const LOCKED = ['obsConnections', 'vtuber'];
+const LOCKED = ['obsConnections', 'vtuber', 'capture'];
 const without = (object, keys) => Object.fromEntries(Object.entries(object || {}).filter(([key]) => !keys.includes(key)));
 
 let cache = null;
@@ -265,6 +265,18 @@ module.exports = {
     /** The VTuber page's saved settings, as saved (vtuber.js reads them checked). */
     vtuber() {
         return read().vtuber || {};
+    },
+
+    /** The Capture card's saved choices (cap, ticks, Front) and each camera's measured rate (CAP-S), as saved (vtuberCapture.js checks them). */
+    capture() {
+        return read().capture || {};
+    },
+
+    /** Merge a patch, already checked by vtuberCapture.js, into the Capture card's saved choices. */
+    saveCapture(patch) {
+        read();
+        cache.capture = { ...(cache.capture || {}), ...patch };
+        write();
     },
 
     /** Save the VTuber page's settings, already checked by vtuber.js. */
