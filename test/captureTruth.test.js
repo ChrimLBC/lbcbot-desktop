@@ -253,4 +253,60 @@ test('hands: a misread knuckle never re-sides a lone hand, and a lone hand read 
     const both = make((k) => (k === 0 ? { l: 'r', r: 'l' } : { l: 'l' }));
     const nb = frames(T.handPass(both, cams, lines, pose, grid));
     assert.ok(nb[0] >= 55, `camera 0's two hands, exchanged, put back: ${nb[0]} of 60`);
+
+    // (CAP-5b, the review low: cameras 1 and 2 read the left hand as their right, and agree; camera 0's lone left hand is right. On the
+    // views alone the two outvote it: its left keys have no other view, its right keys cost the cap as read and nothing exchanged. With
+    // the pose's wrists there, the exchange would put its wrist nearer the pose's right wrist than its left in its own picture: it doesn't.)
+    const outvoted = make((k) => (k === 0 ? { l: 'l' } : { l: 'r' }));
+    assert.ok(frames(T.handPass(outvoted, cams, lines, pose, grid))[0] >= 55, 'with no pose wrists the views outvote camera 0');
+    const posed = T.newSeries(grid.n);
+    for (let g = 0; g < grid.n; g += 1) { const X = hand(g * grid.step)[0]; T.set3(posed, g, 15, X, 0.01); T.set3(posed, g, 16, C.add(X, [0.4, 0, 0]), 0.01); }
+    const kept = make((k) => (k === 0 ? { l: 'l' } : { l: 'r' }));
+    assert.equal(frames(T.handPass(kept, cams, lines, posed, grid))[0], 0, 'the pose\'s wrists keep camera 0\'s correct lone hand');
+    const fixed = make((k) => ({ l: k === 0 ? 'r' : 'l' }));
+    assert.ok(frames(T.handPass(fixed, cams, lines, posed, grid))[0] >= 55, 'and a lone hand truly on the wrong side is still put right');
+});
+
+test('CAP-5b: two views and a misread: the misread is off its own camera\'s path, so it alone is dropped and the other view kept', () => {
+    // (Hand-worked: two cameras, camera 1's left wrist at frame 60 moved 45 px right and 30 px up. Without the path both readings are a
+    // conflict (the CAP-5 test above); each camera's path through its neighbouring frames puts camera 0's reading on its path (≤ 15 px)
+    // and camera 1's 54 px off, so camera 1's is the misread and camera 0's stays: the joint keeps a reading at the crossing.)
+    const pair = tracksOf(CAMS.slice(0, 2)), J = T.NJ, i = 60, j = 15;
+    pair[1].pos[(i * J + j) * 2] += 45; pair[1].pos[(i * J + j) * 2 + 1] -= 30;
+    const grid = T.gridOf(pair, CAMS), lines = T.sessionLines(pair, CAMS, grid, T.POSE_JOINTS);
+    T.pathPass(pair, T.POSE_JOINTS);
+    assert.ok(pair[0].path[i * J + j] < 15, `camera 0 on its path: ${pair[0].path[i * J + j]}`);
+    near(pair[1].path[i * J + j], Math.hypot(45, 30), 3, 'camera 1 off its path by what was planted');
+    assert.deepEqual(T.catchPass(pair, CAMS, lines, T.POSE_JOINTS), { misread: 1, conflict: 0 });
+    assert.equal(pair[1].state[i * J + j], T.R.MISREAD);
+    assert.ok(pair[0].ok[i * J + j], 'camera 0\'s reading kept');
+    // (Each pair learns its own two-view line: the lines object carries one per ordered pair.)
+    assert.ok(T.pairLine(lines, 0, 1, 3) >= 15 && T.pairLine(lines, 1, 0, 3) >= 15);
+});
+
+test('CAP-5b: a swap planted where only one other camera sees the frame is found by the pair\'s own line and undone', () => {
+    // (Hand-worked: cameras 0 and 2 only (the left and right of the body, ±45° apart from the front's side), camera 2's frame 40 swapped:
+    // each left joint triangulated with camera 0's left misses by the shoulder's width (> 100 px), the swapped labelling by the noise.)
+    const cams = [CAMS[0], CAMS[2]], tracks = tracksOf(cams), J = T.NJ, i = 40, tr = tracks[1];
+    const truthL = tr.pos.slice((i * J + 11) * 2, (i * J + 11) * 2 + 2);
+    T.swapPose(tr, i); tr.swapped[i] = 0;
+    const grid = T.gridOf(tracks, cams), lines = T.sessionLines(tracks, cams, grid, T.POSE_JOINTS);
+    const found = T.swapPass(tracks, cams, lines);
+    assert.equal(found[1][i], 1, 'the swap found');
+    assert.equal(found.reduce((a, f) => a + f.reduce((s, x) => s + x, 0), 0), 1, 'and nothing else');
+    near(tr.pos[(i * J + 11) * 2], truthL[0], 1e-3, 'left shoulder u back');
+});
+
+test('CAP-5b: the truth refuses a calibration whose added camera no lens makes, or that was added without passing its fit', () => {
+    const { checkCalib } = require('../tools/capture-truth');
+    const cam = (k, f) => ({ k, w: W, h: H, f, cx: (W - 1) / 2, cy: (H - 1) / 2, k1: 0, k2: 0, R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 1], d: 0 });
+    const good = { id: 'c-good', cameras: [cam(0, 1300), cam(1, 1200), cam(2, 1250)] };
+    assert.doesNotThrow(() => checkCalib(good, [0, 1, 2]));
+    // (The add scene's stale calibration: camera 3 at a 17 px focal, 2·atan(959.5 / 17) = 178°, and no fit recorded.)
+    const stale = { id: 'c-stale', cameras: [...good.cameras, cam(3, 17)], added: { k: 3, sync: 235 } };
+    assert.throws(() => checkCalib(stale, [0, 1, 2, 3]), /camera 3's field of view comes out at 178\.0°.*camera 3 was added without passing/);
+    assert.doesNotThrow(() => checkCalib(stale, [0, 1, 2]), 'left out with --cams, the rest is truth');
+    const fitted = { ...stale, cameras: [...good.cameras, cam(3, 960)], added: { k: 3, fit: { p50: 3.2 } } };
+    assert.doesNotThrow(() => checkCalib(fitted, [0, 1, 2, 3]), 'a 90° camera added with a passed fit');
+    assert.throws(() => checkCalib({ ...fitted, added: { k: 3, fit: { p50: 10.7 } } }, [0, 1, 2, 3]), /median miss 10\.7 px/);
 });

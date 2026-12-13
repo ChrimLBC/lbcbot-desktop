@@ -896,7 +896,22 @@ function handPass(tracks, cams, lines, pose, grid, { ratio = 0.5 } = {}) {
                 const o = wx && (wx.side === 'l' ? 'r' : 'l');
                 if (!wx || !poseW[wx.side] || !poseW[o] || !(C.norm(C.sub(wx.X, poseW[wx.side])) < C.norm(C.sub(wx.X, poseW[o])))) continue;
             }
-            if (used >= 2 && c0 >= used && c1 < ratio * c0) found[c][i] = 1;
+            if (!(used >= 2 && c0 >= used && c1 < ratio * c0)) continue;
+            // (Where the pose has both wrists, an exchange must also put each wrist I read nearer the pose's wrist of its new side, in my
+            // own picture: the other views can be the exchanged ones (CAP-5 review low: another camera's exchanged hands flipped a correct
+            // lone hand), and the pose's sides don't depend on any camera's hand labels. With no pose wrists, the views decide.)
+            if (poseW.l && poseW.r) {
+                let agree = true;
+                for (const side of ['l', 'r']) {
+                    if (!tr.ok[i * tr.J + HAND0[side]]) continue;
+                    const me = viewOf(tracks, cams, c, i, HAND0[side]), to = side === 'l' ? 'r' : 'l';
+                    if (!C.projJ(cams[c], poseW[to], P)) { agree = false; break; }
+                    const dTo = Math.hypot(P.u - me.u, P.v - me.v);
+                    if (!C.projJ(cams[c], poseW[side], P) || !(dTo < Math.hypot(P.u - me.u, P.v - me.v))) { agree = false; break; }
+                }
+                if (!agree) continue;
+            }
+            found[c][i] = 1;
         }
     });
     tracks.forEach((tr, c) => { for (let i = 0; i < tr.n; i += 1) if (found[c][i]) flipHands(tr, i); });
