@@ -441,7 +441,7 @@ const swapRule = (e, { minJoints = 3, ratio = 0.5 } = {}) => e.used >= minJoints
 /* ---- The run decision (CAP-5c) -------------------------------------------------------------------------------------------------------- */
 
 /** The run decision's settings: the switch cost (lines²), the cost of an exchanged frame nothing tells about, the gap that frees a switch. */
-const RUN = Object.freeze({ S: 6, Sc: 3, idle: 1.5, gapMs: 200, spanMs: 150, rounds: 12, minJoints: 3, agree: true });
+const RUN = Object.freeze({ S: 6, idle: 1.5, gapMs: 200, spanMs: 150, rounds: 12, minJoints: 3, agree: true });
 
 /**
  * One camera's labelling over its frames (Viterbi over two states: as now, exchanged). D[i]: the frame's evidence for the exchange (its
@@ -481,18 +481,17 @@ function runsOf(path, D, at, { S = RUN.S, idle = RUN.idle, gapMs = RUN.gapMs } =
 
 /**
  * The run decision (CAP-5c, capture-plan §2.4 item 4): per camera, a two-state path over its frames (swapPath) on each frame's evidence,
- * so a swap that runs several frames is decided on all of them together and a weak frame inside it is carried. The paths only propose
- * (at the lower switch cost `Sc`); a run is made when it lowers every view's disagreement nearby (each frame's cost as labelled, in
- * lines², every camera within `spanMs` of it, tried and undone) by more than the full switch cost S for each switch it pays. That is the
- * labelling's agreement with all the views, so a swapped camera is told from the neighbours it makes look swapped (CAP-5c measured
- * nearly every false swap there, and a faster camera's victims outvoting a slower culprit frame by frame), and a one-frame flicker too
- * weak to pay for its two switches is not made. Best first, never two cameras' overlapping runs in one round; after each round the
- * frames near what changed are judged again, and the paths again, until nothing gains. `evidence(c, i)` → { D, cost, rule } (cost: the
- * frame's as labelled; rule: CAP-5's per-frame choice, for the log); `toggle(tr, i)` makes the exchange and undoes it. Returns each
- * camera's frames exchanged and the log: where the two disagree the run decision stands (its evidence includes the frame's neighbours
- * and the other views'), counted as `runOnly` (CAP-5's rule said no) and `ruleOnly` (CAP-5's rule said yes, too little to pay for a run).
- * `agree: false` decides each run on its own camera's evidence alone (the hands: a hand a camera lacks costs it the cap, so a sum over
- * the cameras counts one missing hand once per camera that lacks it and can blame a camera that read it right; CAP-5c's unit).
+ * so a swap that runs several frames is decided on all of them together and a weak frame inside it is carried, while a one-frame flicker
+ * too weak to pay for its two switches is not. Runs are made best first, never two cameras' overlapping runs in one round: a swapped
+ * camera makes its neighbours' evidence look swapped too (CAP-5c measured nearly every false swap there), and a faster camera's victim
+ * frames can outweigh a slower culprit's, so where runs of two cameras overlap (`agree`) each is tried and undone and the one that
+ * lowers every view's disagreement nearby the most is made, when it does so by more than S over the run its own evidence prefers (each
+ * frame's cost as labelled, in lines², every camera within `spanMs`; a cost that skips joints the others can't place, so only a clear
+ * margin overrules the evidence: CAP-5c review). After each round the frames near what changed are judged again, and the paths again,
+ * until nothing gains. `evidence(c, i)` → { D, cost, rule } (rule: CAP-5's per-frame choice, for the log); `toggle(tr, i)` makes the
+ * exchange and undoes it. Returns each camera's frames exchanged and the log: where the two disagree the run decision stands (its evidence
+ * includes the frame's neighbours), counted as `runOnly` (CAP-5's rule said no) and `ruleOnly` (CAP-5's rule said yes, too little to pay
+ * for a run); `picked`, the overlaps the agreement settled against the larger own gain; `settled`, false when the rounds ran out first.
  */
 function runPass(tracks, cams, evidence, toggle, opts = {}) {
     const o = { ...RUN, ...opts };
@@ -500,8 +499,12 @@ function runPass(tracks, cams, evidence, toggle, opts = {}) {
     const ex = tracks.map((tr, c) => Float64Array.from(tr.at, (t) => t - cams[c].d));
     const judge = (c, i) => { const e = evidence(c, i); D[c][i] = e.D; K[c][i] = e.cost || 0; return e; };
     tracks.forEach((tr, c) => { for (let i = 0; i < tr.n; i += 1) rule[c][i] = judge(c, i).rule ? 1 : 0; });
-    // (The frames a run's exchange can change: its own, and every other camera's near it.)
-    const near = (r) => tracks.map((tr, c) => (c === r.c ? [r.a, r.b + 1] : [lowerBound(ex[c], r.t0), lowerBound(ex[c], r.t1)]));
+    // (The frames a run's exchange can change: its own, and every other camera's near it: a sample between two of the run's camera's frames
+    // reaches 3.2 frames each way and its curve as far again where frames are missing, so at least 6.4 of them (CAP-5c review low).)
+    const near = (r) => {
+        const w = Math.max(o.spanMs, 6.4 * (tracks[r.c].dt || 0)), t0 = ex[r.c][r.a] - w, t1 = ex[r.c][r.b] + w;
+        return tracks.map((tr, c) => (c === r.c ? [r.a, r.b + 1] : [lowerBound(ex[c], t0), lowerBound(ex[c], t1)]));
+    };
     const total = (r) => {
         const span = near(r), tr = tracks[r.c];
         let drop = 0;
@@ -511,14 +514,27 @@ function runPass(tracks, cams, evidence, toggle, opts = {}) {
         for (let i = r.a; i <= r.b; i += 1) toggle(tr, i);
         return drop - r.sw * o.S;
     };
-    const runs = tracks.map(() => []), dirty = new Set(tracks.map((_, c) => c)), po = o.agree ? { ...o, S: o.Sc } : o;
-    let round = 0, applied = 0;
+    const runs = tracks.map(() => []), dirty = new Set(tracks.map((_, c) => c));
+    const meets = (q, r) => q.c !== r.c && q.t0 < r.t1 && r.t0 < q.t1;
+    let round = 0, applied = 0, picked = 0, settled = false;
     for (; round < o.rounds; round += 1) {
-        for (const c of dirty) runs[c] = runsOf(swapPath(D[c], ex[c], po), D[c], ex[c], po).filter((r) => r.gain > 0).map((r) => ({ ...r, c, t0: ex[c][r.a] - o.spanMs, t1: ex[c][r.b] + o.spanMs }));
+        for (const c of dirty) runs[c] = runsOf(swapPath(D[c], ex[c], o), D[c], ex[c], o).filter((r) => r.gain > 0).map((r) => ({ ...r, c, t0: ex[c][r.a] - o.spanMs, t1: ex[c][r.b] + o.spanMs }));
         dirty.clear();
-        const all = runs.flat().map((r) => ({ ...r, T: o.agree ? total(r) : r.gain })).filter((r) => r.T > 0).sort((x, y) => y.T - x.T), took = [];
-        for (const r of all) if (!took.some((q) => q.c !== r.c && q.t0 < r.t1 && r.t0 < q.t1)) took.push(r);
-        if (!took.length) break;
+        const all = runs.flat().sort((x, y) => y.gain - x.gain), took = [], out = new Set();
+        for (const r of all) {
+            if (out.has(r) || took.some((q) => meets(q, r))) continue;
+            const rivals = o.agree ? all.filter((q) => !out.has(q) && meets(q, r) && !took.some((p) => meets(p, q))) : [];
+            let best = r;
+            if (rivals.length) {
+                const Tr = total(r);
+                let Tb = Tr;
+                for (const q of rivals) { const Tq = total(q); if (Tq > Tb) { Tb = Tq; best = q; } }
+                if (best !== r && Tb - Tr > o.S) picked += 1; else best = r;
+                for (const q of rivals) out.add(q);
+            }
+            took.push(best);
+        }
+        if (!took.length) { settled = true; break; }
         for (const r of took) {
             const tr = tracks[r.c];
             for (let i = r.a; i <= r.b; i += 1) { toggle(tr, i); found[r.c][i] ^= 1; }
@@ -531,7 +547,7 @@ function runPass(tracks, cams, evidence, toggle, opts = {}) {
     }
     let runOnly = 0, ruleOnly = 0, frames = 0;
     found.forEach((f, c) => { for (let i = 0; i < f.length; i += 1) { frames += f[i]; if (f[i] && !rule[c][i]) runOnly += 1; if (!f[i] && rule[c][i]) ruleOnly += 1; } });
-    return { found, log: { runs: applied, frames, rounds: round, runOnly, ruleOnly } };
+    return { found, log: { runs: applied, frames, rounds: round, runOnly, ruleOnly, picked, settled } };
 }
 const lowerBound = (a, x) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } return lo; };
 

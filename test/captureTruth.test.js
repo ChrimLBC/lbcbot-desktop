@@ -330,16 +330,16 @@ test('CAP-5c: the path, hand-worked: a run pays its two switches, a weak frame i
     assert.deepEqual(r, [{ a: 2, b: 4, gain: 12, sw: 2 }]);
 });
 
-test('CAP-5c: the paths propose, every view\'s agreement decides: a one-frame flicker under the two switches is proposed and not made', () => {
+test('CAP-5c: the run decision on hand-set costs: a one-frame flicker under the two switches is not made, a frame over them is', () => {
     // (Hand-set costs, one camera: frame 10 fits exchanged by 11 lines² (under 2 × 6), frame 30 by 13; the rest fit as read by 4.)
     const n = 40, tr = { n, at: Float64Array.from({ length: n }, (_, i) => i * 33), s: new Uint8Array(n) };
     const a0 = new Float32Array(n), a1 = new Float32Array(n).fill(4);
     a0[10] = 11; a1[10] = 0; a0[30] = 13; a1[30] = 0;
-    const evidence = (c, i) => (tr.s[i] ? { D: a0[i] - a1[i], cost: a1[i], rule: false } : { D: a0[i] - a1[i], cost: a0[i], rule: a0[i] > 2 * a1[i] });
+    const evidence = (c, i) => (tr.s[i] ? { D: a1[i] - a0[i], cost: a1[i], rule: false } : { D: a0[i] - a1[i], cost: a0[i], rule: a0[i] > 2 * a1[i] });
     const { found, log } = T.runPass([tr], [{ d: 0 }], evidence, (t, i) => { t.s[i] ^= 1; });
     assert.deepEqual(ones(found[0]), [30]);
-    assert.deepEqual(ones(tr.s), [30], 'and the trial on frame 10 undone');
-    assert.deepEqual({ runs: log.runs, frames: log.frames, runOnly: log.runOnly, ruleOnly: log.ruleOnly }, { runs: 1, frames: 1, runOnly: 0, ruleOnly: 1 }, 'CAP-5\'s rule took frame 10: logged');
+    assert.deepEqual(ones(tr.s), [30]);
+    assert.deepEqual({ runs: log.runs, frames: log.frames, runOnly: log.runOnly, ruleOnly: log.ruleOnly, settled: log.settled }, { runs: 1, frames: 1, runOnly: 0, ruleOnly: 1, settled: true }, 'CAP-5\'s rule took frame 10: logged');
 });
 
 test('CAP-5c: a planted three-frame swap is found whole and undone, the 60 fps camera beside it is not blamed, and nothing else swaps', () => {

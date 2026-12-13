@@ -43,7 +43,7 @@ const safeId = (id) => { if (!/^[A-Za-z0-9._-]+$/.test(String(id || '')) || /^\.
 const memMb = () => Math.round(process.memoryUsage().rss / 1e6);
 const pcts = (l) => ({ n: l.length, p50: r(C.quantile(l, 0.5), 1e3), p95: r(C.quantile(l, 0.95), 1e3) });
 
-const DEFAULTS = Object.freeze({ minVis: 0.5, hz: 60, lines: { k: 3, minPx: 15 }, track: { accel: 25, maxGapMs: 150 }, swaps: true, window: { ms: 300000, marginMs: 3000 }, runs: { S: T.RUN.S, Sc: T.RUN.Sc, idle: T.RUN.idle } });
+const DEFAULTS = Object.freeze({ minVis: 0.5, hz: 60, lines: { k: 3, minPx: 15 }, track: { accel: 25, maxGapMs: 150 }, swaps: true, window: { ms: 300000, marginMs: 3000 }, runs: { ...T.RUN } });
 
 /** A camera's reader rows (the header dropped). */
 const rowsOf = (sessionDir, readId, k) => readLines(path.join(sessionDir, 'read', safeId(readId), `cam-${k}.jsonl.gz`)).filter((x) => x.n != null && Number.isFinite(x.at));
