@@ -8,8 +8,8 @@ const { app } = require('electron');
  * <h2>How it resolves a new version</h2>
  *
  * electron-builder writes a `latest.yml` next to the installer at build time — version, file name, size and
- * sha512 — and publishes it as a release asset. electron-updater fetches that file from the newest GitHub
- * release, compares its version to this app's, and downloads the installer only if it is higher. The checksum in
+ * sha512 — and the release workflow puts it on download.lbcbot.com (Cloudflare R2, see FEED_URL). electron-updater
+ * fetches that file, compares its version to this app's, and downloads the installer only if it is higher. The checksum in
  * `latest.yml` is verified before anything is run, which is the only integrity check an unsigned build gets.
  *
  * <p><b>`latest.yml` is not optional and is easy to leave behind.</b> Publishing only the `.exe` — which the
@@ -38,25 +38,28 @@ const { app } = require('electron');
  */
 
 /**
- * Where the updater reads `latest.yml` and the installer. `releases/latest/download/<asset>` is a plain redirect to the
- * newest release's file, and the installer's name carries no version (`LBCBot-Setup.exe`), so both always resolve.
+ * Where the updater reads `latest.yml`: the bucket `lbcbot-downloads` on Cloudflare R2, served at download.lbcbot.com
+ * (since v1.3.24, close-source CS-2; the source is private, so GitHub's release files are not reachable). The workflow
+ * (`tools/r2-feed.js`) puts each version's installer and blockmap under `win/<version>/`, which never change, and
+ * `win/latest.yml` (no-cache) last, naming `<version>/LBCBot-Setup.exe`, so the feed never points at a file that is
+ * not there yet. The newest five version folders are kept, which also keeps the old blockmap a differential download
+ * reads (electron-updater swaps the version in the file's URL to find it).
  *
- * <p>Not the `github` provider from package.json: that one first loads the HTML page `releases/latest` to learn the
- * newest tag, and that page 504'd for a whole afternoon (2026-11-27) while the release files downloaded fine — every
- * installed copy failed its update check over a page it does not need.
+ * <p>A generic feed, not the `github` provider: that one loads the HTML page `releases/latest` first, and that page
+ * 504'd for a whole afternoon (2026-11-27) while the release files downloaded fine.
  */
-const FEED_URL = 'https://github.com/ChrimLBC/lbcbot-desktop/releases/latest/download';
+const FEED_URL = 'https://download.lbcbot.com/win';
 
 /**
  * The one short line the pane shows for a failed check. The full error goes to the log; the pane only needs to say
- * it is not the user's fault and that trying later works. Anything that looks like the network or GitHub being down
- * says GitHub by name, since that is the only thing the user could check.
+ * it is not the user's fault and that trying later works. Anything that looks like the network or the download
+ * server being down names the server, since that is the only thing the user could check.
  */
 function friendlyUpdateError(error) {
     const text = String((error && (error.code || '') + ' ' + (error.message || '')) || error || '');
     const network = /\b(5\d\d|429)\b|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|socket hang up|net::ERR_|timed? ?out|Gateway/i;
     return network.test(text)
-        ? "Couldn't reach GitHub to check for updates. Try again in a few minutes."
+        ? "Couldn't reach download.lbcbot.com to check for updates. Try again in a few minutes."
         : "Couldn't check for updates. Try again later.";
 }
 

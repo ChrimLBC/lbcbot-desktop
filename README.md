@@ -228,6 +228,29 @@ file — version, filename, sha512 — is the only thing an installed copy reads
 The `.blockmap` lets the updater fetch just the changed chunks. Publishing only the `.exe` produces releases that
 are invisible to everyone who already has the app.
 
+**Where they go: Cloudflare R2, served at https://download.lbcbot.com** (since v1.3.24; the source is private).
+`tools/r2-feed.js` runs after the build, with the bucket's token from the repo's Actions secrets:
+
+| Key | What | Cache-Control |
+|---|---|---|
+| `win/<version>/LBCBot-Setup.exe` + `.blockmap` | that version, never replaced (a re-run of a tag is refused: tag a new version) | `public, max-age=31536000, immutable` |
+| `win/LBCBot-Setup.exe` | the website's download button | `no-cache` |
+| `win/latest.yml` | the feed (`FEED_URL` in `src/main/updater.js`), naming `<version>/LBCBot-Setup.exe` | `no-cache` |
+
+latest.yml goes up **last**, after the installer it names is checked as served (sha512 and size), so the feed never
+points at a missing file. Then a prune keeps the newest five version folders by semver (never the newest). Until
+CS-4 of the close-source plan the tag also publishes a GitHub release, for copies older than 1.3.24.
+
+**A dry run:** Actions → Release (Windows) → Run workflow on a branch, version `x.y.z` (above 1.3.12), `r2_test` on. It
+publishes under `test/<run>/win/`, checks it as served, prunes fake versions, installs the served installer silently
+and starts it, then deletes `test/<run>/`.
+
+**What ships:** `tools/pack-minify.js` (electron-builder's `beforePack`) writes every `src/` file to `.pack/src/`, each
+`.js` minified by esbuild with no comments, and that is what's packed; no source maps, nothing from `tools/` or
+`test/`. The fuses: RunAsNode, `NODE_OPTIONS` and the inspect flags off; embedded asar integrity and only-load-from-asar
+on. `node tools/pack-verify.js dist/win-unpacked` checks both, and the workflow runs it on every build. To run a
+hidden check on the packed code: `npx electron-builder --mac --dir`, then `VTUBER_APP=dist/mac-arm64/LBCBot.app/Contents/Resources/app.asar`.
+
 An installed app checks on launch and every six hours, downloads in the background, and then **waits**: the
 Settings pane offers a Restart button and the update otherwise applies on the next normal quit. Nothing restarts
 itself — this app is open while someone is live.

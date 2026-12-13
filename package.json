@@ -25,20 +25,30 @@
   },
   "devDependencies": {
     "electron": "^45.1.0",
-    "electron-builder": "^26.18.0"
+    "electron-builder": "^26.18.0",
+    "esbuild": "0.28.2"
   },
   "build": {
     "appId": "com.lbcbot.desktop",
     "productName": "LBCBot",
+    "beforePack": "tools/pack-minify.js",
     "electronFuses": {
       "runAsNode": false,
       "enableNodeOptionsEnvironmentVariable": false,
-      "enableNodeCliInspectArguments": false
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
     },
     "files": [
-      "src/**/*",
       "package.json",
-      "!node_modules/@mediapipe/tasks-vision/**/*.map",
+      {
+        "from": ".pack/src",
+        "to": "src",
+        "filter": [
+          "**/*"
+        ]
+      },
+      "!**/*.map",
       "!node_modules/@mediapipe/tasks-vision/vision_bundle.{cjs,js}",
       "!node_modules/@mediapipe/tasks-vision/wasm/vision_wasm_module_internal.*"
     ],

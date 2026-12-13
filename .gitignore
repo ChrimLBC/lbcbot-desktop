@@ -6,3 +6,6 @@ out/
 
 # Playwright MCP scratch output (snapshots, console logs) — may contain session data
 .playwright-mcp/
+
+# The minified copy of src/ that electron-builder packs (tools/pack-minify.js, its beforePack hook)
+.pack/
