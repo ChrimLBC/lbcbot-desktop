@@ -25,7 +25,8 @@ const C = require('./captureCalib');
 const S = require('./captureScene');
 
 /** The truth's own version: a change to how it's made or written is a new number, so a new id and a new folder. */
-const TRUTH_V = 3; // (2: the hand pass scores both labellings on the same points, CAP-5 review; 3: pair lines, the path settles conflicts, CAP-5b)
+const TRUTH_V = 4; // (2: the hand pass scores both labellings on the same points, CAP-5 review; 3: pair lines, the path settles conflicts, CAP-5b;
+// 4: swaps and hand sides decided over runs of frames, CAP-5c)
 
 /* ---- The joint registry: Pose's 33 (legs included), then the left hand's 21, then the right's (plan §2.9) ---------------------------- */
 
@@ -270,7 +271,8 @@ function sessionLines(tracks, cams, grid, joints, { k = 3, minPx = 15, every = 3
             if (vs.length < 2) continue;
             const g = groupOf(j), q2 = pointOf(vs.slice(0, 2));
             if (q2) { agree[vs[0].c][g].push(q2.err[0]); agree[vs[1].c][g].push(q2.err[1]); pairL[vs[0].c][vs[1].c][g].push(q2.err[0]); pairL[vs[1].c][vs[0].c][g].push(q2.err[1]); }
-            if (vs.length > 2 && (nth += 1) % pairEvery === 0) {
+            // (Every pair's own line only when asked (--two-view): CAP-5b review low, ~40% of this pass's time for lines then dropped.)
+            if (pairs && vs.length > 2 && (nth += 1) % pairEvery === 0) {
                 for (let a = 0; a < vs.length; a += 1) {
                     for (let b = a + 1; b < vs.length; b += 1) {
                         if (a === 0 && b === 1) continue;
@@ -387,54 +389,180 @@ function biasPass(tracks, cams, grid, joints, { every = 2, maxPx = 60, rounds = 
 /* ---- The left-right swap test --------------------------------------------------------------------------------------------------------- */
 
 /**
- * Per camera frame: its side joints as read, and swapped, against the other views. With ≥ 2 other views that agree on a joint, the
- * frame's reading of it and of its partner are each measured against their point; with one, each labelling is solved with it as two
- * views. The swap wins when it more than halves a cost that is over the line (a mean of at least 1 in lines², each joint's capped at 16);
- * with only one other view either could be the swapped one, so the frame is swapped only when the swap leaves the body's left on its
- * left. Swaps found are undone in the track. Returns each camera's frames swapped (1).
+ * Camera c's frame i under both labellings (the swap test's evidence): its side joints as read, and swapped, against the other views. With
+ * ≥ 2 other views that agree on a joint, the frame's reading of it and of its partner are each measured against their point; with one,
+ * each labelling is solved with it as two views. Returns c0 (as read) and c1 (swapped), each joint's cost in lines² capped at 16, the
+ * joints used, how many had ≥ 2 other views (multi), and `hand`: with fewer than two such joints either view could be the swapped one, so
+ * whether the swapped labelling leaves the body's left on its left (null: not asked, or nothing to tell by).
  */
-function swapPass(tracks, cams, lines, { minJoints = 3, ratio = 0.5 } = {}) {
-    const P = C.newProj(false), smp = newSample(), up = upOf(cams);
-    const found = tracks.map((tr) => new Uint8Array(tr.n));
-    tracks.forEach((tr, c) => {
-        for (let i = 0; i < tr.n; i += 1) {
-            const tau = tr.at[i] - cams[c].d;
-            let c0 = 0, c1 = 0, used = 0, multi = 0;
-            const two = {};
-            for (const x of SIDE) {
-                const px = PARTNER[x];
-                if (!tr.ok[i * tr.J + x] || !tr.ok[i * tr.J + px]) continue;
-                const g = groupOf(x), L = lines.loo[c][g], others = viewsAt(tracks, cams, x, tau, c, smp);
-                const asRead = viewOf(tracks, cams, c, i, x), swapped = viewOf(tracks, cams, c, i, px);
-                if (others.length >= 2) {
-                    const q = pointOf(others);
-                    if (!q || past(q, others, lines, g) > 1 || !C.projJ(cams[c], q.X, P)) continue;
-                    c0 += Math.min(((P.u - asRead.u) ** 2 + (P.v - asRead.v) ** 2) / (L * L), 16);
-                    c1 += Math.min(((P.u - swapped.u) ** 2 + (P.v - swapped.v) ** 2) / (L * L), 16);
-                    used += 1; multi += 1;
-                } else if (others.length === 1) {
-                    const qa = pointOf([asRead, others[0]]), qb = pointOf([swapped, others[0]]);
-                    if (!qa || !qb) continue;
-                    const A0 = pairLine(lines, c, others[0].c, g), A1 = pairLine(lines, others[0].c, c, g);
-                    c0 += Math.min((qa.err[0] / A0) ** 2 + (qa.err[1] / A1) ** 2, 16);
-                    c1 += Math.min((qb.err[0] / A0) ** 2 + (qb.err[1] / A1) ** 2, 16);
-                    two[x] = qb.X;
-                    used += 1;
-                }
-            }
-            if (used < minJoints || c0 < used || !(c1 < ratio * c0)) continue;
-            if (multi < 2) {
-                // (One other view: the swap is this frame's only if it leaves the body's left on its left.)
-                if (!two[11] || !two[12] || !tr.ok[i * tr.J]) continue;
-                const nose = viewsAt(tracks, cams, 0, tau, c, smp);
-                if (nose.length !== 1) continue;
-                const qn = pointOf([viewOf(tracks, cams, c, i, 0), nose[0]]);
-                if (!qn || !handed(two[11], two[12], qn.X, up)) continue;
-            }
-            found[c][i] = 1;
+function swapCost(tracks, cams, lines, c, i, ctx) {
+    const { P, smp, up } = ctx, tr = tracks[c], tau = tr.at[i] - cams[c].d;
+    let c0 = 0, c1 = 0, used = 0, multi = 0;
+    const two = {};
+    for (const x of SIDE) {
+        const px = PARTNER[x];
+        if (!tr.ok[i * tr.J + x] || !tr.ok[i * tr.J + px]) continue;
+        const g = groupOf(x), L = lines.loo[c][g], others = viewsAt(tracks, cams, x, tau, c, smp);
+        const asRead = viewOf(tracks, cams, c, i, x), swapped = viewOf(tracks, cams, c, i, px);
+        if (others.length >= 2) {
+            const q = pointOf(others);
+            if (!q || past(q, others, lines, g) > 1 || !C.projJ(cams[c], q.X, P)) continue;
+            c0 += Math.min(((P.u - asRead.u) ** 2 + (P.v - asRead.v) ** 2) / (L * L), 16);
+            c1 += Math.min(((P.u - swapped.u) ** 2 + (P.v - swapped.v) ** 2) / (L * L), 16);
+            used += 1; multi += 1;
+        } else if (others.length === 1) {
+            const qa = pointOf([asRead, others[0]]), qb = pointOf([swapped, others[0]]);
+            if (!qa || !qb) continue;
+            const A0 = pairLine(lines, c, others[0].c, g), A1 = pairLine(lines, others[0].c, c, g);
+            c0 += Math.min((qa.err[0] / A0) ** 2 + (qa.err[1] / A1) ** 2, 16);
+            c1 += Math.min((qb.err[0] / A0) ** 2 + (qb.err[1] / A1) ** 2, 16);
+            two[x] = qb.X;
+            used += 1;
         }
-    });
-    tracks.forEach((tr, c) => { for (let i = 0; i < tr.n; i += 1) if (found[c][i]) swapPose(tr, i); });
+    }
+    let hand = null;
+    // (Asked only where it matters: one other view, and the swap the better fit.)
+    if (used && multi < 2 && c1 < c0 && two[11] && two[12] && tr.ok[i * tr.J]) {
+        const nose = viewsAt(tracks, cams, 0, tau, c, smp);
+        if (nose.length === 1) {
+            const qn = pointOf([viewOf(tracks, cams, c, i, 0), nose[0]]);
+            if (qn) hand = handed(two[11], two[12], qn.X, up);
+        }
+    }
+    return { c0, c1, used, multi, hand };
+}
+const swapCtx = (cams) => ({ P: C.newProj(false), smp: newSample(), up: upOf(cams) });
+/**
+ * CAP-5's rule, per frame: the swap wins when it more than halves a cost that is over the line (a mean of at least 1 in lines²); with only
+ * one other view, only when the swap leaves the body's left on its left.
+ */
+const swapRule = (e, { minJoints = 3, ratio = 0.5 } = {}) => e.used >= minJoints && e.c0 >= e.used && e.c1 < ratio * e.c0 && (e.multi >= 2 || e.hand === true);
+
+/* ---- The run decision (CAP-5c) -------------------------------------------------------------------------------------------------------- */
+
+/** The run decision's settings: the switch cost (lines²), the cost of an exchanged frame nothing tells about, the gap that frees a switch. */
+const RUN = Object.freeze({ S: 6, Sc: 3, idle: 1.5, gapMs: 200, spanMs: 150, rounds: 12, minJoints: 3, agree: true });
+
+/**
+ * One camera's labelling over its frames (Viterbi over two states: as now, exchanged). D[i]: the frame's evidence for the exchange (its
+ * cost as now less its cost exchanged, in lines²: positive, the exchange fits the other views better), NaN where nothing tells (an
+ * exchange there costs `idle`, so a run ends at its last evidence). A change of state costs S, free across a gap of `gapMs` and at the
+ * ends (the frames before a window's first are another window's). Returns the states (1: exchanged).
+ */
+function swapPath(D, at, { S = RUN.S, idle = RUN.idle, gapMs = RUN.gapMs } = {}) {
+    const n = D.length, b0 = new Uint8Array(n), b1 = new Uint8Array(n), out = new Uint8Array(n);
+    let k0 = 0, k1 = 0;
+    for (let i = 0; i < n; i += 1) {
+        const sw = i > 0 && at[i] - at[i - 1] <= gapMs ? S : 0, e1 = Number.isNaN(D[i]) ? idle : -D[i];
+        const s0 = k1 + sw < k0, s1 = k0 + sw < k1;
+        const n0 = s0 ? k1 + sw : k0, n1 = (s1 ? k0 + sw : k1) + e1;
+        b0[i] = s0 ? 1 : 0; b1[i] = s1 ? 0 : 1;
+        k0 = n0; k1 = n1;
+    }
+    let st = k1 < k0 ? 1 : 0;
+    for (let i = n - 1; i >= 0; i -= 1) { out[i] = st; st = st ? b1[i] : b0[i]; }
+    return out;
+}
+/** The runs of exchanged frames in a path: [a, b] inclusive, each with its gain (its evidence less the switches it pays) and `sw` them. */
+function runsOf(path, D, at, { S = RUN.S, idle = RUN.idle, gapMs = RUN.gapMs } = {}) {
+    const out = [], n = path.length;
+    for (let i = 0; i < n; i += 1) {
+        if (!path[i]) continue;
+        let b = i, g = 0, sw = 0;
+        while (b + 1 < n && path[b + 1]) b += 1;
+        for (let x = i; x <= b; x += 1) g += Number.isNaN(D[x]) ? -idle : D[x];
+        if (i > 0 && at[i] - at[i - 1] <= gapMs) sw += 1;
+        if (b + 1 < n && at[b + 1] - at[b] <= gapMs) sw += 1;
+        out.push({ a: i, b, gain: g - sw * S, sw });
+        i = b;
+    }
+    return out;
+}
+
+/**
+ * The run decision (CAP-5c, capture-plan §2.4 item 4): per camera, a two-state path over its frames (swapPath) on each frame's evidence,
+ * so a swap that runs several frames is decided on all of them together and a weak frame inside it is carried. The paths only propose
+ * (at the lower switch cost `Sc`); a run is made when it lowers every view's disagreement nearby (each frame's cost as labelled, in
+ * lines², every camera within `spanMs` of it, tried and undone) by more than the full switch cost S for each switch it pays. That is the
+ * labelling's agreement with all the views, so a swapped camera is told from the neighbours it makes look swapped (CAP-5c measured
+ * nearly every false swap there, and a faster camera's victims outvoting a slower culprit frame by frame), and a one-frame flicker too
+ * weak to pay for its two switches is not made. Best first, never two cameras' overlapping runs in one round; after each round the
+ * frames near what changed are judged again, and the paths again, until nothing gains. `evidence(c, i)` → { D, cost, rule } (cost: the
+ * frame's as labelled; rule: CAP-5's per-frame choice, for the log); `toggle(tr, i)` makes the exchange and undoes it. Returns each
+ * camera's frames exchanged and the log: where the two disagree the run decision stands (its evidence includes the frame's neighbours
+ * and the other views'), counted as `runOnly` (CAP-5's rule said no) and `ruleOnly` (CAP-5's rule said yes, too little to pay for a run).
+ * `agree: false` decides each run on its own camera's evidence alone (the hands: a hand a camera lacks costs it the cap, so a sum over
+ * the cameras counts one missing hand once per camera that lacks it and can blame a camera that read it right; CAP-5c's unit).
+ */
+function runPass(tracks, cams, evidence, toggle, opts = {}) {
+    const o = { ...RUN, ...opts };
+    const D = tracks.map((tr) => new Float32Array(tr.n)), K = tracks.map((tr) => new Float32Array(tr.n)), rule = tracks.map((tr) => new Uint8Array(tr.n)), found = tracks.map((tr) => new Uint8Array(tr.n));
+    const ex = tracks.map((tr, c) => Float64Array.from(tr.at, (t) => t - cams[c].d));
+    const judge = (c, i) => { const e = evidence(c, i); D[c][i] = e.D; K[c][i] = e.cost || 0; return e; };
+    tracks.forEach((tr, c) => { for (let i = 0; i < tr.n; i += 1) rule[c][i] = judge(c, i).rule ? 1 : 0; });
+    // (The frames a run's exchange can change: its own, and every other camera's near it.)
+    const near = (r) => tracks.map((tr, c) => (c === r.c ? [r.a, r.b + 1] : [lowerBound(ex[c], r.t0), lowerBound(ex[c], r.t1)]));
+    const total = (r) => {
+        const span = near(r), tr = tracks[r.c];
+        let drop = 0;
+        span.forEach(([lo, hi], c) => { for (let i = lo; i < hi; i += 1) drop += K[c][i]; });
+        for (let i = r.a; i <= r.b; i += 1) toggle(tr, i);
+        span.forEach(([lo, hi], c) => { for (let i = lo; i < hi; i += 1) drop -= evidence(c, i).cost || 0; });
+        for (let i = r.a; i <= r.b; i += 1) toggle(tr, i);
+        return drop - r.sw * o.S;
+    };
+    const runs = tracks.map(() => []), dirty = new Set(tracks.map((_, c) => c)), po = o.agree ? { ...o, S: o.Sc } : o;
+    let round = 0, applied = 0;
+    for (; round < o.rounds; round += 1) {
+        for (const c of dirty) runs[c] = runsOf(swapPath(D[c], ex[c], po), D[c], ex[c], po).filter((r) => r.gain > 0).map((r) => ({ ...r, c, t0: ex[c][r.a] - o.spanMs, t1: ex[c][r.b] + o.spanMs }));
+        dirty.clear();
+        const all = runs.flat().map((r) => ({ ...r, T: o.agree ? total(r) : r.gain })).filter((r) => r.T > 0).sort((x, y) => y.T - x.T), took = [];
+        for (const r of all) if (!took.some((q) => q.c !== r.c && q.t0 < r.t1 && r.t0 < q.t1)) took.push(r);
+        if (!took.length) break;
+        for (const r of took) {
+            const tr = tracks[r.c];
+            for (let i = r.a; i <= r.b; i += 1) { toggle(tr, i); found[r.c][i] ^= 1; }
+            applied += 1;
+        }
+        // (Judged again: the exchanged frames themselves, and every other camera's frames near them.)
+        for (const r of took) near(r).forEach(([lo, hi], c) => { for (let i = lo; i < hi; i += 1) judge(c, i); if (hi > lo) dirty.add(c); });
+        // (A run's own camera is proposed again whole: its path sees the exchanged frames as they now are.)
+        for (const r of took) dirty.add(r.c);
+    }
+    let runOnly = 0, ruleOnly = 0, frames = 0;
+    found.forEach((f, c) => { for (let i = 0; i < f.length; i += 1) { frames += f[i]; if (f[i] && !rule[c][i]) runOnly += 1; if (!f[i] && rule[c][i]) ruleOnly += 1; } });
+    return { found, log: { runs: applied, frames, rounds: round, runOnly, ruleOnly } };
+}
+const lowerBound = (a, x) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } return lo; };
+
+/**
+ * The left-right swap test: by default the run decision on swapCost's evidence (CAP-5c); `rule: true` CAP-5's rule alone, per frame. With
+ * one other view a frame's evidence for its own swap counts only when the swap leaves the body's left on its left; with fewer than
+ * `minJoints` side joints it can carry a run, never start one alone (capped at the switch cost). Swaps found are undone in the track.
+ * Returns each camera's frames swapped (1), and `.log` the run decision's.
+ */
+function swapPass(tracks, cams, lines, opts = {}) {
+    const ctx = swapCtx(cams), o = { ...RUN, ...opts };
+    if (opts.rule) {
+        const found = tracks.map((tr, c) => {
+            const out = new Uint8Array(tr.n);
+            for (let i = 0; i < tr.n; i += 1) if (swapRule(swapCost(tracks, cams, lines, c, i, ctx), opts)) out[i] = 1;
+            return out;
+        });
+        tracks.forEach((tr, c) => { for (let i = 0; i < tr.n; i += 1) if (found[c][i]) swapPose(tr, i); });
+        found.log = null;
+        return found;
+    }
+    const evidence = (c, i) => {
+        const e = swapCost(tracks, cams, lines, c, i, ctx);
+        if (!e.used) return { D: NaN, cost: 0, rule: false };
+        let D = e.c0 - e.c1;
+        if (D > 0 && e.multi < 2 && e.hand !== true) D = 0;
+        if (e.used < o.minJoints) D = Math.max(-o.S, Math.min(o.S, D));
+        return { D, cost: e.c0, rule: swapRule(e, opts) };
+    };
+    const { found, log } = runPass(tracks, cams, evidence, swapPose, o);
+    found.log = log;
     return found;
 }
 
@@ -857,67 +985,89 @@ function sideHands(tracks, cams, pose, grid) {
 const HAND_KEYS = Object.freeze([0, 5, 9, 13, 17]);
 
 /**
- * The hands' sides tested by their 3D agreement: each camera frame's hands as sided, and with the sides exchanged, against the other views
- * (as the swap test does), with a pull toward the pose's 3D wrist (5 cm a line) where only one other view sees the hand. Exchanged when
- * that more than halves a cost over the line. Returns each camera's frames re-sided.
+ * Camera c's frame i's hands as sided, and with the sides exchanged, against the other views (as the swap test does), with a pull toward
+ * the pose's 3D wrist (5 cm a line) where only one other view sees the hand: c0 (as sided) and c1 (exchanged) in lines², the key points
+ * used, how many had ≥ 2 other views, and `ok`: whether an exchange may be this camera's (asked only where it fits better). With no
+ * other view of two, the pose's wrists decide whose; where the pose has both wrists, an exchange must put each wrist I read nearer the
+ * pose's wrist of its new side, in my own picture (CAP-5 review low: another camera's exchanged hands flipped a correct lone hand).
  */
-function handPass(tracks, cams, lines, pose, grid, { ratio = 0.5 } = {}) {
-    const P = C.newProj(false), smp = newSample();
-    const found = tracks.map((tr) => new Uint8Array(tr.n));
-    tracks.forEach((tr, c) => {
-        for (let i = 0; i < tr.n; i += 1) {
-            const hasL = tr.ok[i * tr.J + HAND0.l], hasR = tr.ok[i * tr.J + HAND0.r];
-            if (!hasL && !hasR) continue;
-            const tau = tr.at[i] - cams[c].d;
-            const poseW = { l: trackAt(pose, grid, 15, tau), r: trackAt(pose, grid, 16, tau) };
-            // (Each key point under both labellings together, as the swap test does. CAP-5 review: one misread knuckle flipped a lone hand
-            // in every camera when the exchange cost nothing; two cameras disagreeing on a hand's side flipped both.)
-            // (Per side the other views see: my hand of that side against it (as sided) and my other hand (exchanged); a hand I lack costs the cap.)
-            let c0 = 0, c1 = 0, used = 0, multi = 0, wx = null;
-            for (const side of ['l', 'r']) {
-                const other = side === 'l' ? 'r' : 'l';
-                for (const p of HAND_KEYS) {
-                    const hasA = tr.ok[i * tr.J + HAND0[side] + p], hasB = tr.ok[i * tr.J + HAND0[other] + p];
-                    if (!hasA && !hasB) continue;
-                    const others = viewsAt(tracks, cams, HAND0[side] + p, tau, c, smp);
-                    if (!others.length) continue;
-                    const cost = (has, j) => {
-                        if (!has) return 16;
-                        const me = viewOf(tracks, cams, c, i, j);
-                        if (others.length >= 2) { const q = pointOf(others); if (!q || past(q, others, lines, 5) > 1 || !C.projJ(cams[c], q.X, P)) return undefined; return Math.min(((P.u - me.u) ** 2 + (P.v - me.v) ** 2) / lines.loo[c][5] ** 2, 16); }
-                        const q = pointOf([me, others[0]]); if (!q) return undefined;
-                        if (p === 0 && j === HAND0[other] + p) wx = { X: q.X, side };
-                        return Math.min((q.err[0] / pairLine(lines, c, others[0].c, 5)) ** 2 + (q.err[1] / pairLine(lines, others[0].c, c, 5)) ** 2, 16);
-                    };
-                    const a = cost(hasA, HAND0[side] + p), b2 = cost(hasB, HAND0[other] + p);
-                    if (a === undefined || b2 === undefined) continue;
-                    c0 += a; c1 += b2; used += 1; if (others.length >= 2) multi += 1;
-                }
-            }
-            if (used >= 2 && c0 >= used && c1 < ratio * c0 && multi < 1) {
-                // (Only one other view: either could be the mis-sided one; the pose wrists decide, or nothing is changed.)
-                const o = wx && (wx.side === 'l' ? 'r' : 'l');
-                if (!wx || !poseW[wx.side] || !poseW[o] || !(C.norm(C.sub(wx.X, poseW[wx.side])) < C.norm(C.sub(wx.X, poseW[o])))) continue;
-            }
-            if (!(used >= 2 && c0 >= used && c1 < ratio * c0)) continue;
-            // (Where the pose has both wrists, an exchange must also put each wrist I read nearer the pose's wrist of its new side, in my
-            // own picture: the other views can be the exchanged ones (CAP-5 review low: another camera's exchanged hands flipped a correct
-            // lone hand), and the pose's sides don't depend on any camera's hand labels. With no pose wrists, the views decide.)
-            if (poseW.l && poseW.r) {
-                let agree = true;
-                for (const side of ['l', 'r']) {
-                    if (!tr.ok[i * tr.J + HAND0[side]]) continue;
-                    const me = viewOf(tracks, cams, c, i, HAND0[side]), to = side === 'l' ? 'r' : 'l';
-                    if (!C.projJ(cams[c], poseW[to], P)) { agree = false; break; }
-                    const dTo = Math.hypot(P.u - me.u, P.v - me.v);
-                    if (!C.projJ(cams[c], poseW[side], P) || !(dTo < Math.hypot(P.u - me.u, P.v - me.v))) { agree = false; break; }
-                }
-                if (!agree) continue;
-            }
-            found[c][i] = 1;
+function handCost(tracks, cams, lines, pose, grid, c, i, ctx) {
+    const { P, smp } = ctx, tr = tracks[c];
+    const hasL = tr.ok[i * tr.J + HAND0.l], hasR = tr.ok[i * tr.J + HAND0.r];
+    if (!hasL && !hasR) return { c0: 0, c1: 0, used: 0, multi: 0, ok: false };
+    const tau = tr.at[i] - cams[c].d;
+    // (Each key point under both labellings together, as the swap test does. CAP-5 review: one misread knuckle flipped a lone hand
+    // in every camera when the exchange cost nothing; two cameras disagreeing on a hand's side flipped both.)
+    // (Per side the other views see: my hand of that side against it (as sided) and my other hand (exchanged); a hand I lack costs the cap.)
+    let c0 = 0, c1 = 0, used = 0, multi = 0, wx = null;
+    for (const side of ['l', 'r']) {
+        const other = side === 'l' ? 'r' : 'l';
+        for (const p of HAND_KEYS) {
+            const hasA = tr.ok[i * tr.J + HAND0[side] + p], hasB = tr.ok[i * tr.J + HAND0[other] + p];
+            if (!hasA && !hasB) continue;
+            const others = viewsAt(tracks, cams, HAND0[side] + p, tau, c, smp);
+            if (!others.length) continue;
+            const cost = (has, j) => {
+                if (!has) return 16;
+                const me = viewOf(tracks, cams, c, i, j);
+                if (others.length >= 2) { const q = pointOf(others); if (!q || past(q, others, lines, 5) > 1 || !C.projJ(cams[c], q.X, P)) return undefined; return Math.min(((P.u - me.u) ** 2 + (P.v - me.v) ** 2) / lines.loo[c][5] ** 2, 16); }
+                const q = pointOf([me, others[0]]); if (!q) return undefined;
+                if (p === 0 && j === HAND0[other] + p) wx = { X: q.X, side };
+                return Math.min((q.err[0] / pairLine(lines, c, others[0].c, 5)) ** 2 + (q.err[1] / pairLine(lines, others[0].c, c, 5)) ** 2, 16);
+            };
+            const a = cost(hasA, HAND0[side] + p), b2 = cost(hasB, HAND0[other] + p);
+            if (a === undefined || b2 === undefined) continue;
+            c0 += a; c1 += b2; used += 1; if (others.length >= 2) multi += 1;
         }
-    });
-    tracks.forEach((tr, c) => { for (let i = 0; i < tr.n; i += 1) if (found[c][i]) flipHands(tr, i); });
+    }
+    if (!(used && c1 < c0)) return { c0, c1, used, multi, ok: false };
+    const poseW = { l: trackAt(pose, grid, 15, tau), r: trackAt(pose, grid, 16, tau) };
+    if (multi < 1) {
+        // (Only one other view: either could be the mis-sided one; the pose wrists decide, or nothing is changed.)
+        const o = wx && (wx.side === 'l' ? 'r' : 'l');
+        if (!wx || !poseW[wx.side] || !poseW[o] || !(C.norm(C.sub(wx.X, poseW[wx.side])) < C.norm(C.sub(wx.X, poseW[o])))) return { c0, c1, used, multi, ok: false };
+    }
+    if (poseW.l && poseW.r) {
+        for (const side of ['l', 'r']) {
+            if (!tr.ok[i * tr.J + HAND0[side]]) continue;
+            const me = viewOf(tracks, cams, c, i, HAND0[side]), to = side === 'l' ? 'r' : 'l';
+            if (!C.projJ(cams[c], poseW[to], P)) return { c0, c1, used, multi, ok: false };
+            const dTo = Math.hypot(P.u - me.u, P.v - me.v);
+            if (!C.projJ(cams[c], poseW[side], P) || !(dTo < Math.hypot(P.u - me.u, P.v - me.v))) return { c0, c1, used, multi, ok: false };
+        }
+    }
+    return { c0, c1, used, multi, ok: true };
+}
+/** CAP-5's hand rule, per frame: the exchange more than halves a cost over the line, and may be this camera's. */
+const handRule = (e, { ratio = 0.5 } = {}) => e.used >= 2 && e.c0 >= e.used && e.c1 < ratio * e.c0 && e.ok;
+
+/**
+ * The hands' sides tested by their 3D agreement (handCost): by default the run decision (CAP-5c, as the swap test: an exchange that
+ * can't be this camera's counts as nothing told; fewer than two key points carry a run, never start one); `rule: true` CAP-5's rule alone.
+ * Returns each camera's frames re-sided, and `.log` the run decision's.
+ */
+function handPass(tracks, cams, lines, pose, grid, opts = {}) {
+    const ctx = { P: C.newProj(false), smp: newSample() }, o = { ...RUN, ...opts };
+    if (opts.rule) {
+        const found = tracks.map((tr, c) => {
+            const out = new Uint8Array(tr.n);
+            for (let i = 0; i < tr.n; i += 1) if (handRule(handCost(tracks, cams, lines, pose, grid, c, i, ctx), opts)) out[i] = 1;
+            return out;
+        });
+        tracks.forEach((tr, c) => { for (let i = 0; i < tr.n; i += 1) if (found[c][i]) flipHands(tr, i); });
+        found.log = null;
+        return found;
+    }
+    const evidence = (c, i) => {
+        const e = handCost(tracks, cams, lines, pose, grid, c, i, ctx);
+        if (!e.used) return { D: NaN, cost: 0, rule: false };
+        let D = e.c0 - e.c1;
+        if (D > 0 && !e.ok) D = 0;
+        if (e.used < 2) D = Math.max(-o.S, Math.min(o.S, D));
+        return { D, cost: e.c0, rule: handRule(e, opts) };
+    };
+    const { found, log } = runPass(tracks, cams, evidence, flipHands, { ...o, agree: false });
+    found.log = log;
     return found;
 }
 
@@ -1061,7 +1211,8 @@ function buildTruth(tracks, cams, opts = {}) {
     // then judges every reading by continuity; the lines are measured again on the readings it kept, the session's clean median.)
     const lines0 = sessionLines(tracks, cams, grid, POSE_JOINTS, opts.lines);
     lap('lines');
-    const swaps = opts.swaps === false ? tracks.map((tr) => new Uint8Array(tr.n)) : swapPass(tracks, cams, lines0);
+    const runOpts = { ...(opts.runs || {}), rule: opts.swapRule === true };
+    const swaps = opts.swaps === false ? tracks.map((tr) => new Uint8Array(tr.n)) : swapPass(tracks, cams, lines0, runOpts);
     lap('swaps');
     if (twoView) pathPass(tracks, POSE_JOINTS, opts.lines);
     const caught = { pose: catchPass(tracks, cams, lines0, POSE_JOINTS) };
@@ -1085,7 +1236,7 @@ function buildTruth(tracks, cams, opts = {}) {
     if (opts.debias !== false) biasPass(tracks, cams, grid, HAND_JOINTS);
     const handLines0 = sessionLines(tracks, cams, grid, HAND_JOINTS, opts.lines);
     const lines0h = withHands(lines1, handLines0);
-    const flips = opts.swaps === false ? tracks.map((tr) => new Uint8Array(tr.n)) : handPass(tracks, cams, lines0h, pose1, grid);
+    const flips = opts.swaps === false ? tracks.map((tr) => new Uint8Array(tr.n)) : handPass(tracks, cams, lines0h, pose1, grid, runOpts);
     if (twoView) pathPass(tracks, HAND_JOINTS, opts.lines);
     caught.hands = catchPass(tracks, cams, lines0h, HAND_JOINTS);
     despiked.hands = dsp === 'all' || dsp === 'hands' ? tracks.reduce((a, tr) => a + despike(tr, HAND_JOINTS), 0) : 0;
@@ -1114,7 +1265,7 @@ function buildTruth(tracks, cams, opts = {}) {
     return {
         grid, raw, track, bones, swaps, flips, ones, spreads: cams.map((cam) => cam.sig),
         lines: { first: withHands(lines0, handLines0), final: lines, retest: { median: again.median, line: again.line } },
-        counts: { despiked, caught, boot: { pose: [boot.dropped, boot.restored], hands: [bootH.dropped, bootH.restored] }, retest: { dropped: again.dropped, restored: again.restored, byViews: again.byViews }, swaps: swaps.map((a) => a.reduce((s, x) => s + x, 0)), flips: flips.map((a) => a.reduce((s, x) => s + x, 0)), ones },
+        counts: { despiked, caught, boot: { pose: [boot.dropped, boot.restored], hands: [bootH.dropped, bootH.restored] }, retest: { dropped: again.dropped, restored: again.restored, byViews: again.byViews }, swaps: swaps.map((a) => a.reduce((s, x) => s + x, 0)), flips: flips.map((a) => a.reduce((s, x) => s + x, 0)), swapRuns: swaps.log || null, flipRuns: flips.log || null, ones },
         residuals: again.kept, ms: tm,
     };
 }
@@ -1302,10 +1453,25 @@ function openTruth(sessionDir, id) {
     };
 }
 
+/**
+ * A score added to a truth written without one (`--no-score`, then a scored run with the same id: CAP-5b review low). The same checks as
+ * openTruth: an existing truth folder inside the session; the file new (0600).
+ */
+function addToTruth(sessionDir, id, name, data) {
+    if (!NAME_RE.test(String(id || '')) || /^\.+$/.test(id) || !NAME_RE.test(name) || /^\.+$/.test(name)) throw new Error(`not a truth file: ${id}/${name}`);
+    const session = fs.realpathSync.native(sessionDir), realTop = fs.realpathSync.native(path.join(session, 'truth'));
+    if (path.dirname(realTop) !== session) throw new Error('the truth folder leads out of the session');
+    const dir = fs.realpathSync.native(path.join(realTop, id));
+    if (path.dirname(dir) !== realTop) throw new Error(`${id} leads out of the truth folder`);
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
+    return file;
+}
+
 module.exports = {
     TRUTH_V, POSE_N, HAND0, NJ, JOINT_NAMES, GROUPS, groupOf, POSE_JOINTS, HAND_JOINTS, PARTNER, SIDE, PARENT, ORDER, BONES, F, FLAG_NAMES, R, ONE_SIGMA_M,
     readTrack, put, exchange, swapPose, flipHands, sampleOk, newSample, viewsAt, viewOf, pointOf, upOf, handed,
-    gridOf, sessionLines, pairLine, biasPass, swapPass, pathResidual, pathPass, offPath, despike, catchPass, unconflict, newSeries, has, isTruth, at3, set3, gridPass,
-    smoothAxis, ldlSolve, sessionBones, holdBones, trackOf, trackAt, sideHands, handPass, retest, guessOnes, buildTruth,
-    coverage, viewAngles, residualPattern, noiseFrom, truthId, frameLines, parseLines, writeTruth, openTruth,
+    gridOf, sessionLines, pairLine, biasPass, swapCost, swapCtx, swapRule, RUN, swapPath, runsOf, runPass, swapPass, pathResidual, pathPass, offPath, despike, catchPass, unconflict, newSeries, has, isTruth, at3, set3, gridPass,
+    smoothAxis, ldlSolve, sessionBones, holdBones, trackOf, trackAt, sideHands, handCost, handRule, handPass, retest, guessOnes, buildTruth,
+    coverage, viewAngles, residualPattern, noiseFrom, truthId, frameLines, parseLines, writeTruth, openTruth, addToTruth,
 };

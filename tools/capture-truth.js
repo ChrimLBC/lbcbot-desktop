@@ -4,7 +4,7 @@
 /**
  * 3D from the views (HANDOFF-vtuber-capture CAP-5): a session's readings and its calibration into <session>/truth/<truth id>/.
  *
- *   node tools/capture-truth.js run <session dir> <reader id> --calib <calib id> [--cams 0,1,2] [--plant-swaps <per mille>] [--two-view] [--no-write]
+ *   node tools/capture-truth.js run <session dir> <reader id> --calib <calib id> [--cams 0,1,2] [--plant-swaps <per mille>] [--two-view] [--swap-rule] [--no-write]
  *     The truth (captureTruth.buildTruth) written as meta.json, raw.jsonl.gz, track.jsonl.gz and noise.json; for a made scene (truth.json)
  *     also score.json: wrist and elbow error at the true scale, the crossing order, the misreads caught, the swaps fixed.
  *   node tools/capture-truth.js subsets <session dir> <reader id> --calib <calib id> --cams 0,1,2
@@ -43,7 +43,7 @@ const safeId = (id) => { if (!/^[A-Za-z0-9._-]+$/.test(String(id || '')) || /^\.
 const memMb = () => Math.round(process.memoryUsage().rss / 1e6);
 const pcts = (l) => ({ n: l.length, p50: r(C.quantile(l, 0.5), 1e3), p95: r(C.quantile(l, 0.95), 1e3) });
 
-const DEFAULTS = Object.freeze({ minVis: 0.5, hz: 60, lines: { k: 3, minPx: 15 }, track: { accel: 25, maxGapMs: 150 }, swaps: true, window: { ms: 300000, marginMs: 3000 } });
+const DEFAULTS = Object.freeze({ minVis: 0.5, hz: 60, lines: { k: 3, minPx: 15 }, track: { accel: 25, maxGapMs: 150 }, swaps: true, window: { ms: 300000, marginMs: 3000 }, runs: { S: T.RUN.S, Sc: T.RUN.Sc, idle: T.RUN.idle } });
 
 /** A camera's reader rows (the header dropped). */
 const rowsOf = (sessionDir, readId, k) => readLines(path.join(sessionDir, 'read', safeId(readId), `cam-${k}.jsonl.gz`)).filter((x) => x.n != null && Number.isFinite(x.at));
@@ -106,15 +106,16 @@ async function* rowStream(file) {
 }
 
 /**
- * A camera's rows for windows in time order: take(lo, hi, d, next) reads on until a row's exposure (at - d) is `slackMs` past hi (rows a
- * little out of order still land), returns the rows (file order) whose exposure is in [lo, hi), and keeps only those from the next
- * window's lo on: the margin the windows share.
+ * A camera's rows for windows in time order: take(lo, hi, d, next, dNext) reads on until a row's exposure (at - d) is `slackMs` past hi
+ * (rows a little out of order still land), returns the rows (file order) whose exposure is in [lo, hi), and keeps only those whose
+ * exposure on the next window's clock (at - dNext: its segment's offset, CAP-5b review low) is from the next window's lo on: the margin
+ * the windows share.
  */
 function cursorOf(file, slackMs = 1000) {
     const it = rowStream(file);
     let buf = [], done = false, last = -Infinity;
     return {
-        async take(lo, hi, d, next) {
+        async take(lo, hi, d, next, dNext = d) {
             while (!done && !(last - d >= hi + slackMs)) {
                 const x = await it.next();
                 if (x.done) { done = true; break; }
@@ -122,7 +123,7 @@ function cursorOf(file, slackMs = 1000) {
                 if (x.value.at > last) last = x.value.at;
             }
             const out = buf.filter((x) => x.at - d >= lo && x.at - d < hi);
-            buf = buf.filter((x) => x.at - d >= next - slackMs);
+            buf = buf.filter((x) => x.at - dNext >= next - slackMs);
             return out;
         },
         close: () => it.return(),
@@ -189,8 +190,9 @@ async function eachWindow(sessionDir, readId, cal, ks, settings, fn) {
     const cur = files.map((f) => cursorOf(f));
     try {
         for (let w = 0; w < wins.length; w += 1) {
-            const win = wins[w], cams = camsOf(cal, ks, win.seg), next = w + 1 < wins.length ? wins[w + 1].lo : Infinity, rows = [];
-            for (let c = 0; c < ks.length; c += 1) rows.push(await cur[c].take(win.lo, win.hi, cams[c].d, next));
+            const win = wins[w], cams = camsOf(cal, ks, win.seg), rows = [];
+            const nextCams = w + 1 < wins.length ? camsOf(cal, ks, wins[w + 1].seg) : cams, next = w + 1 < wins.length ? wins[w + 1].lo : Infinity;
+            for (let c = 0; c < ks.length; c += 1) rows.push(await cur[c].take(win.lo, win.hi, cams[c].d, next, nextCams[c].d));
             await fn({ ...win, w, of: wins.length, files }, cams, rows);
         }
     } finally { for (const c of cur) await c.close(); }
@@ -201,7 +203,7 @@ function buildPart(win, cams, rows, settings) {
     const tracks = rows.map((list, c) => T.readTrack(list, cams[c], { minVis: settings.minVis }));
     rows.length = 0;
     const planted = settings.plantSwaps ? plantSwaps(tracks, settings.plantSwaps) : null;
-    const res = T.buildTruth(tracks, cams, { hz: settings.hz, from: win.lo, to: win.hi, lines: settings.lines, track: settings.track, swaps: settings.swaps, despike: settings.despike, twoView: settings.twoView });
+    const res = T.buildTruth(tracks, cams, { hz: settings.hz, from: win.lo, to: win.hi, lines: settings.lines, track: settings.track, swaps: settings.swaps, despike: settings.despike, twoView: settings.twoView, swapRule: settings.swapRule, runs: settings.runs || undefined });
     return { seg: win.seg, win, cams, tracks, planted, res, keep: keepOf(res.grid, win) };
 }
 
@@ -268,7 +270,8 @@ function seriesWriter(outs) {
             if (G.t0 == null) Object.assign(G, { t0: grid.t0 + keep.a * grid.step, k0: keep.k0 + keep.a, step: grid.step, hz: grid.hz });
             const g = keep.k0 + keep.a - G.k0;
             if (g < G.n) throw new Error(`windows overlap at sample ${g}`);
-            if (g > G.n) { const gap = T.newSeries(g - G.n); await put({ raw: gap, track: gap }, grid, 0, gap.n, G.n); }
+            // (A gap between segments a slice of empty samples at a time, one slice made: an hour's gap is never allocated whole.)
+            if (g > G.n) { const gap = T.newSeries(Math.min(SLICE, g - G.n)); for (let x = G.n; x < g; x += SLICE) await put({ raw: gap, track: gap }, grid, 0, Math.min(SLICE, g - x), x); }
             await put({ raw: res.raw, track: res.track }, grid, keep.a, keep.b, g);
             for (let i = keep.a; i < keep.b; i += 1) for (let j = 0; j < T.NJ; j += 1) { if (T.isTruth(res.raw, i, j)) cov.raw[j] += 1; if (T.isTruth(res.track, i, j)) cov.track[j] += 1; }
             G.n = g + keep.b - keep.a;
@@ -357,7 +360,8 @@ function scorer(sessionDir, ks, fk = ks[0], scene = sceneOf(sessionDir)) {
             if (bad) { x.misread += 1; if (out) x.caught += 1; if (called) x.caughtCalled += 1; } else { x.clean += 1; if (out) x.dropped += 1; if (called) x.called += 1; else if (out) x.conflict += 1; }
         }
     };
-    const swaps = { scene: 0, planted: 0, was: 0, fixed: 0, falseFrames: 0, frames: 0 };
+    // (sceneWas / sceneFixed: the scene's own swaps (not planted over); plantedWas / plantedFixed: the planted ones (not on a scene swap).)
+    const swaps = { scene: 0, planted: 0, was: 0, fixed: 0, falseFrames: 0, frames: 0, sceneWas: 0, sceneFixed: 0, plantedWas: 0, plantedFixed: 0 };
     const bySeg = [];
     const add = (part) => {
         const { res, cams, tracks, planted } = part, { grid, raw, track } = res;
@@ -365,7 +369,9 @@ function scorer(sessionDir, ks, fk = ks[0], scene = sceneOf(sessionDir)) {
         const after = part.seg.from != null, L = lags(truth, tracks, ks), best = bestScale(truth, cams, ks, fk, after);
         const lag0 = L[0].lag - cams[0].d; // (the front clock's lag, from the first camera here: its lag less its offset)
         const inSeg = (tau) => tau >= keep.from && tau < keep.to;
-        bySeg.push({ from: fin(keep.from), to: fin(keep.to), bestScale: r(best, 1e5) });
+        // (One entry per calibration segment, its windows' best scales listed: CAP-5b review low, it was one per window.)
+        const si = part.win && part.win.si != null ? part.win.si : bySeg.length, sg = bySeg[si] || (bySeg[si] = { from: fin(part.seg.from), to: fin(part.seg.to), windows: 0, bestScale: [] });
+        sg.windows += 1; sg.bestScale.push(r(best, 1e5));
         const toFront = (X) => C.add(C.mulRv(front.R, X), front.t), up = C.mulRv(front.R, [0, 1, 0]);
         for (let i = keep.a; i < keep.b; i += 1) {
             const Tt = S.truthAt(truth.track, grid.t0 + i * grid.step - lag0);
@@ -438,6 +444,8 @@ function scorer(sessionDir, ks, fk = ks[0], scene = sceneOf(sessionDir)) {
                 if (wasSwapped) swaps.was += 1;
                 if (wasSwapped && tr.swapped[i]) swaps.fixed += 1;
                 if (!wasSwapped && tr.swapped[i]) swaps.falseFrames += 1;
+                if (ev.swapped && !plantedHere) { swaps.sceneWas += 1; if (tr.swapped[i]) swaps.sceneFixed += 1; }
+                if (plantedHere && !ev.swapped) { swaps.plantedWas += 1; if (tr.swapped[i]) swaps.plantedFixed += 1; }
                 const flip = wasSwapped ^ tr.swapped[i];
                 const mis = new Set(ev.misread.filter((x) => typeof x === 'number').map((j) => (flip && T.PARTNER[j] !== j ? T.PARTNER[j] : j)));
                 for (let j = 0; j < T.POSE_N; j += 1) {
@@ -473,7 +481,7 @@ function scorer(sessionDir, ks, fk = ks[0], scene = sceneOf(sessionDir)) {
         const groups = (l) => Object.fromEntries(G.map((g, gi) => [g, pcts(l[gi])]));
         const all = (key) => pcts([...err[key][2], ...err[key][3]]);
         return {
-            units: 'cm, at the true scale (the camera centres\' best fit); shoulderScale: as solved', segments: bySeg,
+            units: 'cm, at the true scale (the camera centres\' best fit); shoulderScale: as solved', segments: bySeg.filter(Boolean),
             wristElbow: { track: all('track'), raw: all('raw'), bridged: all('bridged'), shoulderScale: all('shoulderScale') },
             joints: Object.fromEntries([...joint].map(([j, l]) => [T.JOINT_NAMES[j], pcts(l)])),
             groups: { track: groups(err.track), raw: groups(err.raw), bridged: groups(err.bridged) },
@@ -511,7 +519,8 @@ function closest(A, B, Cc, D) {
 /* ---- The run ------------------------------------------------------------------------------------------------------------------------- */
 
 function settingsOf(ks) {
-    return { ...DEFAULTS, despike: opt('despike', 'hands'), cams: ks, plantSwaps: opt('plant-swaps') ? Number(opt('plant-swaps')) : 0, twoView: flag('two-view') };
+    // (--swap-rule: CAP-5's per-frame swap and hand rules in place of the run decision, CAP-5c's comparison.)
+    return { ...DEFAULTS, despike: opt('despike', 'hands'), cams: ks, plantSwaps: opt('plant-swaps') ? Number(opt('plant-swaps')) : 0, twoView: flag('two-view'), ...(flag('swap-rule') ? { swapRule: true, runs: null } : {}) };
 }
 
 const fin = (x) => (Number.isFinite(x) ? x : null);
@@ -594,7 +603,10 @@ async function run(sessionDir, readId) {
     // (A run with planted swaps is a test of sabotaged readings: never written as truth.)
     const noWrite = flag('no-write') || settings.plantSwaps > 0;
     const scored = !flag('no-score') && fs.existsSync(path.join(sessionDir, 'truth.json'));
-    const box = noWrite ? null : T.openTruth(sessionDir, id);
+    // (A truth written with --no-score gets its score from a scored run with the same id: built again, nothing else written. CAP-5b review
+    // low: the run was refused as written already.)
+    const have = path.join(sessionDir, 'truth', id), scoreOnly = !noWrite && scored && fs.existsSync(path.join(have, 'meta.json')) && !fs.existsSync(path.join(have, 'score.json'));
+    const box = noWrite || scoreOnly ? null : T.openTruth(sessionDir, id);
     let out, dir = null;
     try {
         out = await truthOf(sessionDir, readId, cal, ks, settings, { box, scored, calibId });
@@ -604,6 +616,7 @@ async function run(sessionDir, readId) {
         throw e;
     }
     const { meta, sc } = out;
+    if (scoreOnly && sc) dir = path.dirname(T.addToTruth(sessionDir, id, 'score.json', JSON.stringify(sc, null, 1)));
     const covKeys = ['left_elbow', 'right_elbow', 'left_wrist', 'right_wrist', 'left_hand.wrist', 'right_hand.middle_finger_mcp', 'nose', 'left_hip'];
     const summary = { id, dir, coverage: Object.fromEntries(covKeys.map((k2) => [k2, [meta.coverage.raw[k2], meta.coverage.track[k2]]])), cost: meta.cost, lines: meta.lines, counts: meta.counts, score: sc && { wristElbow: sc.wristElbow, joints: sc.joints, crossing: sc.crossing, misreads: sc.misreads, handsSidedRight: sc.handsSidedRight, swaps: sc.swaps, segments: sc.segments } };
     console.log(JSON.stringify(summary, null, 1));
@@ -727,4 +740,4 @@ if (require.main === module) {
     main().catch((e) => { console.error(process.env.TRUTH_DEBUG ? e.stack : e.message); process.exit(1); });
 }
 
-module.exports = { score, scorer, bestScale, crossOrder, closest, merged, runTruth, truthOf, camsOf, checkCalib, windowsOf, keepOf, eachWindow, buildPart, DEFAULTS };
+module.exports = { cursorOf, seriesWriter, gzOut, score, scorer, bestScale, crossOrder, closest, merged, runTruth, truthOf, camsOf, checkCalib, windowsOf, keepOf, eachWindow, buildPart, DEFAULTS };

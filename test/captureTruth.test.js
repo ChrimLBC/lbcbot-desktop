@@ -183,7 +183,7 @@ test('the truth format: frame lines round-trip, the id names its inputs, and not
     const id = T.truthId('paper/1', 'c2-x', { a: 1, b: [2] });
     assert.equal(id, T.truthId('paper/1', 'c2-x', { b: [2], a: 1 }), 'settings in any order');
     assert.notEqual(id, T.truthId('paper/1', 'c2-x', { a: 2, b: [2] }), 'other settings, another id');
-    assert.match(id, /^t3-paper_1--c2-x-[0-9a-f]{8}$/);
+    assert.match(id, new RegExp(`^t${T.TRUTH_V}-paper_1--c2-x-[0-9a-f]{8}$`));
 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cap5-truth-')), sess = path.join(root, 'session'), outside = path.join(root, 'outside');
     fs.mkdirSync(sess); fs.mkdirSync(outside);
@@ -253,6 +253,7 @@ test('hands: a misread knuckle never re-sides a lone hand, and a lone hand read 
     const both = make((k) => (k === 0 ? { l: 'r', r: 'l' } : { l: 'l' }));
     const nb = frames(T.handPass(both, cams, lines, pose, grid));
     assert.ok(nb[0] >= 55, `camera 0's two hands, exchanged, put back: ${nb[0]} of 60`);
+    assert.deepEqual(nb.slice(1), [0, 0], 'and the cameras that read them right left alone (CAP-5c)');
 
     // (CAP-5b, the review low: cameras 1 and 2 read the left hand as their right, and agree; camera 0's lone left hand is right. On the
     // views alone the two outvote it: its left keys have no other view, its right keys cost the cap as read and nothing exchanged. With
@@ -309,4 +310,108 @@ test('CAP-5b: the truth refuses a calibration whose added camera no lens makes, 
     const fitted = { ...stale, cameras: [...good.cameras, cam(3, 960)], added: { k: 3, fit: { p50: 3.2 } } };
     assert.doesNotThrow(() => checkCalib(fitted, [0, 1, 2, 3]), 'a 90° camera added with a passed fit');
     assert.throws(() => checkCalib({ ...fitted, added: { k: 3, fit: { p50: 10.7 } } }, [0, 1, 2, 3]), /median miss 10\.7 px/);
+});
+
+/* ---- CAP-5c: the swap run decision -------------------------------------------------------------------------------------------------------- */
+
+const sum = (found) => found.reduce((a, f) => a + f.reduce((s, x) => s + x, 0), 0);
+const ones = (f) => [...f].map((x, i) => (x ? i : -1)).filter((i) => i >= 0);
+
+test('CAP-5c: the path, hand-worked: a run pays its two switches, a weak frame inside it is carried, a lone flicker under 2S is not', () => {
+    const at = (n, dt = 33) => Array.from({ length: n }, (_, i) => i * dt), str = (p) => [...p].join('');
+    assert.equal(str(T.swapPath([-5, -5, 10, 4, 10, -5, -5], at(7))), '0011100', 'three frames, 24 > 2 × 6');
+    assert.equal(str(T.swapPath([-8, 9, -0.5, 9, -8], at(5))), '01110', 'the weak middle frame carried (17.5 > 12; 9 alone is not)');
+    assert.equal(str(T.swapPath([-5, -5, 11, -5, -5], at(5))), '00000', 'a one-frame flicker of 11 < 12 stays as read');
+    assert.equal(str(T.swapPath([-5, -5, 13, -5, -5], at(5))), '00100', '13 > 12 switches');
+    assert.equal(str(T.swapPath([8, -5, -5, -5], at(4))), '1000', 'the window\'s ends are free: one switch, 8 > 6');
+    assert.equal(str(T.swapPath([-1, -1, 4, -1, -1], [0, 33, 400, 800, 833])), '00100', 'a gap over gapMs frees the switch');
+    assert.equal(str(T.swapPath([NaN, NaN, 30, NaN, NaN, NaN, NaN, NaN, NaN], at(9))), '111000000', 'frames nothing tells about cost idle: carried to a free end (2 × 1.5 < 6), not past S (6 × 1.5 > 6)');
+    const r = T.runsOf(T.swapPath([-5, -5, 10, 4, 10, -5, -5], at(7)), [-5, -5, 10, 4, 10, -5, -5], at(7));
+    assert.deepEqual(r, [{ a: 2, b: 4, gain: 12, sw: 2 }]);
+});
+
+test('CAP-5c: the paths propose, every view\'s agreement decides: a one-frame flicker under the two switches is proposed and not made', () => {
+    // (Hand-set costs, one camera: frame 10 fits exchanged by 11 lines² (under 2 × 6), frame 30 by 13; the rest fit as read by 4.)
+    const n = 40, tr = { n, at: Float64Array.from({ length: n }, (_, i) => i * 33), s: new Uint8Array(n) };
+    const a0 = new Float32Array(n), a1 = new Float32Array(n).fill(4);
+    a0[10] = 11; a1[10] = 0; a0[30] = 13; a1[30] = 0;
+    const evidence = (c, i) => (tr.s[i] ? { D: a0[i] - a1[i], cost: a1[i], rule: false } : { D: a0[i] - a1[i], cost: a0[i], rule: a0[i] > 2 * a1[i] });
+    const { found, log } = T.runPass([tr], [{ d: 0 }], evidence, (t, i) => { t.s[i] ^= 1; });
+    assert.deepEqual(ones(found[0]), [30]);
+    assert.deepEqual(ones(tr.s), [30], 'and the trial on frame 10 undone');
+    assert.deepEqual({ runs: log.runs, frames: log.frames, runOnly: log.runOnly, ruleOnly: log.ruleOnly }, { runs: 1, frames: 1, runOnly: 0, ruleOnly: 1 }, 'CAP-5\'s rule took frame 10: logged');
+});
+
+test('CAP-5c: a planted three-frame swap is found whole and undone, the 60 fps camera beside it is not blamed, and nothing else swaps', () => {
+    for (const cams of [CAMS, [CAMS[0], CAMS[1], CAMS[3]]]) {
+        const tracks = tracksOf(cams), J = T.NJ, tr = tracks[0], run = [40, 41, 42];
+        const truthL = run.map((i) => tr.pos.slice((i * J + 15) * 2, (i * J + 15) * 2 + 2));
+        for (const i of run) { T.swapPose(tr, i); tr.swapped[i] = 0; }
+        const grid = T.gridOf(tracks, cams), lines = T.sessionLines(tracks, cams, grid, T.POSE_JOINTS);
+        const found = T.swapPass(tracks, cams, lines);
+        assert.deepEqual(ones(found[0]), run, `${cams.length} cameras: the run`);
+        assert.equal(sum(found), 3, `${cams.length} cameras: nothing else`);
+        run.forEach((i, k) => near(tr.pos[(i * J + 15) * 2], truthL[k][0], 1e-3, 'left wrist u back'));
+        assert.equal(found.log.runs, 1);
+    }
+});
+
+test('CAP-5c: a camera swapped for the whole segment is put right on every frame (no switch to pay at a window\'s ends)', () => {
+    const tracks = tracksOf(CAMS, { ms: 2000 }), tr = tracks[2];
+    for (let i = 0; i < tr.n; i += 1) { T.swapPose(tr, i); tr.swapped[i] = 0; }
+    const grid = T.gridOf(tracks, CAMS), lines = T.sessionLines(tracks, CAMS, grid, T.POSE_JOINTS);
+    const found = T.swapPass(tracks, CAMS, lines);
+    assert.equal(ones(found[2]).length, tr.n, 'every frame');
+    assert.equal(sum(found), tr.n, 'and no other camera\'s');
+});
+
+test('CAP-5c: a swap run across a window seam is found on both sides, to the seam\'s frame (each window\'s end is free)', () => {
+    const run = [57, 58, 59, 60, 61, 62, 63]; // (camera 2 at 30 fps: 1900 to 2100 ms; the seam at 2000)
+    const halves = [[0, 2000], [2000, 4000]].map(([lo, hi]) => {
+        const tracks = CAMS.map((cam) => T.readTrack(rowsOf(cam).filter((r) => r.at >= lo && r.at < hi), cam)), tr = tracks[2];
+        for (let i = 0; i < tr.n; i += 1) if (run.includes(tr.row[i])) { T.swapPose(tr, i); tr.swapped[i] = 0; }
+        const grid = T.gridOf(tracks, CAMS), lines = T.sessionLines(tracks, CAMS, grid, T.POSE_JOINTS);
+        const found = T.swapPass(tracks, CAMS, lines);
+        return { rows: ones(found[2]).map((i) => tr.row[i]), all: sum(found) };
+    });
+    assert.deepEqual(halves[0].rows, [57, 58, 59], 'before the seam');
+    assert.deepEqual(halves[1].rows, [60, 61, 62, 63], 'after it');
+    assert.deepEqual(halves.map((h) => h.all), [3, 4], 'nothing else');
+});
+
+test('CAP-5c: with one other view a joint is judged on that pair\'s own line, not the camera\'s line against all (CAP-5b low)', () => {
+    // (Three cameras, camera 1 reading nothing: each side joint of camera 2 has camera 0 alone. Doubling the pair's lines quarters the cost
+    // as read; doubling the cameras' lines against all changes nothing.)
+    const skipBy = { 1: Array.from({ length: T.POSE_N }, (_, j) => j) }, cams = CAMS.slice(0, 3), tracks = tracksOf(cams, { skipBy });
+    const grid = T.gridOf(tracks, cams), lines = T.sessionLines(tracks, cams, grid, T.POSE_JOINTS, { pairs: true }), ctx = T.swapCtx(cams);
+    const e1 = T.swapCost(tracks, cams, lines, 2, 40, ctx);
+    assert.ok(e1.used >= 6 && e1.multi === 0 && e1.c0 > 0, `judged on one other view: ${JSON.stringify(e1)}`);
+    for (const g in lines.agree[2]) { lines.agree[2][g] *= 2; lines.agree[0][g] *= 2; }
+    near(T.swapCost(tracks, cams, lines, 2, 40, ctx).c0, e1.c0, 1e-9, 'the lines against all: no change');
+    for (const g in lines.pair[2][0]) { lines.pair[2][0][g] *= 2; lines.pair[0][2][g] *= 2; }
+    near(T.swapCost(tracks, cams, lines, 2, 40, ctx).c0, e1.c0 / 4, 1e-6 * e1.c0, 'the pair\'s lines: a quarter');
+});
+
+test('CAP-5c: windows read a camera\'s rows by the next window\'s clock offset, and a long gap is written a slice at a time (CAP-5b lows)', async () => {
+    const { cursorOf, seriesWriter } = require('../tools/capture-truth');
+    const zlib = require('zlib'), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap5c-cursor-')), file = path.join(dir, 'rows.jsonl.gz');
+    try {
+        fs.writeFileSync(file, zlib.gzipSync(Array.from({ length: 100 }, (_, k) => JSON.stringify({ n: k, at: k * 10, pose: { img: [] }, hands: [] })).join('\n')));
+        const cur = cursorOf(file, 0);
+        const a = await cur.take(0, 500, 50, 500, 0), b = await cur.take(500, 1000, 0, 1000, 0);
+        cur.close();
+        assert.deepEqual([a[0].at, a[a.length - 1].at], [50, 540], 'the first window by its own offset');
+        assert.deepEqual([b[0].at, b[b.length - 1].at, b.length], [500, 990, 50], 'the second by its own: rows 500-540 kept for it');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    const made = [], orig = T.newSeries, lines = { raw: 0, track: 0 };
+    T.newSeries = (n) => { made.push(n); return orig(n); };
+    try {
+        const out = (k) => ({ write: async (text) => { lines[k] += text ? text.trim().split('\n').length : 0; } });
+        const w = seriesWriter({ raw: out('raw'), track: out('track') }), grid = { t0: 0, step: 1000 / 60, hz: 60 };
+        const part = (k0) => ({ res: { grid, raw: orig(10), track: orig(10) }, keep: { a: 0, b: 10, k0 } });
+        await w.add(part(0)); await w.add(part(10 + 9000));
+        assert.equal(w.G.n, 9020);
+        assert.deepEqual(made, [3600], 'one slice made for a gap of 9000 samples');
+        assert.equal(lines.raw, 9020, 'and every sample written');
+    } finally { T.newSeries = orig; }
 });
