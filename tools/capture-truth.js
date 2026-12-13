@@ -4,7 +4,7 @@
 /**
  * 3D from the views (HANDOFF-vtuber-capture CAP-5): a session's readings and its calibration into <session>/truth/<truth id>/.
  *
- *   node tools/capture-truth.js run <session dir> <reader id> --calib <calib id> [--cams 0,1,2] [--plant-swaps <per mille>] [--no-write]
+ *   node tools/capture-truth.js run <session dir> <reader id> --calib <calib id> [--cams 0,1,2] [--plant-swaps <per mille>] [--two-view] [--no-write]
  *     The truth (captureTruth.buildTruth) written as meta.json, raw.jsonl.gz, track.jsonl.gz and noise.json; for a made scene (truth.json)
  *     also score.json: wrist and elbow error at the true scale, the crossing order, the misreads caught, the swaps fixed.
  *   node tools/capture-truth.js subsets <session dir> <reader id> --calib <calib id> --cams 0,1,2
@@ -201,7 +201,7 @@ function buildPart(win, cams, rows, settings) {
     const tracks = rows.map((list, c) => T.readTrack(list, cams[c], { minVis: settings.minVis }));
     rows.length = 0;
     const planted = settings.plantSwaps ? plantSwaps(tracks, settings.plantSwaps) : null;
-    const res = T.buildTruth(tracks, cams, { hz: settings.hz, from: win.lo, to: win.hi, lines: settings.lines, track: settings.track, swaps: settings.swaps, despike: settings.despike });
+    const res = T.buildTruth(tracks, cams, { hz: settings.hz, from: win.lo, to: win.hi, lines: settings.lines, track: settings.track, swaps: settings.swaps, despike: settings.despike, twoView: settings.twoView });
     return { seg: win.seg, win, cams, tracks, planted, res, keep: keepOf(res.grid, win) };
 }
 
@@ -511,7 +511,7 @@ function closest(A, B, Cc, D) {
 /* ---- The run ------------------------------------------------------------------------------------------------------------------------- */
 
 function settingsOf(ks) {
-    return { ...DEFAULTS, despike: opt('despike', 'hands'), cams: ks, plantSwaps: opt('plant-swaps') ? Number(opt('plant-swaps')) : 0 };
+    return { ...DEFAULTS, despike: opt('despike', 'hands'), cams: ks, plantSwaps: opt('plant-swaps') ? Number(opt('plant-swaps')) : 0, twoView: flag('two-view') };
 }
 
 const fin = (x) => (Number.isFinite(x) ? x : null);

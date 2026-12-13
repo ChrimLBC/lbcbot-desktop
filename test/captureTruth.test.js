@@ -267,13 +267,13 @@ test('hands: a misread knuckle never re-sides a lone hand, and a lone hand read 
     assert.ok(frames(T.handPass(fixed, cams, lines, posed, grid))[0] >= 55, 'and a lone hand truly on the wrong side is still put right');
 });
 
-test('CAP-5b: two views and a misread: the misread is off its own camera\'s path, so it alone is dropped and the other view kept', () => {
+test('CAP-5b (--two-view): two views and a misread: the misread is off its own camera\'s path, so it alone is dropped and the other view kept', () => {
     // (Hand-worked: two cameras, camera 1's left wrist at frame 60 moved 45 px right and 30 px up. Without the path both readings are a
     // conflict (the CAP-5 test above); each camera's path through its neighbouring frames puts camera 0's reading on its path (≤ 15 px)
     // and camera 1's 54 px off, so camera 1's is the misread and camera 0's stays: the joint keeps a reading at the crossing.)
     const pair = tracksOf(CAMS.slice(0, 2)), J = T.NJ, i = 60, j = 15;
     pair[1].pos[(i * J + j) * 2] += 45; pair[1].pos[(i * J + j) * 2 + 1] -= 30;
-    const grid = T.gridOf(pair, CAMS), lines = T.sessionLines(pair, CAMS, grid, T.POSE_JOINTS);
+    const grid = T.gridOf(pair, CAMS), lines = T.sessionLines(pair, CAMS, grid, T.POSE_JOINTS, { pairs: true });
     T.pathPass(pair, T.POSE_JOINTS);
     assert.ok(pair[0].path[i * J + j] < 15, `camera 0 on its path: ${pair[0].path[i * J + j]}`);
     near(pair[1].path[i * J + j], Math.hypot(45, 30), 3, 'camera 1 off its path by what was planted');
@@ -290,7 +290,7 @@ test('CAP-5b: a swap planted where only one other camera sees the frame is found
     const cams = [CAMS[0], CAMS[2]], tracks = tracksOf(cams), J = T.NJ, i = 40, tr = tracks[1];
     const truthL = tr.pos.slice((i * J + 11) * 2, (i * J + 11) * 2 + 2);
     T.swapPose(tr, i); tr.swapped[i] = 0;
-    const grid = T.gridOf(tracks, cams), lines = T.sessionLines(tracks, cams, grid, T.POSE_JOINTS);
+    const grid = T.gridOf(tracks, cams), lines = T.sessionLines(tracks, cams, grid, T.POSE_JOINTS, { pairs: true });
     const found = T.swapPass(tracks, cams, lines);
     assert.equal(found[1][i], 1, 'the swap found');
     assert.equal(found.reduce((a, f) => a + f.reduce((s, x) => s + x, 0), 0), 1, 'and nothing else');

@@ -257,7 +257,7 @@ function gridOf(tracks, cams, { hz = 60, from = -Infinity, to = Infinity } = {})
  *    solve shares the pair's disagreement by the views' weights, so a camera's share depends on its partner (CAP-5 review: the line learnt
  *    from the first pair only had the front camera's elbows at 71 px with the left camera and 15 px with the right).
  */
-function sessionLines(tracks, cams, grid, joints, { k = 3, minPx = 15, every = 3, pairEvery = 2 } = {}) {
+function sessionLines(tracks, cams, grid, joints, { k = 3, minPx = 15, every = 3, pairEvery = 2, pairs = false } = {}) {
     const lists = () => tracks.map(() => GROUPS.map(() => []));
     const loo = lists(), agree = lists(), fitL = {}, smp = newSample(), P = C.newProj(false);
     const pairL = tracks.map(() => tracks.map(() => GROUPS.map(() => [])));
@@ -300,11 +300,13 @@ function sessionLines(tracks, cams, grid, joints, { k = 3, minPx = 15, every = 3
     const agreeLine = line(agreeMedian, kk);
     // (A pair without enough samples borrows the camera's two-view line.)
     const pair = pairL.map((byB, a) => byB.map((byG, b) => (a === b ? null : byG.map((x, g) => (x.length >= 20 ? Math.max(minPx, kk * C.quantile(x, 0.5)) : agreeLine[a][g])))));
-    return { k, minPx, looMedian, agreeMedian, loo: looLine, agree: agreeLine, pair, fit, n: loo.map((byG) => byG.map((x) => x.length)) };
+    return { k, minPx, looMedian, agreeMedian, loo: looLine, agree: agreeLine, pair: pairs ? pair : null, fit, n: loo.map((byG) => byG.map((x) => x.length)) };
 }
 /** The line a solve of these views is held to: the two-view line, or the line for its count. */
 const fitOf = (lines, n) => (n <= 2 ? lines.agree : lines.fit[n] || lines.loo);
 /** Camera a's line in a two-view solve with camera b. */
+// (Never under the camera's own two-view line: a pair's line is learnt mostly where a third view also reads, the easy frames, and on
+// render-1 a 15 px pair line under a 38 px camera line split its crossings into conflicts: crossing measured 104 → 37.)
 const pairLine = (lines, a, b, g) => (lines.pair && lines.pair[a] && lines.pair[a][b] ? lines.pair[a][b][g] : lines.agree[a][g]);
 /**
  * Each camera's spread per group (px, the views' weights) from the session itself: its leave-one-out median over 1.1774 (a 2D error's
@@ -323,7 +325,7 @@ const withHands = (pose, hands) => {
     const out = {};
     const mix = (a, b) => a.map((byG, c) => byG.map((x, g) => (g === 5 ? b[c][5] : x)));
     for (const key of ['looMedian', 'agreeMedian', 'loo', 'agree', 'n']) out[key] = mix(pose[key], hands[key]);
-    out.pair = pose.pair.map((byB, a) => byB.map((byG, b) => (byG ? byG.map((x, g) => (g === 5 ? hands.pair[a][b][5] : x)) : null)));
+    out.pair = pose.pair && hands.pair ? pose.pair.map((byB, a) => byB.map((byG, b) => (byG ? byG.map((x, g) => (g === 5 ? hands.pair[a][b][5] : x)) : null))) : null;
     out.fit = {};
     for (const n of Object.keys(pose.fit)) out.fit[n] = mix(pose.fit[n], hands.fit[n]);
     return out;
@@ -1046,6 +1048,12 @@ function buildTruth(tracks, cams, opts = {}) {
     const t0 = Date.now(), tm = {};
     const lap = (name) => { tm[name] = Date.now() - (tm._last || t0); tm._last = Date.now(); };
     cams = cams.map((cam) => ({ ...cam }));
+    // (CAP-5b's two-view settling, off by default: each pair's own line, each camera's path settling two views that disagree, and the
+    // conflicts judged again. On the paper scenes it raised crossing coverage (wand seen by two 95/97); on render-1 it either thinned
+    // lite's crossing (104 → 37 measured) or, with the pair line floored at the camera's, let wrong order in (93%): the real reader's
+    // misreads hold for several frames, so a misread can sit on its own path. `twoView: true` (--two-view) turns it on.)
+    const twoView = opts.twoView === true;
+    if (twoView) opts = { ...opts, lines: { ...(opts.lines || {}), pairs: true } };
     const grid = gridOf(tracks, cams, opts);
     if (opts.debias !== false) biasPass(tracks, cams, grid, POSE_JOINTS);
     // (The first lines are measured with the misreads still in, so they're loose: they serve the swap test and a first catch, whose track
@@ -1054,7 +1062,7 @@ function buildTruth(tracks, cams, opts = {}) {
     lap('lines');
     const swaps = opts.swaps === false ? tracks.map((tr) => new Uint8Array(tr.n)) : swapPass(tracks, cams, lines0);
     lap('swaps');
-    if (opts.path !== false) pathPass(tracks, POSE_JOINTS, opts.lines);
+    if (twoView) pathPass(tracks, POSE_JOINTS, opts.lines);
     const caught = { pose: catchPass(tracks, cams, lines0, POSE_JOINTS) };
     // (CAP-4's despike: on the hands only by default ('hands'; 'all', 'none'). On pose it dropped 6% of clean elbows on paper-moves (fast
     // arm circles leave a clean reading far from its neighbours' median) and caught nothing the views and the track don't.)
@@ -1066,7 +1074,7 @@ function buildTruth(tracks, cams, opts = {}) {
     let lines1 = sessionLines(tracks, cams, grid, POSE_JOINTS, opts.lines);
     if (opts.reweigh !== false) { reweigh(cams, lines1, [0, 1, 2, 3, 4]); lines1 = sessionLines(tracks, cams, grid, POSE_JOINTS, opts.lines); }
     // (The first catch's conflicts are judged again on the session's own lines: with no track there (both views out) the retest can't.)
-    unconflict(tracks, POSE_JOINTS);
+    if (twoView) unconflict(tracks, POSE_JOINTS);
     caught.pose2 = catchPass(tracks, cams, lines1, POSE_JOINTS);
     lap('posecatch');
     gridPass(tracks, cams, grid, POSE_JOINTS, lines1, raw, one);
@@ -1077,7 +1085,7 @@ function buildTruth(tracks, cams, opts = {}) {
     const handLines0 = sessionLines(tracks, cams, grid, HAND_JOINTS, opts.lines);
     const lines0h = withHands(lines1, handLines0);
     const flips = opts.swaps === false ? tracks.map((tr) => new Uint8Array(tr.n)) : handPass(tracks, cams, lines0h, pose1, grid);
-    if (opts.path !== false) pathPass(tracks, HAND_JOINTS, opts.lines);
+    if (twoView) pathPass(tracks, HAND_JOINTS, opts.lines);
     caught.hands = catchPass(tracks, cams, lines0h, HAND_JOINTS);
     despiked.hands = dsp === 'all' || dsp === 'hands' ? tracks.reduce((a, tr) => a + despike(tr, HAND_JOINTS), 0) : 0;
     const all = [...POSE_JOINTS, ...HAND_JOINTS];
@@ -1087,7 +1095,7 @@ function buildTruth(tracks, cams, opts = {}) {
     let handLines = sessionLines(tracks, cams, grid, HAND_JOINTS, opts.lines);
     if (opts.reweigh !== false) { reweigh(cams, handLines, [5]); handLines = sessionLines(tracks, cams, grid, HAND_JOINTS, opts.lines); }
     const lines = withHands(lines1, handLines);
-    unconflict(tracks, HAND_JOINTS);
+    if (twoView) unconflict(tracks, HAND_JOINTS);
     caught.hands2 = catchPass(tracks, cams, lines, HAND_JOINTS);
     lap('hands');
     one = new Map();
