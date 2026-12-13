@@ -186,9 +186,10 @@ class Updater {
         if (!this.updater || this.status.state !== 'ready') {
             return { ok: false, error: 'No update is ready yet.' };
         }
-        // isSilent false so the NSIS installer shows itself; isForceRunAfter so the app comes back up, which is
-        // the only reason a streamer agreed to the restart.
-        setImmediate(() => this.updater.quitAndInstall(false, true));
+        // Silent, and the app reopens by itself after it (--updated /S --force-run): the assisted installer's pages
+        // would stall every update on "Next >" (UPD-1, 12-13). The pane says so in place before the app goes.
+        this.setStatus({ state: 'installing', version: this.status.version });
+        setImmediate(() => this.updater.quitAndInstall(true, true));
         return { ok: true };
     }
 

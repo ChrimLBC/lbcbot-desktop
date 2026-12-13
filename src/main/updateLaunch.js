@@ -19,9 +19,9 @@ const path = require('node:path');
  * When an update finishes downloading, its version is remembered in `userData` (the mark, written atomically). At the
  * next launch, before anything else starts, a remembered version newer than this one gets a small "Updating" window,
  * one check of the feed, and — when the feed still offers that version and its installer is already in the download
- * cache — the same visible install the Restart button runs. Anything else starts the app normally and says why in the
- * log: the check failed, nothing newer is on the feed, the cached installer is gone (it downloads again in the
- * background, as before), or the feed did not answer within LAUNCH_WAIT_MS (offline).
+ * cache — the same silent install the Restart button runs (it reopens the app by itself). Anything else starts the app
+ * normally and says why in the log: the check failed, nothing newer is on the feed, the cached installer is gone (it
+ * downloads again in the background, as before), or the feed did not answer within LAUNCH_WAIT_MS (offline).
  *
  * <h2>One attempt per version</h2>
  *
@@ -194,7 +194,7 @@ function waitForCached({ updater, version, cache, timeoutMs }) {
  * or { install: false, why?, downloading? } to open the app normally.
  *
  * deps: marks (markStore), current (app version), updater, cache() → readPendingCache result, timeoutMs, log,
- *       onUpdating(version) (shows the window), install() (quitAndInstall(false, true)).
+ *       onUpdating(version) (shows the window), install() (quitAndInstall(true, true): silent, reopens).
  */
 async function launchUpdate(deps) {
     const { marks, current, log } = deps;

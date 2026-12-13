@@ -97,6 +97,12 @@ function wireNav() {
  * has to explain itself: on a mac it is a real limitation (updates need a signed build) and silently showing
  * nothing would read as a check that never finished.
  */
+/** The last update status, for the Restart button's own line. */
+let lastUpdateStatus = null;
+
+/** The install is silent and the app is gone until it reopens (UPD-1): the line before it goes says so. */
+const installingLine = (v) => `Installing ${v || 'the update'}. LBCBot reopens by itself.`;
+
 function applyUpdateStatus(status) {
     if (!status) return;
     const line = el('update-status');
@@ -107,11 +113,14 @@ function applyUpdateStatus(status) {
         el('app-version').textContent = `v${status.currentVersion}`;
     }
 
+    lastUpdateStatus = status;
     const ready = status.state === 'ready';
-    restart.hidden = !ready;
-    restart.disabled = false;
+    const installing = status.state === 'installing';
+    // Kept in its place while the install starts, so nothing shifts under the line.
+    restart.hidden = !(ready || installing);
+    restart.disabled = installing;
     // Nothing left to check for once an update is downloaded — the next step is the restart.
-    check.disabled = ready || status.state === 'checking' || status.state === 'downloading'
+    check.disabled = ready || installing || status.state === 'checking' || status.state === 'downloading'
         || status.state === 'unsupported';
 
     switch (status.state) {
@@ -129,6 +138,9 @@ function applyUpdateStatus(status) {
             line.textContent = status.atLaunch
                 ? `Version ${status.version} is ready. It installs the next time LBCBot opens, or now with Restart to update.`
                 : `Version ${status.version} is ready. Restart to update installs it.`;
+            break;
+        case 'installing':
+            line.textContent = installingLine(status.version);
             break;
         case 'unsupported':
             line.textContent = status.reason || 'Automatic updates are not available here.';
@@ -2930,6 +2942,9 @@ function wire() {
     });
     el('restart-update').addEventListener('click', async () => {
         el('restart-update').disabled = true;
+        // Said in place and painted before the app quits for the silent install: two frames, not a timer.
+        el('update-status').textContent = installingLine(lastUpdateStatus && lastUpdateStatus.version);
+        await new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(resolve)); });
         const result = await window.lbcbot.restartForUpdate();
         if (!result || !result.ok) {
             el('restart-update').disabled = false;

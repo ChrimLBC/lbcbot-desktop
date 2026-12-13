@@ -277,10 +277,10 @@ async function updateBeforeOpening() {
             log,
             cache: async () => readPendingCache((await autoUpdater.getOrCreateDownloadHelper()).cacheDirForPendingUpdate),
             onUpdating: (v) => { version = v; win = openUpdatingWindow(v); },
-            // The Restart button's install: the installer shows itself, and the new version opens after it.
+            // The Restart button's install: silent, and the new version opens by itself after it, as the window says.
             install: () => {
                 if (isQuitting || sessionEnding || !autoUpdater.installerPath) return false;
-                autoUpdater.quitAndInstall(false, true);
+                autoUpdater.quitAndInstall(true, true);
                 return true;
             },
         });

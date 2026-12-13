@@ -75,7 +75,7 @@ test('versions compare as numbers, and anything unparsable is never newer', () =
     assert.equal(L.isNewer(undefined, '1.0.0'), false);
 });
 
-test('a newer mark installs: the window shows, the cached copy is served, the visible install runs once', async () => {
+test('a newer mark installs: the window shows, the cached copy is served, the install runs once', async () => {
     const u = fakeUpdater(offers('1.3.25'));
     const r = await run({ mark: { version: '1.3.25', state: 'ready' }, updater: u });
     assert.deepEqual(r.out, { install: true });
@@ -279,6 +279,16 @@ test('autoInstallOnAppQuit is off and the feed is the fixed R2 one, at launch an
         assert.equal(au2.calls.check, 0);
         assert.equal(up2.status.state, 'downloading');
         up2.stop();
+        // The Restart button: silent, reopens by itself (--updated /S --force-run), and the pane says so first.
+        const calls = [];
+        au.quitAndInstall = (...args) => calls.push(args);
+        up.setStatus({ state: 'ready', version: '1.3.26', atLaunch: false });
+        assert.deepEqual(up.restartAndInstall(), { ok: true });
+        assert.equal(statuses.at(-1).state, 'installing');
+        assert.equal(statuses.at(-1).version, '1.3.26');
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(calls, [[true, true]]);
+        assert.equal(up.restartAndInstall().ok, false, 'nothing ready any more: no second install');
     } finally {
         up.stop();
         Object.defineProperty(process, 'platform', platform);
