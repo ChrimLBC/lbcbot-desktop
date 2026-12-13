@@ -12,12 +12,23 @@
  *   node tools/capture-truth.js export <session dir> <truth id> --from <s> --to <s> --out <file.json>
  *     The truth's track beside the scene's (both in the front camera's axes, at the true scale), for a picture.
  *
+ *     --no-score: a made scene's score left out (it reads the scene's whole truth.json: a test scene's cost, not a session's).
+ *
+ * The session is built a window at a time (CAP-5b): each calibration segment split evenly into windows `window.ms` to twice that long, each
+ * built from its readings and `window.marginMs` more each side (inside its segment) and keeping only its own grid samples; the readings are
+ * streamed (a cursor per camera), the raw and the track written a window at a time, so memory stays flat with the session's length. Each
+ * window learns its own lines, biases and bones. A segment shorter than two windows is one window: the result is the whole segment's.
+ *
  * Nothing is written outside <session>/truth/ (export writes where it's told, the caller's file).
  */
 
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const readline = require('readline');
+const { once } = require('events');
+const { Transform, Writable } = require('stream');
+const { pipeline } = require('stream/promises');
 const C = require('./captureCalib');
 const S = require('./captureScene');
 const T = require('./captureTruth');
@@ -32,7 +43,7 @@ const safeId = (id) => { if (!/^[A-Za-z0-9._-]+$/.test(String(id || '')) || /^\.
 const memMb = () => Math.round(process.memoryUsage().rss / 1e6);
 const pcts = (l) => ({ n: l.length, p50: r(C.quantile(l, 0.5), 1e3), p95: r(C.quantile(l, 0.95), 1e3) });
 
-const DEFAULTS = Object.freeze({ minVis: 0.5, hz: 60, lines: { k: 3, minPx: 15 }, track: { accel: 25, maxGapMs: 150 }, swaps: true });
+const DEFAULTS = Object.freeze({ minVis: 0.5, hz: 60, lines: { k: 3, minPx: 15 }, track: { accel: 25, maxGapMs: 150 }, swaps: true, window: { ms: 300000, marginMs: 3000 } });
 
 /** A camera's reader rows (the header dropped). */
 const rowsOf = (sessionDir, readId, k) => readLines(path.join(sessionDir, 'read', safeId(readId), `cam-${k}.jsonl.gz`)).filter((x) => x.n != null && Number.isFinite(x.at));
@@ -75,41 +86,142 @@ function plantSwaps(tracks, perMille, seed = 5) {
     });
 }
 
-/**
- * A camera's rows whose exposure is inside the segment: its exposure time on the front clock (session time `at` less the camera's offset
- * d, as gridOf takes it), in [from, to). The segments' bounds are on that clock: driftCheck splits at the front camera's frame times (the
- * front's d is 0). So a grid sample near a bump never takes a bumped camera's frame from the other side of it (CAP-5 review).
- */
-const inSegment = (rows, seg, d) => rows.filter((x) => (seg.from == null || x.at - d >= seg.from) && (seg.to == null || x.at - d < seg.to));
+/* ---- Windows (CAP-5b): the session a few minutes at a time ---------------------------------------------------------------------------- */
 
-/** The truth for cameras ks: per calibration segment (a bumped camera's before and after), the passes; the segments' grids share the clock. */
-function runTruth(sessionDir, readId, cal, ks, settings) {
-    const t0 = Date.now();
-    const segs = cal.segments && cal.segments.length ? cal.segments : [{ from: null, to: null, cameras: cal.cameras }];
-    const out = [];
-    let tLoad = 0;
-    for (const seg of segs) {
-        const cams = camsOf(cal, ks, seg);
-        const tl = Date.now();
-        const tracks = ks.map((k, c) => T.readTrack(inSegment(rowsOf(sessionDir, readId, k), seg, cams[c].d), cams[c], { minVis: settings.minVis }));
-        tLoad += Date.now() - tl;
-        const planted = settings.plantSwaps ? plantSwaps(tracks, settings.plantSwaps) : null;
-        const res = T.buildTruth(tracks, cams, { hz: settings.hz, from: seg.from == null ? -Infinity : seg.from, to: seg.to == null ? Infinity : seg.to, lines: settings.lines, track: settings.track, swaps: settings.swaps, despike: settings.despike });
-        out.push({ seg, cams, tracks, planted, res });
-    }
-    return { parts: out, ms: { load: tLoad, total: Date.now() - t0 }, rssMb: memMb() };
+/** What the truth reads of a reader row (readTrack, and the noise fit's readingPoints): the rest (world points, stamps) is dropped. */
+const slim = (x) => ({ n: x.n, row: x.row, at: x.at, w: x.w, h: x.h, pose: x.pose && x.pose.img ? { img: x.pose.img } : null, hands: x.hands ? x.hands.map((h) => ({ img: h.img, score: h.score, label: h.label })) : null });
+
+/** A camera's reader rows streamed from its gzip a line at a time (the header and rows without a time dropped), never the whole file. */
+async function* rowStream(file) {
+    const src = fs.createReadStream(file), gz = zlib.createGunzip();
+    src.on('error', (e) => gz.destroy(e));
+    const lines = readline.createInterface({ input: src.pipe(gz), crlfDelay: Infinity });
+    try {
+        for await (const line of lines) {
+            if (!line) continue;
+            const x = JSON.parse(line);
+            if (x.n != null && Number.isFinite(x.at)) yield slim(x);
+        }
+    } finally { lines.close(); src.destroy(); gz.destroy(); }
 }
 
-/** The parts' series on one grid (the segments are on one 60 Hz clock): the frame lines with global sample numbers. */
+/**
+ * A camera's rows for windows in time order: take(lo, hi, d, next) reads on until a row's exposure (at - d) is `slackMs` past hi (rows a
+ * little out of order still land), returns the rows (file order) whose exposure is in [lo, hi), and keeps only those from the next
+ * window's lo on: the margin the windows share.
+ */
+function cursorOf(file, slackMs = 1000) {
+    const it = rowStream(file);
+    let buf = [], done = false, last = -Infinity;
+    return {
+        async take(lo, hi, d, next) {
+            while (!done && !(last - d >= hi + slackMs)) {
+                const x = await it.next();
+                if (x.done) { done = true; break; }
+                buf.push(x.value);
+                if (x.value.at > last) last = x.value.at;
+            }
+            const out = buf.filter((x) => x.at - d >= lo && x.at - d < hi);
+            buf = buf.filter((x) => x.at - d >= next - slackMs);
+            return out;
+        },
+        close: () => it.return(),
+    };
+}
+
+/** A camera's first and last rows' session times: its gzip read through, only its head and its tail parsed. */
+async function spanOf(file) {
+    const HEAD = 1 << 18, TAIL = 1 << 16, head = [], tail = [];
+    let headLen = 0, tailLen = 0;
+    const src = fs.createReadStream(file), gz = zlib.createGunzip();
+    src.on('error', (e) => gz.destroy(e));
+    for await (const b of src.pipe(gz)) {
+        if (headLen < HEAD) { head.push(b); headLen += b.length; }
+        tail.push(b); tailLen += b.length;
+        while (tailLen - tail[0].length >= TAIL) tailLen -= tail.shift().length;
+    }
+    // (A line cut at either end isn't JSON, or isn't a row: skipped.)
+    const ats = (buf) => buf.toString('utf8').split('\n').map((l) => { try { const x = JSON.parse(l); return x && x.n != null && Number.isFinite(x.at) ? x.at : null; } catch { return null; } }).filter((x) => x != null);
+    const h = ats(Buffer.concat(head)), t = ats(Buffer.concat(tail));
+    return [h.length ? Math.min(...h) : Infinity, t.length ? Math.max(...t) : -Infinity];
+}
+
+/**
+ * The windows: each segment, over the time the cameras saw (`span`, on the front clock), split evenly into windows `ms` to 2·`ms` long
+ * (one when shorter); the segment's own bounds are its first and last windows' outer ones. A window keeps [from, to) and is built from
+ * [lo, hi): `marginMs` more each side, inside its segment.
+ */
+function windowsOf(segs, span, { ms = 300000, marginMs = 3000 } = {}) {
+    const out = [];
+    segs.forEach((seg, si) => {
+        const from = seg.from == null ? -Infinity : seg.from, to = seg.to == null ? Infinity : seg.to;
+        const a = Math.max(from, span[0]), b = Math.min(to, span[1]);
+        const n = b > a ? Math.max(1, Math.floor((b - a) / ms)) : 1, edge = (q) => (q === 0 ? from : q === n ? to : a + ((b - a) * q) / n);
+        for (let q = 0; q < n; q += 1) {
+            const w0 = edge(q), w1 = edge(q + 1);
+            out.push({ si, seg, q, from: w0, to: w1, lo: q === 0 ? from : Math.max(from, w0 - marginMs), hi: q === n - 1 ? to : Math.min(to, w1 + marginMs) });
+        }
+    });
+    return out;
+}
+
+/** The grid's sample number at or after time x (the grid is on multiples of its step, as gridOf makes it). */
+const kOf = (x, step) => (Number.isFinite(x) ? Math.ceil(x / step) : x);
+
+/** The samples a window keeps of its grid: [a, b) local, by sample number, so the windows tile the session's grid with nothing twice. */
+function keepOf(grid, win) {
+    if (!(grid.n > 0)) return { a: 0, b: 0, k0: 0, from: win.from, to: win.to };
+    const k0 = Math.round(grid.t0 / grid.step);
+    const a = Math.max(0, Math.min(grid.n, kOf(win.from, grid.step) - k0)), b = Math.max(a, Math.min(grid.n, kOf(win.to, grid.step) - k0));
+    return { a, b, k0, from: win.from, to: win.to };
+}
+
+/**
+ * The session's windows in time order for cameras ks: fn(win, cams, rows) with each window's segment cameras and each camera's rows whose
+ * exposure (at - d, the segment's d) is in the window's [lo, hi). A camera's frame is used only in the segment its exposure time is in.
+ */
+async function eachWindow(sessionDir, readId, cal, ks, settings, fn) {
+    const segs = cal.segments && cal.segments.length ? cal.segments : [{ from: null, to: null, cameras: cal.cameras }];
+    const files = ks.map((k) => path.join(sessionDir, 'read', safeId(readId), `cam-${k}.jsonl.gz`));
+    const whole = camsOf(cal, ks), spans = await Promise.all(files.map(spanOf));
+    const span = [Math.min(...spans.map((x, c) => x[0] - whole[c].d)), Math.max(...spans.map((x, c) => x[1] - whole[c].d))];
+    const wins = windowsOf(segs, span, settings.window || DEFAULTS.window);
+    const cur = files.map((f) => cursorOf(f));
+    try {
+        for (let w = 0; w < wins.length; w += 1) {
+            const win = wins[w], cams = camsOf(cal, ks, win.seg), next = w + 1 < wins.length ? wins[w + 1].lo : Infinity, rows = [];
+            for (let c = 0; c < ks.length; c += 1) rows.push(await cur[c].take(win.lo, win.hi, cams[c].d, next));
+            await fn({ ...win, w, of: wins.length, files }, cams, rows);
+        }
+    } finally { for (const c of cur) await c.close(); }
+}
+
+/** One window's truth (the passes as they are): its rows as tracks (the rows let go), the grid over [lo, hi), the samples it keeps. */
+function buildPart(win, cams, rows, settings) {
+    const tracks = rows.map((list, c) => T.readTrack(list, cams[c], { minVis: settings.minVis }));
+    rows.length = 0;
+    const planted = settings.plantSwaps ? plantSwaps(tracks, settings.plantSwaps) : null;
+    const res = T.buildTruth(tracks, cams, { hz: settings.hz, from: win.lo, to: win.hi, lines: settings.lines, track: settings.track, swaps: settings.swaps, despike: settings.despike });
+    return { seg: win.seg, win, cams, tracks, planted, res, keep: keepOf(res.grid, win) };
+}
+
+/** Every window's part, kept (for the tests and small sessions: the memory isn't flat). */
+async function runTruth(sessionDir, readId, cal, ks, settings) {
+    const t0 = Date.now(), parts = [];
+    await eachWindow(sessionDir, readId, cal, ks, settings, (win, cams, rows) => { parts.push(buildPart(win, cams, rows, settings)); });
+    return { parts, ms: { total: Date.now() - t0 }, rssMb: memMb() };
+}
+
+/** The parts' kept samples on one grid (the windows are on one 60 Hz clock): a series with the session's sample numbers. */
 function merged(parts, key) {
-    const grid0 = parts[0].res.grid;
-    let t0 = Math.min(...parts.map((p) => p.res.grid.t0)), end = Math.max(...parts.map((p) => p.res.grid.t0 + (p.res.grid.n - 1) * p.res.grid.step));
-    if (!Number.isFinite(t0)) { t0 = 0; end = -1; }
-    const grid = { hz: grid0.hz, step: grid0.step, t0, n: Math.max(0, Math.round((end - t0) / grid0.step) + 1) };
+    const kept = parts.filter((p) => p.keep.b > p.keep.a), step = parts[0].res.grid.step;
+    if (!kept.length) return { grid: { hz: parts[0].res.grid.hz, step, t0: 0, n: 0 }, s: T.newSeries(0) };
+    const p0 = kept[0], t0 = p0.res.grid.t0 + p0.keep.a * step, k0 = p0.keep.k0 + p0.keep.a, last = kept[kept.length - 1];
+    const grid = { hz: p0.res.grid.hz, step, t0, n: last.keep.k0 + last.keep.b - k0 };
     const s = T.newSeries(grid.n);
-    for (const p of parts) {
-        const off = Math.round((p.res.grid.t0 - t0) / grid.step), src = p.res[key];
-        for (let i = 0; i < src.n; i += 1) {
+    for (const p of kept) {
+        const src = p.res[key], off = p.keep.k0 - k0;
+        for (let i = p.keep.a; i < p.keep.b; i += 1) {
             const a = i * T.NJ, b = (i + off) * T.NJ;
             for (let j = 0; j < T.NJ; j += 1) {
                 if (!(src.sig[a + j] > 0) && !src.flags[a + j]) continue;
@@ -119,6 +231,50 @@ function merged(parts, key) {
         }
     }
     return { grid, s };
+}
+
+/** A gzip output fed text a window at a time: a new file (0600) in the truth's part folder, or only counted (--no-write). */
+function gzOut(file) {
+    const gz = zlib.createGzip();
+    let bytes = 0;
+    const count = new Transform({ transform(b, _, cb) { bytes += b.length; cb(null, b); } });
+    const sink = file ? fs.createWriteStream(file, { mode: 0o600, flags: 'wx' }) : new Writable({ write(_, __, cb) { cb(); } });
+    const done = pipeline(gz, count, sink);
+    done.catch(() => {});
+    return {
+        async write(text) { if (!gz.write(text)) await Promise.race([once(gz, 'drain'), done]); },
+        async end() { gz.end(); await done; return bytes; },
+    };
+}
+
+/**
+ * The session's frame lines, a window's kept samples at a time: numbered on the session's grid from the first kept sample (merged's grid),
+ * a gap between segments written as empty samples, each sample once. Also each joint's truth count for the coverage.
+ */
+function seriesWriter(outs) {
+    const G = { t0: null, k0: 0, n: 0, step: null, hz: null }, cov = { raw: new Float64Array(T.NJ), track: new Float64Array(T.NJ) }, SLICE = 3600;
+    const put = async (s, grid, from, to, i0) => {
+        for (let x = from; x < to; x += SLICE) {
+            const y = Math.min(to, x + SLICE), o = { from: x, to: y, i0: i0 + x - from, t0: G.t0 };
+            await outs.raw.write(T.frameLines(s.raw, grid, o));
+            await outs.track.write(T.frameLines(s.track, grid, o));
+        }
+    };
+    return {
+        G, cov,
+        async add(part) {
+            const { res, keep } = part, { grid } = res;
+            if (keep.b <= keep.a) return;
+            if (G.t0 == null) Object.assign(G, { t0: grid.t0 + keep.a * grid.step, k0: keep.k0 + keep.a, step: grid.step, hz: grid.hz });
+            const g = keep.k0 + keep.a - G.k0;
+            if (g < G.n) throw new Error(`windows overlap at sample ${g}`);
+            if (g > G.n) { const gap = T.newSeries(g - G.n); await put({ raw: gap, track: gap }, grid, 0, gap.n, G.n); }
+            await put({ raw: res.raw, track: res.track }, grid, keep.a, keep.b, g);
+            for (let i = keep.a; i < keep.b; i += 1) for (let j = 0; j < T.NJ; j += 1) { if (T.isTruth(res.raw, i, j)) cov.raw[j] += 1; if (T.isTruth(res.track, i, j)) cov.track[j] += 1; }
+            G.n = g + keep.b - keep.a;
+        },
+        coverage: (key) => Object.fromEntries(T.ORDER.map((j) => [T.JOINT_NAMES[j], G.n ? cov[key][j] / G.n : 0])),
+    };
 }
 
 /* ---- Against a made scene's truth ------------------------------------------------------------------------------------------------------ */
@@ -164,9 +320,23 @@ function crossOrder(e1, w1, e2, w2, f) {
  * drops, the swaps fixed and the hands sided right.
  */
 function score(sessionDir, run, ks, fk = ks[0]) {
-    const truth = readJson(path.join(sessionDir, 'truth.json'));
+    const sc = scorer(sessionDir, ks, fk);
+    for (const part of run.parts) sc.add(part);
+    return sc.result();
+}
+
+/** The scene's truth and its noise events, read once for every scorer of a run. */
+function sceneOf(sessionDir) {
     const evFile = path.join(sessionDir, 'noise-events.jsonl.gz');
-    const events = fs.existsSync(evFile) ? new Map(readLines(evFile).map((e) => [`${e.k}:${e.n}`, e])) : null;
+    return { truth: readJson(path.join(sessionDir, 'truth.json')), events: fs.existsSync(evFile) ? new Map(readLines(evFile).map((e) => [`${e.k}:${e.n}`, e])) : null };
+}
+
+/**
+ * score a window at a time (CAP-5b): add(part) takes a window's kept samples and the frames exposed in its [from, to); result() the
+ * totals. What it holds grows with the session (each sample's errors, for the percentiles) besides the scene's own truth.json.
+ */
+function scorer(sessionDir, ks, fk = ks[0], scene = sceneOf(sessionDir)) {
+    const { truth, events } = scene;
     // (The track is in the calibration front's axes and on its clock, whichever cameras made it: fk is that front.)
     const front = truth.cameras.find((c) => c.k === fk), NOEV = { swapped: false, misread: [] };
     const G = ['head', 'shoulder', 'elbow', 'wrist', 'knuckle', 'hand', 'hip'];
@@ -189,14 +359,15 @@ function score(sessionDir, run, ks, fk = ks[0]) {
     };
     const swaps = { scene: 0, planted: 0, was: 0, fixed: 0, falseFrames: 0, frames: 0 };
     const bySeg = [];
-    for (const part of run.parts) {
+    const add = (part) => {
         const { res, cams, tracks, planted } = part, { grid, raw, track } = res;
+        const keep = part.keep || { a: 0, b: grid.n, from: part.seg.from == null ? -Infinity : part.seg.from, to: part.seg.to == null ? Infinity : part.seg.to };
         const after = part.seg.from != null, L = lags(truth, tracks, ks), best = bestScale(truth, cams, ks, fk, after);
         const lag0 = L[0].lag - cams[0].d; // (the front clock's lag, from the first camera here: its lag less its offset)
-        const inSeg = (tau) => (part.seg.from == null || tau >= part.seg.from) && (part.seg.to == null || tau < part.seg.to);
-        bySeg.push({ from: part.seg.from, to: part.seg.to, bestScale: r(best, 1e5) });
+        const inSeg = (tau) => tau >= keep.from && tau < keep.to;
+        bySeg.push({ from: fin(keep.from), to: fin(keep.to), bestScale: r(best, 1e5) });
         const toFront = (X) => C.add(C.mulRv(front.R, X), front.t), up = C.mulRv(front.R, [0, 1, 0]);
-        for (let i = 0; i < grid.n; i += 1) {
+        for (let i = keep.a; i < keep.b; i += 1) {
             const Tt = S.truthAt(truth.track, grid.t0 + i * grid.step - lag0);
             if (!Tt || !Tt.pose) continue;
             const tp = (j) => (j < T.POSE_N ? Tt.pose[j] && toFront(Tt.pose[j]) : (() => { const s = j < T.HAND0.r ? 'l' : 'r', h = Tt.hands[s]; return h ? toFront(h[j - T.HAND0[s]]) : null; })());
@@ -253,7 +424,7 @@ function score(sessionDir, run, ks, fk = ks[0]) {
             }
         }
         // (Misreads, swaps, hands: per camera reading, from the scene's noise events.)
-        if (!events) continue;
+        if (!events) return;
         tracks.forEach((tr, c) => {
             const k = ks[c], tc = truth.cameras.find((x) => x.k === k), scam = after && tc.bump ? { ...tc, R: tc.bump.R, t: tc.bump.t } : tc;
             for (let i = 0; i < tr.n; i += 1) {
@@ -294,33 +465,36 @@ function score(sessionDir, run, ks, fk = ks[0]) {
                 }
             }
         });
-    }
-    const rate = (a, b) => (b ? r(a / b, 1e4) : null);
-    const sum = (cells) => cells.reduce((o, x) => { for (const k of Object.keys(o)) o[k] += x[k]; return o; }, cell());
-    const rates = (x) => ({ ...x, caughtRate: rate(x.caught, x.misread), falseRate: rate(x.dropped, x.clean), calledCaughtRate: rate(x.caughtCalled, x.misread), calledFalseRate: rate(x.called, x.clean), conflictRate: rate(x.conflict, x.clean) });
-    const groups = (l) => Object.fromEntries(G.map((g, gi) => [g, pcts(l[gi])]));
-    const all = (key) => pcts([...err[key][2], ...err[key][3]]);
-    return {
-        units: 'cm, at the true scale (the camera centres\' best fit); shoulderScale: as solved', segments: bySeg,
-        wristElbow: { track: all('track'), raw: all('raw'), bridged: all('bridged'), shoulderScale: all('shoulderScale') },
-        joints: Object.fromEntries([...joint].map(([j, l]) => [T.JOINT_NAMES[j], pcts(l)])),
-        groups: { track: groups(err.track), raw: groups(err.raw), bridged: groups(err.bridged) },
-        crossing: {
-            ...cross, orderRight: rate(cross.right, cross.measured), orderRightGap2cm: rate(cross.rightGap2cm, cross.measuredGap2cm),
-            seenByTwo: { ...seen.two, coverage: rate(seen.two.measured, seen.two.n), truthCoverage: rate(seen.two.truth, seen.two.n), orderRight: rate(seen.two.right, seen.two.measured) },
-            seenByTwoClean: { ...seen.twoClean, coverage: rate(seen.twoClean.measured, seen.twoClean.n), truthCoverage: rate(seen.twoClean.truth, seen.twoClean.n), orderRight: rate(seen.twoClean.right, seen.twoClean.measured) },
-            seenByFewer: { ...seen.fewer, coverage: rate(seen.fewer.measured, seen.fewer.n), orderRight: rate(seen.fewer.right, seen.fewer.measured) },
-        },
-        misreads: {
-            pose: rates(catches.pose), hand: rates(catches.hand),
-            byGroup: Object.fromEntries(G.map((g, gi) => [g, rates(catches.byGroup[gi])])),
-            all: rates(sum([catches.pose, catches.hand])),
-            // (The hips: the paper reader misreads 90% of them, so they're shown apart; the line is taken without them.)
-            allButHips: rates(sum(G.map((g, gi) => catches.byGroup[gi]).filter((_, gi) => G[gi] !== 'hip'))),
-        },
-        handsSidedRight: rate(catches.handSided.right, catches.handSided.n),
-        swaps: { ...swaps, fixedRate: rate(swaps.fixed, swaps.was), falseRate: rate(swaps.falseFrames, swaps.frames) },
     };
+    const result = () => {
+        const rate = (a, b) => (b ? r(a / b, 1e4) : null);
+        const sum = (cells) => cells.reduce((o, x) => { for (const k of Object.keys(o)) o[k] += x[k]; return o; }, cell());
+        const rates = (x) => ({ ...x, caughtRate: rate(x.caught, x.misread), falseRate: rate(x.dropped, x.clean), calledCaughtRate: rate(x.caughtCalled, x.misread), calledFalseRate: rate(x.called, x.clean), conflictRate: rate(x.conflict, x.clean) });
+        const groups = (l) => Object.fromEntries(G.map((g, gi) => [g, pcts(l[gi])]));
+        const all = (key) => pcts([...err[key][2], ...err[key][3]]);
+        return {
+            units: 'cm, at the true scale (the camera centres\' best fit); shoulderScale: as solved', segments: bySeg,
+            wristElbow: { track: all('track'), raw: all('raw'), bridged: all('bridged'), shoulderScale: all('shoulderScale') },
+            joints: Object.fromEntries([...joint].map(([j, l]) => [T.JOINT_NAMES[j], pcts(l)])),
+            groups: { track: groups(err.track), raw: groups(err.raw), bridged: groups(err.bridged) },
+            crossing: {
+                ...cross, orderRight: rate(cross.right, cross.measured), orderRightGap2cm: rate(cross.rightGap2cm, cross.measuredGap2cm),
+                seenByTwo: { ...seen.two, coverage: rate(seen.two.measured, seen.two.n), truthCoverage: rate(seen.two.truth, seen.two.n), orderRight: rate(seen.two.right, seen.two.measured) },
+                seenByTwoClean: { ...seen.twoClean, coverage: rate(seen.twoClean.measured, seen.twoClean.n), truthCoverage: rate(seen.twoClean.truth, seen.twoClean.n), orderRight: rate(seen.twoClean.right, seen.twoClean.measured) },
+                seenByFewer: { ...seen.fewer, coverage: rate(seen.fewer.measured, seen.fewer.n), orderRight: rate(seen.fewer.right, seen.fewer.measured) },
+            },
+            misreads: {
+                pose: rates(catches.pose), hand: rates(catches.hand),
+                byGroup: Object.fromEntries(G.map((g, gi) => [g, rates(catches.byGroup[gi])])),
+                all: rates(sum([catches.pose, catches.hand])),
+                // (The hips: the paper reader misreads 90% of them, so they're shown apart; the line is taken without them.)
+                allButHips: rates(sum(G.map((g, gi) => catches.byGroup[gi]).filter((_, gi) => G[gi] !== 'hip'))),
+            },
+            handsSidedRight: rate(catches.handSided.right, catches.handSided.n),
+            swaps: { ...swaps, fixedRate: rate(swaps.fixed, swaps.was), falseRate: rate(swaps.falseFrames, swaps.frames) },
+        };
+    };
+    return { add, result };
 }
 
 /** The closest points of segments AB and CD. */
@@ -340,7 +514,77 @@ function settingsOf(ks) {
     return { ...DEFAULTS, despike: opt('despike', 'hands'), cams: ks, plantSwaps: opt('plant-swaps') ? Number(opt('plant-swaps')) : 0 };
 }
 
-function run(sessionDir, readId) {
+const fin = (x) => (Number.isFinite(x) ? x : null);
+const rv = (v) => (Array.isArray(v) ? v.map(rv) : v == null || typeof v !== 'object' ? r(v) : rl(v));
+const rl = (o) => Object.fromEntries(Object.entries(o).map(([k2, v]) => [k2, rv(v)]));
+
+/**
+ * The truth a window at a time: each window built, its kept samples written to the raw and the track (into `box`, a T.openTruth part
+ * folder, or only counted), scored when `scored`; the noise model and the residual pattern from the first window (its rows read again);
+ * meta.json, noise.json and score.json written into `box` at the end. Returns { meta, sc, noise, pattern }.
+ */
+async function truthOf(sessionDir, readId, cal, ks, settings, { box = null, scored = false, calibId = cal.id } = {}) {
+    const t0 = Date.now(), id = T.truthId(readId, calibId, settings);
+    const outs = { raw: gzOut(box && box.fileOf('raw.jsonl.gz')), track: gzOut(box && box.fileOf('track.jsonl.gz')) };
+    const series = seriesWriter(outs), sc = scored ? scorer(sessionDir, ks, cal.front) : null;
+    const wins = [], segs = [], ms = { load: 0, build: 0, write: 0, noise: 0, score: 0 };
+    let noise = null, pattern = null, cams0 = null, rssMb = memMb(), tl = Date.now();
+    await eachWindow(sessionDir, readId, cal, ks, settings, async (win, cams, rows) => {
+        ms.load += Date.now() - tl;
+        let tm = Date.now();
+        const part = buildPart(win, cams, rows, settings), { res, keep } = part;
+        ms.build += Date.now() - tm; tm = Date.now();
+        await series.add(part);
+        ms.write += Date.now() - tm; tm = Date.now();
+        if (win.w === 0) {
+            // (The noise model and the residual pattern from the first window, its rows read again (one window's, not the session's); the
+            // bones from every window.)
+            cams0 = cams;
+            pattern = T.residualPattern(res, part.tracks, cams);
+            const again = [];
+            for (let c = 0; c < ks.length; c += 1) { const cu = cursorOf(win.files[c]); again.push(await cu.take(win.lo, win.hi, cams[c].d, Infinity)); await cu.close(); }
+            noise = T.noiseFrom(res, cams, (c) => again[c]);
+            ms.noise += Date.now() - tm; tm = Date.now();
+        }
+        if (sc) { sc.add(part); ms.score += Date.now() - tm; }
+        const n = keep.b - keep.a, gridT0 = n ? r(res.grid.t0 + keep.a * res.grid.step, 1e3) : null;
+        wins.push({
+            segment: win.si, from: fin(win.from), to: fin(win.to), gridT0, n, ms: res.ms, counts: res.counts,
+            lines: { first: rl(res.lines.first), final: rl(res.lines.final), retest: rl(res.lines.retest) },
+            bones: res.bones.filter((x) => x.len).map((x) => ({ a: T.JOINT_NAMES[x.a], b: T.JOINT_NAMES[x.b], n: x.n, lenM: r(x.len, 1e5), spreadM: r(x.spread, 1e5) })),
+        });
+        const sg = segs[win.si] || (segs[win.si] = { from: win.seg.from, to: win.seg.to, gridT0: null, n: 0, windows: 0, cameras: segCams(cams) });
+        if (sg.gridT0 == null) sg.gridT0 = gridT0;
+        sg.n += n; sg.windows += 1;
+        rssMb = Math.max(rssMb, memMb());
+        tl = Date.now();
+    });
+    const rawBytes = await outs.raw.end(), trackBytes = await outs.track.end(), G = series.G;
+    const meta = {
+        kind: 'lbcbot-capture-truth3d', v: T.TRUTH_V, id, reader: readId, calib: calibId, settings, session: path.basename(sessionDir), made: new Date().toISOString(),
+        units: 'metres at the calibration\'s scale, in the front camera\'s axes (x right, y down, z forward); t: ms on the front camera\'s session clock',
+        format: 'raw.jsonl.gz (the views\' own 3D at each grid sample, one-view guesses flagged) and track.jsonl.gz (the smoothed track, bones held): one JSON line a sample {i, t, j: [[joint, x, y, z, sigma, views, flags], ...]}; x, y, z and sigma in 0.1 mm integers; views: a bit per camera in `cameras` order; flags: the `flags` bits',
+        grid: { hz: G.hz || settings.hz, stepMs: r(G.step || 1000 / settings.hz, 1e6), t0: r(G.t0, 1e3), n: G.n },
+        // (The bit order and each camera's name and size; d here is the first segment's: each segment's own cameras are in `segments`.)
+        cameras: (cams0 || camsOf(cal, ks)).map((c, i) => ({ bit: i, k: c.k, name: c.name, fps: c.fps, w: c.w, h: c.h, d: c.d })),
+        joints: T.JOINT_NAMES, groups: T.GROUPS, flags: Object.fromEntries(Object.entries(T.F).map(([k, v]) => [k, { bit: v, means: T.FLAG_NAMES[v] }])), oneViewSigmaM: T.ONE_SIGMA_M,
+        segments: segs.filter(Boolean),
+        // (Per window, in time order: its bounds (null: its segment's open end), its kept samples; lines, counts and bones in the same order.)
+        windows: wins.map((w) => ({ segment: w.segment, from: w.from, to: w.to, gridT0: w.gridT0, n: w.n })),
+        bones: wins.map((w) => w.bones), lines: wins.map((w) => w.lines), counts: wins.map((w) => w.counts),
+        coverage: { raw: roundMap(series.coverage('raw')), track: roundMap(series.coverage('track')) },
+        cost: { loadMs: ms.load, buildMs: ms.build, writeMs: ms.write, passesMs: wins.map((w) => w.ms), noiseMs: ms.noise, scoreMs: ms.score, totalMs: Date.now() - t0, windows: wins.length, rssMb, rawBytes, trackBytes },
+    };
+    const result = sc ? sc.result() : null;
+    if (box) {
+        box.write('meta.json', JSON.stringify(meta, null, 1));
+        if (noise) box.write('noise.json', JSON.stringify({ kind: 'lbcbot-capture-noise', v: 1, from: id, model: noise.model, perJoint: noise.perJoint, pattern, bones: meta.bones }, null, 1));
+        if (result) box.write('score.json', JSON.stringify(result, null, 1));
+    }
+    return { meta, sc: result, noise, pattern };
+}
+
+async function run(sessionDir, readId) {
     const calibId = safeId(opt('calib'));
     const cal = readJson(path.join(sessionDir, 'calib', calibId, 'calib.json'));
     const ks = opt('cams') ? opt('cams').split(',').map(Number) : cal.cameras.map((c) => c.k);
@@ -349,45 +593,21 @@ function run(sessionDir, readId) {
     const id = T.truthId(readId, calibId, settings);
     // (A run with planted swaps is a test of sabotaged readings: never written as truth.)
     const noWrite = flag('no-write') || settings.plantSwaps > 0;
-    if (!noWrite && fs.existsSync(path.join(sessionDir, 'truth', id))) throw new Error(`${id} is written already`);
-    const t0 = Date.now();
-    const R = runTruth(sessionDir, readId, cal, ks, settings);
-    const tBuild = Date.now();
-    const raw = merged(R.parts, 'raw'), track = merged(R.parts, 'track');
-    const p0 = R.parts[0];
-    // (The noise model and the residual pattern, from the first part's cameras; the bones from every part.)
-    const noise = T.noiseFrom(p0.res, p0.cams, (c) => rowsOf(sessionDir, readId, ks[c]));
-    const pattern = T.residualPattern(p0.res, p0.tracks, p0.cams);
-    const tNoise = Date.now();
-    const sc = fs.existsSync(path.join(sessionDir, 'truth.json')) ? score(sessionDir, R, ks, cal.front) : null;
-    const tScore = Date.now();
-    const rawText = T.frameLines(raw.s, raw.grid), trackText = T.frameLines(track.s, track.grid);
-    const files = { 'raw.jsonl.gz': zlib.gzipSync(rawText), 'track.jsonl.gz': zlib.gzipSync(trackText) };
-    const rv = (v) => (Array.isArray(v) ? v.map(rv) : v == null || typeof v !== 'object' ? r(v) : rl(v));
-    const rl = (o) => Object.fromEntries(Object.entries(o).map(([k2, v]) => [k2, rv(v)]));
-    const counts = R.parts.map((p) => p.res.counts), linesOut = R.parts.map((p) => ({ first: rl(p.res.lines.first), final: rl(p.res.lines.final), retest: rl(p.res.lines.retest) }));
-    const meta = {
-        kind: 'lbcbot-capture-truth3d', v: T.TRUTH_V, id, reader: readId, calib: calibId, settings, session: path.basename(sessionDir), made: new Date().toISOString(),
-        units: 'metres at the calibration\'s scale, in the front camera\'s axes (x right, y down, z forward); t: ms on the front camera\'s session clock',
-        format: 'raw.jsonl.gz (the views\' own 3D at each grid sample, one-view guesses flagged) and track.jsonl.gz (the smoothed track, bones held): one JSON line a sample {i, t, j: [[joint, x, y, z, sigma, views, flags], ...]}; x, y, z and sigma in 0.1 mm integers; views: a bit per camera in `cameras` order; flags: the `flags` bits',
-        grid: { hz: raw.grid.hz, stepMs: r(raw.grid.step, 1e6), t0: r(raw.grid.t0, 1e3), n: raw.grid.n },
-        // (The bit order and each camera's name and size; d here is the first segment's: each segment's own cameras are in `segments`.)
-        cameras: p0.cams.map((c, i) => ({ bit: i, k: c.k, name: c.name, fps: c.fps, w: c.w, h: c.h, d: c.d })),
-        joints: T.JOINT_NAMES, groups: T.GROUPS, flags: Object.fromEntries(Object.entries(T.F).map(([k, v]) => [k, { bit: v, means: T.FLAG_NAMES[v] }])), oneViewSigmaM: T.ONE_SIGMA_M,
-        segments: R.parts.map((p) => ({ from: p.seg.from, to: p.seg.to, gridT0: r(p.res.grid.t0, 1e3), n: p.res.grid.n, cameras: segCams(p.cams) })),
-        bones: R.parts.map((p) => p.res.bones.filter((b) => b.len).map((b) => ({ a: T.JOINT_NAMES[b.a], b: T.JOINT_NAMES[b.b], n: b.n, lenM: r(b.len, 1e5), spreadM: r(b.spread, 1e5) }))),
-        lines: linesOut, counts,
-        coverage: { raw: roundMap(T.coverage(raw.s)), track: roundMap(T.coverage(track.s)) },
-        cost: { loadMs: R.ms.load, buildMs: tBuild - t0 - R.ms.load, passesMs: R.parts.map((p) => p.res.ms), noiseMs: tNoise - tBuild, scoreMs: tScore - tNoise, rssMb: R.rssMb, rawBytes: files['raw.jsonl.gz'].length, trackBytes: files['track.jsonl.gz'].length },
-    };
-    files['meta.json'] = JSON.stringify(meta, null, 1);
-    files['noise.json'] = JSON.stringify({ kind: 'lbcbot-capture-noise', v: 1, from: id, model: noise.model, perJoint: noise.perJoint, pattern, bones: meta.bones }, null, 1);
-    if (sc) files['score.json'] = JSON.stringify(sc, null, 1);
-    const dir = noWrite ? null : T.writeTruth(sessionDir, id, files);
+    const scored = !flag('no-score') && fs.existsSync(path.join(sessionDir, 'truth.json'));
+    const box = noWrite ? null : T.openTruth(sessionDir, id);
+    let out, dir = null;
+    try {
+        out = await truthOf(sessionDir, readId, cal, ks, settings, { box, scored, calibId });
+        if (box) dir = box.done();
+    } catch (e) {
+        if (box) box.abort();
+        throw e;
+    }
+    const { meta, sc } = out;
     const covKeys = ['left_elbow', 'right_elbow', 'left_wrist', 'right_wrist', 'left_hand.wrist', 'right_hand.middle_finger_mcp', 'nose', 'left_hip'];
-    const summary = { id, dir, coverage: Object.fromEntries(covKeys.map((k2) => [k2, [meta.coverage.raw[k2], meta.coverage.track[k2]]])), cost: meta.cost, lines: linesOut, counts, score: sc && { wristElbow: sc.wristElbow, joints: sc.joints, crossing: sc.crossing, misreads: sc.misreads, handsSidedRight: sc.handsSidedRight, swaps: sc.swaps, segments: sc.segments } };
+    const summary = { id, dir, coverage: Object.fromEntries(covKeys.map((k2) => [k2, [meta.coverage.raw[k2], meta.coverage.track[k2]]])), cost: meta.cost, lines: meta.lines, counts: meta.counts, score: sc && { wristElbow: sc.wristElbow, joints: sc.joints, crossing: sc.crossing, misreads: sc.misreads, handsSidedRight: sc.handsSidedRight, swaps: sc.swaps, segments: sc.segments } };
     console.log(JSON.stringify(summary, null, 1));
-    return { R, meta, sc, raw, track };
+    return out;
 }
 /** A segment's cameras for the meta, in bit order: each one's offset and its pose and lens as solved for that segment. */
 const segCams = (cams) => cams.map((c, i) => ({ bit: i, k: c.k, d: r(c.d, 1e4), R: c.R.map((x) => r(x, 1e7)), t: c.t.map((x) => r(x, 1e6)), f: r(c.f, 1e3), cx: r(c.cx, 1e3), cy: r(c.cy, 1e3), k1: r(c.k1, 1e6), k2: r(c.k2, 1e6) }));
@@ -395,44 +615,63 @@ const roundMap = (m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k,
 
 /* ---- Subsets: the cameras together, and each pair --------------------------------------------------------------------------------- */
 
-function subsets(sessionDir, readId) {
+/** Each joint's truth share over the windows' kept samples (T.coverage, a window at a time). */
+function covAcc() {
+    const k = new Float64Array(T.NJ);
+    let n = 0;
+    return {
+        add(p) { for (let i = p.keep.a; i < p.keep.b; i += 1) for (let j = 0; j < T.NJ; j += 1) if (T.isTruth(p.res.raw, i, j)) k[j] += 1; n += p.keep.b - p.keep.a; },
+        get: () => Object.fromEntries(T.ORDER.map((j) => [T.JOINT_NAMES[j], n ? k[j] / n : 0])),
+    };
+}
+
+async function subsets(sessionDir, readId) {
     const calibId = safeId(opt('calib'));
     const cal = readJson(path.join(sessionDir, 'calib', calibId, 'calib.json'));
     const ks = (opt('cams') || '0,1,2').split(',').map(Number);
     checkCalib(cal, ks);
     const settings = settingsOf(ks);
-    const hasTruth = fs.existsSync(path.join(sessionDir, 'truth.json'));
-    const full = runTruth(sessionDir, readId, cal, ks, settings);
-    const fullScore = hasTruth ? score(sessionDir, full, ks, cal.front) : null;
-    const truth = hasTruth ? readJson(path.join(sessionDir, 'truth.json')) : null;
-    const best = truth ? bestScale(truth, full.parts[0].cams, ks, cal.front) : 1;
-    const F = full.parts[0].res;
-    const out = { calib: calibId, cams: ks, all: { coverage: pickCov(T.coverage(F.raw)), score: fullScore && { wristElbow: fullScore.wristElbow, joints: fullScore.joints, crossing: fullScore.crossing.orderRight } }, pairs: [] };
+    const scene = fs.existsSync(path.join(sessionDir, 'truth.json')) ? sceneOf(sessionDir) : null;
+    const full = { sc: scene && scorer(sessionDir, ks, cal.front, scene), cov: covAcc() }, pairs = [];
     for (let a = 0; a < ks.length; a += 1) {
         for (let b = a + 1; b < ks.length; b += 1) {
             const pk = [ks[a], ks[b]];
-            const pr = runTruth(sessionDir, readId, cal, pk, settingsOf(pk));
-            const P = pr.parts[0].res, off = Math.round((P.grid.t0 - F.grid.t0) / F.grid.step);
-            const G = T.GROUPS.map(() => []), cov = {};
-            for (const j of T.ORDER) {
-                let inFull = 0, both = 0;
-                for (let i = 0; i < P.grid.n; i += 1) {
-                    const fi = i + off;
-                    if (fi < 0 || fi >= F.grid.n || !T.isTruth(F.raw, fi, j)) continue;
-                    inFull += 1;
-                    if (!T.isTruth(P.raw, i, j)) continue;
-                    both += 1;
-                    if (T.has(P.track, i, j) && T.has(F.track, fi, j)) G[T.groupOf(j)].push(C.norm(C.sub(T.at3(P.track, i, j), T.at3(F.track, fi, j))) * best * 100);
-                }
-                cov[T.JOINT_NAMES[j]] = inFull ? r(both / inFull, 1e3) : null;
-            }
-            const sc = hasTruth ? score(sessionDir, pr, pk, cal.front) : null;
-            out.pairs.push({
-                cams: pk, vsAllCm: Object.fromEntries(T.GROUPS.map((g, gi) => [g, pcts(G[gi])])), wristElbowVsAllCm: pcts([...G[2], ...G[3]]),
-                coverageOfAll: pickCov(cov), coverageAll: pickCov(T.coverage(P.raw)), score: sc && { wristElbow: sc.wristElbow, crossing: sc.crossing.orderRight },
-            });
+            pairs.push({ pk, idx: [a, b], settings: settingsOf(pk), sc: scene && scorer(sessionDir, pk, cal.front, scene), G: T.GROUPS.map(() => []), inFull: new Float64Array(T.NJ), both: new Float64Array(T.NJ), cov: covAcc() });
         }
     }
+    // (Window by window: the cameras together, then each pair from the same rows; each pair against all of them on the samples both keep.)
+    await eachWindow(sessionDir, readId, cal, ks, settings, (win, cams, rows) => {
+        const F = buildPart(win, cams, [...rows], settings), Fr = F.res;
+        const best = scene ? bestScale(scene.truth, F.cams, ks, cal.front, F.seg.from != null) : 1;
+        for (const p of pairs) {
+            const P = buildPart(win, camsOf(cal, p.pk, win.seg), p.idx.map((c) => rows[c]), p.settings), Pr = P.res, off = P.keep.k0 - F.keep.k0;
+            for (const j of T.ORDER) {
+                for (let i = P.keep.a; i < P.keep.b; i += 1) {
+                    const fi = i + off;
+                    if (fi < F.keep.a || fi >= F.keep.b || !T.isTruth(Fr.raw, fi, j)) continue;
+                    p.inFull[j] += 1;
+                    if (!T.isTruth(Pr.raw, i, j)) continue;
+                    p.both[j] += 1;
+                    if (T.has(Pr.track, i, j) && T.has(Fr.track, fi, j)) p.G[T.groupOf(j)].push(C.norm(C.sub(T.at3(Pr.track, i, j), T.at3(Fr.track, fi, j))) * best * 100);
+                }
+            }
+            if (p.sc) p.sc.add(P);
+            p.cov.add(P);
+        }
+        if (full.sc) full.sc.add(F);
+        full.cov.add(F);
+    });
+    const fullScore = full.sc && full.sc.result();
+    const out = {
+        calib: calibId, cams: ks, all: { coverage: pickCov(full.cov.get()), score: fullScore && { wristElbow: fullScore.wristElbow, joints: fullScore.joints, crossing: fullScore.crossing.orderRight } },
+        pairs: pairs.map((p) => {
+            const cov = Object.fromEntries(T.ORDER.map((j) => [T.JOINT_NAMES[j], p.inFull[j] ? r(p.both[j] / p.inFull[j], 1e3) : null])), sc = p.sc && p.sc.result();
+            return {
+                cams: p.pk, vsAllCm: Object.fromEntries(T.GROUPS.map((g, gi) => [g, pcts(p.G[gi])])), wristElbowVsAllCm: pcts([...p.G[2], ...p.G[3]]),
+                coverageOfAll: pickCov(cov), coverageAll: pickCov(p.cov.get()), score: sc && { wristElbow: sc.wristElbow, crossing: sc.crossing.orderRight },
+            };
+        }),
+    };
     console.log(JSON.stringify(out, null, 1));
 }
 /** The joints worth a line in a table: the face's nose, the arms, the hips, each hand's wrist and middle knuckle and index tip. */
@@ -475,7 +714,7 @@ function exportTrack(sessionDir, truthId) {
     console.log(JSON.stringify({ frames: frames.length, out }));
 }
 
-function main() {
+async function main() {
     const [cmd, sessionDir, id] = argv;
     if (cmd === 'run') return run(sessionDir, id);
     if (cmd === 'subsets') return subsets(sessionDir, id);
@@ -485,7 +724,7 @@ function main() {
 }
 
 if (require.main === module) {
-    try { main(); } catch (e) { console.error(process.env.TRUTH_DEBUG ? e.stack : e.message); process.exit(1); }
+    main().catch((e) => { console.error(process.env.TRUTH_DEBUG ? e.stack : e.message); process.exit(1); });
 }
 
-module.exports = { score, bestScale, crossOrder, closest, merged, runTruth, camsOf, checkCalib };
+module.exports = { score, scorer, bestScale, crossOrder, closest, merged, runTruth, truthOf, camsOf, checkCalib, windowsOf, keepOf, eachWindow, buildPart, DEFAULTS };

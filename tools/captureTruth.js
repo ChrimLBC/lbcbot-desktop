@@ -242,7 +242,9 @@ function gridOf(tracks, cams, { hz = 60, from = -Infinity, to = Infinity } = {})
     let a = Infinity, b = -Infinity;
     tracks.forEach((tr, c) => { if (tr.n) { a = Math.min(a, tr.at[0] - cams[c].d); b = Math.max(b, tr.at[tr.n - 1] - cams[c].d); } });
     a = Math.max(a, from); b = Math.min(b, to);
-    const step = 1000 / hz, t0 = Math.ceil(a / step) * step, n = Number.isFinite(a) && b >= t0 ? Math.floor((b - t0) / step) + 1 : 0;
+    // (By sample number: the last sample is floor(b / step) wherever the grid starts, so a window ending a session has the same last sample
+    // as the whole session (from a window's t0, (b - t0) / step can round down at a sample exactly on b).)
+    const step = 1000 / hz, k0 = Math.ceil(a / step), t0 = k0 * step, k1 = Math.floor(b / step), n = Number.isFinite(a) && k1 >= k0 ? k1 - k0 + 1 : 0;
     return { hz, step, t0, n };
 }
 
@@ -1194,18 +1196,19 @@ function truthId(readerId, calibId, settings, version = TRUTH_V) {
 
 /**
  * A series as frame lines (JSON Lines): each grid sample's time and its joints present, each [joint, x, y, z, σ, views, flags] with
- * x, y, z and σ in tenths of a millimetre (integers), views a bit per camera (the meta's camera list), flags the F bits.
+ * x, y, z and σ in tenths of a millimetre (integers), views a bit per camera (the meta's camera list), flags the F bits. A window's
+ * part (CAP-5b): its samples [from, to) as the session's samples i0, i0 + 1, ... on the session's grid from t0.
  */
-function frameLines(s, grid) {
+function frameLines(s, grid, { from = 0, to = s.n, i0 = 0, t0 = grid.t0 } = {}) {
     const out = [];
-    for (let i = 0; i < s.n; i += 1) {
-        const js = [];
+    for (let i = from; i < to; i += 1) {
+        const g = i0 + i - from, js = [];
         for (let j = 0; j < NJ; j += 1) {
             const x = i * NJ + j;
             if (!(s.sig[x] > 0)) continue;
             js.push([j, Math.round(s.X[x * 3] * 1e4), Math.round(s.X[x * 3 + 1] * 1e4), Math.round(s.X[x * 3 + 2] * 1e4), Math.max(1, Math.round(s.sig[x] * 1e4)), s.mask[x], s.flags[x]]);
         }
-        out.push(JSON.stringify({ i, t: Math.round((grid.t0 + i * grid.step) * 1000) / 1000, j: js }));
+        out.push(JSON.stringify({ i: g, t: Math.round((t0 + g * grid.step) * 1000) / 1000, j: js }));
     }
     return `${out.join('\n')}\n`;
 }
@@ -1231,6 +1234,23 @@ const inside = (p, root) => p === root || p.startsWith(root + path.sep);
 function writeTruth(sessionDir, id, files) {
     if (!NAME_RE.test(String(id || '')) || /^\.+$/.test(id)) throw new Error(`not a truth id: ${id}`);
     for (const name of Object.keys(files)) if (!NAME_RE.test(name) || /^\.+$/.test(name)) throw new Error(`not a file name: ${name}`);
+    const box = openTruth(sessionDir, id);
+    try {
+        for (const [name, data] of Object.entries(files)) box.write(name, data);
+        return box.done();
+    } catch (e) {
+        box.abort();
+        throw e;
+    }
+}
+
+/**
+ * writeTruth a file at a time (CAP-5b: the raw and the track are written a window at a time, never whole): the same checks, the hidden
+ * part folder made now; fileOf(name) a new file's path in it (for a stream: create it 0600, 'wx'), write(name, data) a whole file,
+ * done() renames it into place and returns the folder, abort() removes it.
+ */
+function openTruth(sessionDir, id) {
+    if (!NAME_RE.test(String(id || '')) || /^\.+$/.test(id)) throw new Error(`not a truth id: ${id}`);
     const session = fs.realpathSync.native(sessionDir);
     const top = path.join(session, 'truth');
     if (!fs.existsSync(top)) fs.mkdirSync(top, { mode: 0o700 });
@@ -1240,19 +1260,22 @@ function writeTruth(sessionDir, id, files) {
     if (fs.existsSync(dir)) throw new Error(`${id} is written already`);
     const part = path.join(realTop, `.${id}.part-${process.pid}`);
     fs.mkdirSync(part, { mode: 0o700 });
-    try {
-        for (const [name, data] of Object.entries(files)) {
-            const file = path.join(part, name);
-            if (!inside(file, part)) throw new Error(`not a file name: ${name}`);
-            fs.writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
-        }
-        if (fs.existsSync(dir)) throw new Error(`${id} is written already`);
-        fs.renameSync(part, dir);
-    } catch (e) {
-        fs.rmSync(part, { recursive: true, force: true });
-        throw e;
-    }
-    return dir;
+    const fileOf = (name) => {
+        if (!NAME_RE.test(name) || /^\.+$/.test(name)) throw new Error(`not a file name: ${name}`);
+        const file = path.join(part, name);
+        if (!inside(file, part) || fs.existsSync(file)) throw new Error(`not a file name: ${name}`);
+        return file;
+    };
+    return {
+        part, fileOf,
+        write: (name, data) => fs.writeFileSync(fileOf(name), data, { mode: 0o600, flag: 'wx' }),
+        done: () => {
+            if (fs.existsSync(dir)) throw new Error(`${id} is written already`);
+            fs.renameSync(part, dir);
+            return dir;
+        },
+        abort: () => fs.rmSync(part, { recursive: true, force: true }),
+    };
 }
 
 module.exports = {
@@ -1260,5 +1283,5 @@ module.exports = {
     readTrack, put, exchange, swapPose, flipHands, sampleOk, newSample, viewsAt, viewOf, pointOf, upOf, handed,
     gridOf, sessionLines, pairLine, biasPass, swapPass, pathResidual, pathPass, offPath, despike, catchPass, unconflict, newSeries, has, isTruth, at3, set3, gridPass,
     smoothAxis, ldlSolve, sessionBones, holdBones, trackOf, trackAt, sideHands, handPass, retest, guessOnes, buildTruth,
-    coverage, viewAngles, residualPattern, noiseFrom, truthId, frameLines, parseLines, writeTruth,
+    coverage, viewAngles, residualPattern, noiseFrom, truthId, frameLines, parseLines, writeTruth, openTruth,
 };
