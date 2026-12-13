@@ -98,7 +98,8 @@ jobs:
           $exe = Join-Path $dir 'LBCBot.exe'
           $info = (Get-Item $exe).VersionInfo
           Write-Output "installed: ProductVersion $($info.ProductVersion), FileVersion $($info.FileVersion)"
-          if ($info.ProductVersion -ne $want) { throw "installed $($info.ProductVersion), built $want" }
+          # electron-builder stamps FileVersion x.y.z and ProductVersion x.y.z.0 (seen on the runner, 12-13).
+          if ($info.FileVersion -ne $want -or $info.ProductVersion -ne "$want.0") { throw "installed $($info.FileVersion), built $want" }
           node tools/pack-verify.js $dir
           if ($LASTEXITCODE -ne 0) { throw 'the installed copy failed pack-verify' }
           $app = Start-Process $exe -ArgumentList '--inspect=9339' -PassThru
