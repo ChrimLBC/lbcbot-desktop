@@ -3,6 +3,7 @@ name: Release (Windows)
 # Tag-driven, not push-driven. A desktop release is a thing people download and keep, so it should be an
 # explicit act with a version attached — not a side effect of every commit to main. Also runnable by hand
 # from the Actions tab: a plain build for testing, or (r2_test) a dry run of the whole R2 publish under test/.
+# A hand run never publishes live, not even one started on a tag.
 on:
   push:
     tags:
@@ -26,9 +27,14 @@ jobs:
     permissions:
       # Needed to create the release and upload the installer to it.
       contents: write
+    # Two tags' runs never overlap, or the older one's latest.yml could land last and move the feed backwards.
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'release-windows-live' || format('release-windows-{0}', github.run_id) }}
+      cancel-in-progress: false
     env:
-      # Where the R2 steps write: the live feed on a tag, a throwaway folder on a dry run.
-      R2_PREFIX: ${{ startsWith(github.ref, 'refs/tags/v') && 'win' || format('test/{0}/win', github.run_id) }}
+      # Where the R2 steps write: the live feed only on a pushed tag. A hand run is never live, even one started
+      # on a tag: it writes a throwaway folder (per attempt, since the edge keeps an immutable file for a year).
+      R2_PREFIX: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'win' || format('test/{0}-{1}/win', github.run_id, github.run_attempt) }}
 
     steps:
       - uses: actions/checkout@v7
@@ -50,7 +56,7 @@ jobs:
       # nobody. That is exactly what v1.0.1 was. Writing the tag's version in here makes the two impossible to
       # drift — the committed package.json version stops being load-bearing.
       - name: Set version from tag
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
 
@@ -79,6 +85,36 @@ jobs:
       - name: Check the packed app
         run: node tools/pack-verify.js dist/win-unpacked
 
+      # Every build is installed silently as a person's would be (per user, no prompt) and started before anything
+      # is published: it must open its page (asar integrity and only-load-from-asar let it load) and ignore
+      # --inspect. The updater lives inside the app, so an app that doesn't start can't update its way out.
+      - name: Install and start the built installer
+        shell: pwsh
+        run: |
+          $want = node -p "require('./package.json').version"
+          $p = Start-Process (Resolve-Path 'dist\LBCBot-Setup.exe') -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the installer exited $($p.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\LBCBot'
+          $exe = Join-Path $dir 'LBCBot.exe'
+          $info = (Get-Item $exe).VersionInfo
+          Write-Output "installed: ProductVersion $($info.ProductVersion), FileVersion $($info.FileVersion)"
+          if ($info.ProductVersion -ne $want) { throw "installed $($info.ProductVersion), built $want" }
+          node tools/pack-verify.js $dir
+          if ($LASTEXITCODE -ne 0) { throw 'the installed copy failed pack-verify' }
+          $app = Start-Process $exe -ArgumentList '--inspect=9339' -PassThru
+          $deadline = (Get-Date).AddSeconds(90)
+          $page = $false
+          while (-not $page -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+            $page = @(Get-CimInstance Win32_Process -Filter "Name='LBCBot.exe'" | Where-Object { $_.CommandLine -match '--type=renderer' }).Count -gt 0
+          }
+          $debugPort = Get-NetTCPConnection -LocalPort 9339 -State Listen -ErrorAction SilentlyContinue
+          $alive = -not $app.HasExited
+          Get-Process LBCBot -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not $page) { throw "the installed app opened no page in 90 s (still running: $alive)" }
+          if ($debugPort) { throw '--inspect opened a debugger port: the inspect fuse is not off' }
+          Write-Output "started: a page opened, --inspect ignored"
+
       # Always available, tag or not — this is what makes workflow_dispatch useful for testing a build before
       # committing to a version number.
       - name: Upload build artifact
@@ -94,7 +130,7 @@ jobs:
       # tools/r2-feed.js has the layout. latest.yml goes up last, after every file it names is checked as served.
       # The credentials reach the AWS CLI only through this step's env; never echo them, and no `set -x` here.
       - name: Publish to R2
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.r2_test)
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.r2_test)
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -109,7 +145,7 @@ jobs:
       # reads to discover that a new version exists. This is electron-builder's own latest.yml (url: the bare
       # file name), not the R2 one.
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           files: |
@@ -123,7 +159,7 @@ jobs:
       # Keep the newest five version folders (semver), never the newest or this one. After both feeds are out,
       # so a failed prune holds back nothing.
       - name: Prune R2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -149,38 +185,6 @@ jobs:
           node tools/r2-feed.js seed --prefix "$R2_PREFIX" --names 1.2.0,1.3.2,1.3.9,1.3.10,1.3.11,1.3.12,notes
           node tools/r2-feed.js prune --prefix "$R2_PREFIX" --version "$V" --keep 5 --expect "$V,1.3.12,1.3.11,1.3.10,1.3.9"
 
-      # The served installer, installed silently as a person's would be (per user, no prompt), then started:
-      # it must open its page (asar integrity and only-load-from-asar let it load) and ignore --inspect.
-      - name: 'Dry run: install the served installer and start it'
-        if: github.event_name == 'workflow_dispatch' && inputs.r2_test
-        shell: pwsh
-        run: |
-          $want = node -p "require('./package.json').version"
-          $setup = Join-Path $env:RUNNER_TEMP 'LBCBot-Setup.exe'
-          Invoke-WebRequest "https://download.lbcbot.com/$env:R2_PREFIX/LBCBot-Setup.exe" -OutFile $setup -UserAgent 'lbcbot-release-check'
-          $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "the installer exited $($p.ExitCode)" }
-          $dir = Join-Path $env:LOCALAPPDATA 'Programs\LBCBot'
-          $exe = Join-Path $dir 'LBCBot.exe'
-          $info = (Get-Item $exe).VersionInfo
-          Write-Output "installed: ProductVersion $($info.ProductVersion), FileVersion $($info.FileVersion)"
-          if ($info.ProductVersion -ne $want) { throw "installed $($info.ProductVersion), built $want" }
-          node tools/pack-verify.js $dir
-          if ($LASTEXITCODE -ne 0) { throw 'the installed copy failed pack-verify' }
-          $app = Start-Process $exe -ArgumentList '--inspect=9339' -PassThru
-          $deadline = (Get-Date).AddSeconds(90)
-          $page = $false
-          while (-not $page -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Seconds 2
-            $page = @(Get-CimInstance Win32_Process -Filter "Name='LBCBot.exe'" | Where-Object { $_.CommandLine -match '--type=renderer' }).Count -gt 0
-          }
-          $debugPort = Get-NetTCPConnection -LocalPort 9339 -State Listen -ErrorAction SilentlyContinue
-          $alive = -not $app.HasExited
-          Get-Process LBCBot -ErrorAction SilentlyContinue | Stop-Process -Force
-          if (-not $page) { throw "the installed app opened no page in 90 s (still running: $alive)" }
-          if ($debugPort) { throw '--inspect opened a debugger port: the inspect fuse is not off' }
-          Write-Output "started: a page opened, --inspect ignored"
-
       - name: 'Dry run: delete test/<run>'
         if: always() && github.event_name == 'workflow_dispatch' && inputs.r2_test
         env:
@@ -188,4 +192,4 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         shell: bash
-        run: node tools/r2-feed.js delete --prefix "test/${GITHUB_RUN_ID}"
+        run: node tools/r2-feed.js delete --prefix "test/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

@@ -108,7 +108,8 @@ function aws(args, { json = false } = {}) {
         return json ? (out.trim() ? JSON.parse(out) : {}) : out;
     } catch (e) {
         // The CLI's own stderr only: the args hold no secret, and the endpoint (with the account id) lives in the env.
-        const why = (e.stderr && e.stderr.toString('utf8').trim()) || e.message;
+        // A connection error spells out the endpoint: take the account id out rather than lean on GitHub's masking.
+        const why = ((e.stderr && e.stderr.toString('utf8').trim()) || e.message).split(account).join('<account>');
         throw new Error(`aws ${args[0]} ${args[1]} failed: ${why}`);
     }
 }
@@ -150,13 +151,29 @@ async function served(url, { hash = false } = {}) {
     };
 }
 
+/** Cloudflare can answer a moment's 5xx, or a 404 it cached for a few minutes before the upload: try again before failing. */
+async function retried(what, fn, waits = [15, 30, 45, 60]) {
+    for (let i = 0; ; i += 1) {
+        try {
+            return await fn();
+        } catch (e) {
+            if (i >= waits.length) throw e;
+            console.log(`  ..   ${what}: ${e.message}; again in ${waits[i]} s`);
+            await new Promise((r) => { setTimeout(r, waits[i] * 1000); });
+        }
+    }
+}
+
 function expectHeader(name, got, want, url) {
     if (got !== want) throw new Error(`${url}: ${name} is "${got}", want "${want}"`);
 }
 
 async function checkServedFile(url, { sha512, size, cacheControl }) {
-    const s = await served(url, { hash: true });
-    if (s.size !== size || s.sha512 !== sha512) throw new Error(`${url}: served ${s.size} bytes that don't match latest.yml (${size})`);
+    const s = await retried(url, async () => {
+        const r = await served(url, { hash: true });
+        if (r.size !== size || r.sha512 !== sha512) throw new Error(`served ${r.size} bytes that don't match latest.yml (${size})`);
+        return r;
+    });
     expectHeader('Cache-Control', s.cacheControl, cacheControl, url);
     console.log(`  ok   ${url}  ${s.size} bytes, sha512 matches, ${s.cacheControl}`);
 }
@@ -181,30 +198,48 @@ async function publish({ prefix, dir }) {
     }
     console.log(`publish ${version} to ${prefix}/ (latest.yml's sha512 and size match ${file}, ${feed.size} bytes)`);
 
+    const base = `${PUBLIC_BASE}/${prefix}`;
     const folders = listFolders(prefix);
+    if (folders.includes(version)) {
+        // A re-run of a tag whose publish finished (say the GitHub step failed after it): another build of this version is the feed
+        // already. Leave it, once it is checked as served, so the re-run can go on to the GitHub release.
+        const live = await served(`${base}/latest.yml`).catch(() => null);
+        const liveInfo = live && yaml.load(live.body.toString('utf8'));
+        if (liveInfo && String(liveInfo.version) === version) {
+            const named = new URL(liveInfo.path, `${base}/`).href;
+            await checkServedFile(named, { sha512: liveInfo.sha512, size: liveInfo.files[0].size, cacheControl: IMMUTABLE });
+            console.log(`  ok   ${prefix}/ already serves ${version} (an earlier run's build): left as it is`);
+            return;
+        }
+    }
     const newer = newerThan(folders, version);
     if (newer.length) throw new Error(`${prefix}/ already has newer versions (${newer.join(', ')}): the feed would move backwards`);
     if (folders.includes(version) || folderHasObjects(`${prefix}/${version}/`)) {
         throw new Error(`${prefix}/${version}/ exists already. Versioned files never change (the edge may cache them for a year): tag a new version`);
     }
 
-    const base = `${PUBLIC_BASE}/${prefix}`;
     put(installer, `${prefix}/${version}/${file}`, IMMUTABLE, 'application/octet-stream');
     put(blockmap, `${prefix}/${version}/${file}.blockmap`, IMMUTABLE, 'application/octet-stream');
     await checkServedFile(`${base}/${version}/${file}`, { sha512: feed.sha512, size: feed.size, cacheControl: IMMUTABLE });
-    const bm = await served(`${base}/${version}/${file}.blockmap`);
+    const bm = await retried('blockmap', () => served(`${base}/${version}/${file}.blockmap`));
     if (bm.size !== fs.statSync(blockmap).size) throw new Error('the served blockmap differs from the built one');
     expectHeader('Cache-Control', bm.cacheControl, IMMUTABLE, `${base}/${version}/${file}.blockmap`);
 
     put(installer, `${prefix}/${file}`, NO_CACHE, 'application/octet-stream');
     await checkServedFile(`${base}/${file}`, { sha512: feed.sha512, size: feed.size, cacheControl: NO_CACHE });
 
-    // Last: only now does the feed name the new version, and every file it names is already served.
+    // Last: only now does the feed name the new version, and every file it names is already served. Checked for a newer version
+    // once more: a second tag's run may have finished while this one uploaded.
+    const newerNow = newerThan(listFolders(prefix), version);
+    if (newerNow.length) throw new Error(`${newerNow.join(', ')} arrived while this ran: latest.yml left alone`);
     const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'r2-feed-')), 'latest.yml');
     fs.writeFileSync(tmp, feed.text);
     put(tmp, `${prefix}/latest.yml`, NO_CACHE, 'text/yaml; charset=utf-8');
-    const y = await served(`${base}/latest.yml`);
-    if (y.body.toString('utf8') !== feed.text) throw new Error(`${base}/latest.yml is not the file just uploaded`);
+    const y = await retried('latest.yml', async () => {
+        const r = await served(`${base}/latest.yml`);
+        if (r.body.toString('utf8') !== feed.text) throw new Error(`${base}/latest.yml is not the file just uploaded`);
+        return r;
+    });
     expectHeader('Cache-Control', y.cacheControl, NO_CACHE, `${base}/latest.yml`);
     const named = new URL(yaml.load(feed.text).path, `${base}/`).href;
     if (named !== `${base}/${version}/${file}`) throw new Error(`latest.yml names ${named}, not the checked file`);

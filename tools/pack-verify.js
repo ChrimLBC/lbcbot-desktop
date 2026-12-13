@@ -79,7 +79,8 @@ async function verify(target) {
 
     let checked = 0;
     for (const rel of sourceJs.filter((p) => packedJs.includes(p))) {
-        const packed = asar.extractFile(archive, `src/${rel}`).toString('utf8');
+        // The archive's own separator: on Windows `src/main/x.js` isn't found, `src\\main\\x.js` is.
+        const packed = asar.extractFile(archive, path.join('src', ...rel.split('/'))).toString('utf8');
         const expected = minifySource(fs.readFileSync(path.join(ROOT, 'src', rel), 'utf8'), rel);
         if (packed !== expected) fail(`src/${rel} is not the minified source`);
         else if (COMMENT_LINE.test(packed) || packed.includes('sourceMappingURL')) fail(`src/${rel} still has a comment`);

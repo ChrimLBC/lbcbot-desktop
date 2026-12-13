@@ -233,7 +233,7 @@ are invisible to everyone who already has the app.
 
 | Key | What | Cache-Control |
 |---|---|---|
-| `win/<version>/LBCBot-Setup.exe` + `.blockmap` | that version, never replaced (a re-run of a tag is refused: tag a new version) | `public, max-age=31536000, immutable` |
+| `win/<version>/LBCBot-Setup.exe` + `.blockmap` | that version, never replaced (a re-run of a finished tag leaves it; a half-uploaded one is refused: tag a new version) | `public, max-age=31536000, immutable` |
 | `win/LBCBot-Setup.exe` | the website's download button | `no-cache` |
 | `win/latest.yml` | the feed (`FEED_URL` in `src/main/updater.js`), naming `<version>/LBCBot-Setup.exe` | `no-cache` |
 
@@ -242,8 +242,9 @@ points at a missing file. Then a prune keeps the newest five version folders by 
 CS-4 of the close-source plan the tag also publishes a GitHub release, for copies older than 1.3.24.
 
 **A dry run:** Actions → Release (Windows) → Run workflow on a branch, version `x.y.z` (above 1.3.12), `r2_test` on. It
-publishes under `test/<run>/win/`, checks it as served, prunes fake versions, installs the served installer silently
-and starts it, then deletes `test/<run>/`.
+publishes under `test/<run>-<attempt>/win/`, checks it as served, prunes fake versions, then deletes that folder. A hand run never
+publishes live, even one started on a tag. Every build, a tag's included, is installed silently on the runner and started
+before anything is published.
 
 **What ships:** `tools/pack-minify.js` (electron-builder's `beforePack`) writes every `src/` file to `.pack/src/`, each
 `.js` minified by esbuild with no comments, and that is what's packed; no source maps, nothing from `tools/` or
