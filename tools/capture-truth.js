@@ -75,6 +75,13 @@ function plantSwaps(tracks, perMille, seed = 5) {
     });
 }
 
+/**
+ * A camera's rows whose exposure is inside the segment: its exposure time on the front clock (session time `at` less the camera's offset
+ * d, as gridOf takes it), in [from, to). The segments' bounds are on that clock: driftCheck splits at the front camera's frame times (the
+ * front's d is 0). So a grid sample near a bump never takes a bumped camera's frame from the other side of it (CAP-5 review).
+ */
+const inSegment = (rows, seg, d) => rows.filter((x) => (seg.from == null || x.at - d >= seg.from) && (seg.to == null || x.at - d < seg.to));
+
 /** The truth for cameras ks: per calibration segment (a bumped camera's before and after), the passes; the segments' grids share the clock. */
 function runTruth(sessionDir, readId, cal, ks, settings) {
     const t0 = Date.now();
@@ -84,7 +91,7 @@ function runTruth(sessionDir, readId, cal, ks, settings) {
     for (const seg of segs) {
         const cams = camsOf(cal, ks, seg);
         const tl = Date.now();
-        const tracks = ks.map((k, c) => T.readTrack(rowsOf(sessionDir, readId, k), cams[c], { minVis: settings.minVis }));
+        const tracks = ks.map((k, c) => T.readTrack(inSegment(rowsOf(sessionDir, readId, k), seg, cams[c].d), cams[c], { minVis: settings.minVis }));
         tLoad += Date.now() - tl;
         const planted = settings.plantSwaps ? plantSwaps(tracks, settings.plantSwaps) : null;
         const res = T.buildTruth(tracks, cams, { hz: settings.hz, from: seg.from == null ? -Infinity : seg.from, to: seg.to == null ? Infinity : seg.to, lines: settings.lines, track: settings.track, swaps: settings.swaps, despike: settings.despike });
@@ -364,9 +371,10 @@ function run(sessionDir, readId) {
         units: 'metres at the calibration\'s scale, in the front camera\'s axes (x right, y down, z forward); t: ms on the front camera\'s session clock',
         format: 'raw.jsonl.gz (the views\' own 3D at each grid sample, one-view guesses flagged) and track.jsonl.gz (the smoothed track, bones held): one JSON line a sample {i, t, j: [[joint, x, y, z, sigma, views, flags], ...]}; x, y, z and sigma in 0.1 mm integers; views: a bit per camera in `cameras` order; flags: the `flags` bits',
         grid: { hz: raw.grid.hz, stepMs: r(raw.grid.step, 1e6), t0: r(raw.grid.t0, 1e3), n: raw.grid.n },
+        // (The bit order and each camera's name and size; d here is the first segment's: each segment's own cameras are in `segments`.)
         cameras: p0.cams.map((c, i) => ({ bit: i, k: c.k, name: c.name, fps: c.fps, w: c.w, h: c.h, d: c.d })),
         joints: T.JOINT_NAMES, groups: T.GROUPS, flags: Object.fromEntries(Object.entries(T.F).map(([k, v]) => [k, { bit: v, means: T.FLAG_NAMES[v] }])), oneViewSigmaM: T.ONE_SIGMA_M,
-        segments: R.parts.map((p) => ({ from: p.seg.from, to: p.seg.to, gridT0: r(p.res.grid.t0, 1e3), n: p.res.grid.n })),
+        segments: R.parts.map((p) => ({ from: p.seg.from, to: p.seg.to, gridT0: r(p.res.grid.t0, 1e3), n: p.res.grid.n, cameras: segCams(p.cams) })),
         bones: R.parts.map((p) => p.res.bones.filter((b) => b.len).map((b) => ({ a: T.JOINT_NAMES[b.a], b: T.JOINT_NAMES[b.b], n: b.n, lenM: r(b.len, 1e5), spreadM: r(b.spread, 1e5) }))),
         lines: linesOut, counts,
         coverage: { raw: roundMap(T.coverage(raw.s)), track: roundMap(T.coverage(track.s)) },
@@ -381,6 +389,8 @@ function run(sessionDir, readId) {
     console.log(JSON.stringify(summary, null, 1));
     return { R, meta, sc, raw, track };
 }
+/** A segment's cameras for the meta, in bit order: each one's offset and its pose and lens as solved for that segment. */
+const segCams = (cams) => cams.map((c, i) => ({ bit: i, k: c.k, d: r(c.d, 1e4), R: c.R.map((x) => r(x, 1e7)), t: c.t.map((x) => r(x, 1e6)), f: r(c.f, 1e3), cx: r(c.cx, 1e3), cy: r(c.cy, 1e3), k1: r(c.k1, 1e6), k2: r(c.k2, 1e6) }));
 const roundMap = (m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, r(v, 1e4)]));
 
 /* ---- Subsets: the cameras together, and each pair --------------------------------------------------------------------------------- */
