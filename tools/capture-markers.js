@@ -6,8 +6,8 @@
  * on a made scene, triangulate them into the sticker truth (source `marker`) and score it.
  *
  *   node tools/capture-markers.js find <session dir> <reader id> --spec <file | json> [--cams 0,1] [--seconds 60]
- *        [--truth <truth id> --calib <calib id>] [--prior truth | reader | scene]
- *     every frame of each camera decoded by ffmpeg (rgb24, in order: the frame's index is its row n) and the six stickers found and
+ *        [--truth <truth id> [--calib <calib id>: the truth's own by default]] [--prior truth | reader | scene]
+ *     every frame of each camera decoded by ffmpeg (rgb24, in order: the k-th frame is the index's k-th kept row) and the six stickers found and
  *     named in it. The naming's prior: the markerless truth projected into the view when --truth is given (the default then: multi-view,
  *     so it is right where the reader in one view is not), else the reader's joints in the same frame; `scene` on a made scene only. Writes <session>/marker/<finder id>/cam-<k>.jsonl.gz: a header,
  *     then {n, at, m: [[u, v, area] | null ×6]} a frame (px, pixel centres at whole numbers). spec: {col: {l, r}} the two tapes' colours.
@@ -17,7 +17,7 @@
  *     sticker's spot, or off), and missed; found where it isn't seen at all; the spot's error p50 / p95.
  *   node tools/capture-markers.js truth <session dir> <finder id> --calib <calib id> [--truth <truth id>] [--cams 0,1,2] [--true-cams]
  *     the sticker truth on the truth's grid (--truth: its grid, and the markerless joints scored against the stickers'), the offsets, the
- *     slides; written to <session>/marker/<finder id>/truth-<calib id>/ (meta.json, track.jsonl.gz as the truth's lines, joints 11-16,
+ *     slides; written to <session>/marker/<finder id>/truth-<calib id>-<key>/ (key: calibration, cameras, truth, grid) (meta.json, track.jsonl.gz as the truth's lines, joints 11-16,
  *     source marker) with score.json on a made scene. --true-cams: the scene's own cameras in place of the solved ones (the method's
  *     floor, a check only: never written as truth).
  */
@@ -92,8 +92,10 @@ async function findCam(dir, readId, k, model, { seconds = Infinity, priorFn = M.
     }
     await new Promise((res) => { if (ff.exitCode != null || ff.signalCode != null || spawnErr) res(); else { ff.on('close', res); ff.on('error', res); } });
     if (spawnErr) throw new Error(`camera ${k}: ffmpeg didn't start: ${spawnErr.message}`);
-    if (!stop && n !== kept.length) throw new Error(`camera ${k}: ${n} frames decoded, the index keeps ${kept.length}`);
-    if (!stop && ff.exitCode !== 0) throw new Error(`camera ${k}: ffmpeg ${ff.exitCode}: ${errText.slice(0, 300)}`);
+    if (!stop && n < kept.length) throw new Error(`camera ${k}: ${n} frames decoded, the index keeps ${kept.length}`);
+    // (More frames than kept rows: a crashed session's video past its last row, which the index never names: left out.)
+    if (!stop && n > kept.length) log(`camera ${k}: ${n - kept.length} frames past the index's last row left out`);
+    if (!stop && ff.exitCode !== 0) throw new Error(`camera ${k}: ffmpeg ${ff.exitCode}: ${errText.slice(-300)}`);
     const named = M.nameFrames(frames), out = named.map((m, i) => ({ n: ns[i], at: frames[i].at, m: m.map((q) => (q ? [r(q[0]), r(q[1]), q[2]] : null)), ...(frames[i].swapped ? { sw: 1 } : {}) }));
     const found = named.reduce((a, m) => a + m.filter(Boolean).length, 0);
     log(`camera ${k}: ${n} frames decoded, ${frames.length} with reader rows (${missing} without), ${found} stickers named, ${overflow} overflowed, ${((Date.now() - began) / 1000).toFixed(1)} s`);
@@ -132,13 +134,16 @@ function priorOf(dir, kind) {
     }
     if (kind === 'truth') {
         const tid = safeId(opt('truth')), meta = readJson(path.join(dir, 'truth', tid, 'meta.json')), g = meta.grid;
-        const calibId = safeId(opt('calib') || meta.calib), cal = calibOf(dir, calibId);
+        const calibId = safeId(opt('calib') || meta.calib), ksT = Array.isArray(meta.cameras) ? meta.cameras.map((c) => (typeof c === 'number' ? c : c.k)) : null;
+        const cal = calibOf(dir, calibId, ksT);
         if (meta.calib && meta.calib !== calibId) throw new Error(`truth ${tid} was made with calibration ${meta.calib}, not ${calibId}`);
         const tr = T.parseLines(zlib.gunzipSync(fs.readFileSync(path.join(dir, 'truth', tid, 'track.jsonl.gz'))).toString('utf8'), g.n);
         const camOf = new Map();
         return {
             priorInfo: { kind, truth: tid, calib: calibId },
             priorFn: (row, k) => {
+                // (A camera the truth left out, e.g. one that failed CAP-4's checks: the reader's own joints name its stickers.)
+                if (ksT && !ksT.includes(k)) return M.priorOf(row);
                 if (!camOf.has(k)) camOf.set(k, CT.camsOf(cal, [k])[0]);
                 const cam = camOf.get(k), f = (row.at - cam.d - g.t0) / g.stepMs, i = Math.floor(f), u = f - i;
                 const pts = M.POSE_OF.map((j) => {

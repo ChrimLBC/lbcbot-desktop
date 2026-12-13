@@ -532,7 +532,7 @@ function slides(series, off, { hz = 60, windowS = 3, line = 0.015, minN = 30 } =
                         const u = C.unit(C.sub(be, bs)), d = C.sub(bw, be), x = C.dot(d, u), y = C.dot(d, d);
                         if (Number.isFinite(x) && Number.isFinite(y)) { xs.push(x); ys.push(y); }
                     }
-                    if (xs.length >= minN && C.quantile(xs, 0.95) - C.quantile(xs, 0.05) >= 0.06 && Number.isFinite(shift)) {
+                    if (o.solvedLe && xs.length >= minN && C.quantile(xs, 0.95) - C.quantile(xs, 0.05) >= 0.06 && Number.isFinite(shift)) {
                         const dLe = robustLine(xs, ys).b / 2 - o.le;
                         if (Math.abs(dLe + shift) < Math.abs(dLe)) joint = 'elbow';
                     } else or = 'elbow';
