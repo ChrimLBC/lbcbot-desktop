@@ -25,7 +25,7 @@ const C = require('./captureCalib');
 const S = require('./captureScene');
 
 /** The truth's own version: a change to how it's made or written is a new number, so a new id and a new folder. */
-const TRUTH_V = 1;
+const TRUTH_V = 2; // (2: the hand pass scores both labellings on the same points, CAP-5 review)
 
 /* ---- The joint registry: Pose's 33 (legs included), then the left hand's 21, then the right's (plan §2.9) ---------------------------- */
 
@@ -527,7 +527,7 @@ function gridPass(tracks, cams, grid, joints, lines, raw, one) {
                 if (!best) { raw.flags[x] = fl | F.CONFLICT; continue; }
                 q = best.q; vs = best.vs; fl |= F.MISREAD;
             }
-            if (!q || !Number.isFinite(q.sigma)) continue;
+            if (!q || !Number.isFinite(q.sigma)) { raw.flags[x] = fl | F.CONFLICT; continue; }
             set3(raw, gi, j, q.X, Math.max(1e-4, q.sigma));
             let m = 0;
             for (const o of vs) m |= 1 << o.c;
@@ -754,30 +754,36 @@ function handPass(tracks, cams, lines, pose, grid, { ratio = 0.5 } = {}) {
             if (!hasL && !hasR) continue;
             const tau = tr.at[i] - cams[c].d;
             const poseW = { l: trackAt(pose, grid, 15, tau), r: trackAt(pose, grid, 16, tau) };
+            // (My point read as `side`'s: its cost; null when no other view sees that side's point; undefined when they disagree.)
+            const sideCost = (me, side, p) => {
+                const others = viewsAt(tracks, cams, HAND0[side] + p, tau, c, smp);
+                if (others.length >= 2) {
+                    const q = pointOf(others);
+                    if (!q || past(q, others, lines, 5) > 1 || !C.projJ(cams[c], q.X, P)) return undefined;
+                    return Math.min(((P.u - me.u) ** 2 + (P.v - me.v) ** 2) / lines.loo[c][5] ** 2, 16);
+                }
+                if (others.length === 1) {
+                    const q = pointOf([me, others[0]]);
+                    if (!q) return undefined;
+                    let cost = Math.min((q.err[0] / lines.agree[c][5]) ** 2 + (q.err[1] / lines.agree[others[0].c][5]) ** 2, 16);
+                    if (p === 0 && poseW[side]) cost += Math.min((C.norm(C.sub(q.X, poseW[side])) / 0.05) ** 2, 16);
+                    return cost;
+                }
+                return null;
+            };
+            // (Each key point under both labellings together, as the swap test does: a labelling no other view can measure costs the cap;
+            // a point neither can measure, or whose views disagree among themselves, counts for neither. CAP-5 review: one misread knuckle
+            // flipped a lone hand in every camera when the exchange cost nothing.)
             let c0 = 0, c1 = 0, used = 0;
             for (const mine of ['l', 'r']) {
                 if (!tr.ok[i * tr.J + HAND0[mine]]) continue;
-                for (const side of ['l', 'r']) {
-                    // (My hand read as `side`: as sided when side === mine, exchanged when not.)
-                    let cost = 0, n = 0;
-                    for (const p of HAND_KEYS) {
-                        const me = viewOf(tracks, cams, c, i, HAND0[mine] + p);
-                        if (!tr.ok[i * tr.J + HAND0[mine] + p]) continue;
-                        const others = viewsAt(tracks, cams, HAND0[side] + p, tau, c, smp);
-                        if (others.length >= 2) {
-                            const q = pointOf(others);
-                            if (!q || past(q, others, lines, 5) > 1 || !C.projJ(cams[c], q.X, P)) continue;
-                            cost += Math.min(((P.u - me.u) ** 2 + (P.v - me.v) ** 2) / lines.loo[c][5] ** 2, 16); n += 1;
-                        } else if (others.length === 1) {
-                            const q = pointOf([me, others[0]]);
-                            if (!q) continue;
-                            cost += Math.min((q.err[0] / lines.agree[c][5]) ** 2 + (q.err[1] / lines.agree[others[0].c][5]) ** 2, 16);
-                            if (p === 0 && poseW[side]) cost += Math.min((C.norm(C.sub(q.X, poseW[side])) / 0.05) ** 2, 16);
-                            n += 1;
-                        }
-                    }
-                    if (!n) continue;
-                    if (side === mine) { c0 += cost; used += n; } else c1 += cost;
+                const other = mine === 'l' ? 'r' : 'l';
+                for (const p of HAND_KEYS) {
+                    if (!tr.ok[i * tr.J + HAND0[mine] + p]) continue;
+                    const me = viewOf(tracks, cams, c, i, HAND0[mine] + p);
+                    const a = sideCost(me, mine, p), b = sideCost(me, other, p);
+                    if (a === undefined || b === undefined || (a === null && b === null)) continue;
+                    c0 += a === null ? 16 : a; c1 += b === null ? 16 : b; used += 1;
                 }
             }
             if (used >= 2 && c0 >= used && c1 < ratio * c0) found[c][i] = 1;

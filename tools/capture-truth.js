@@ -108,11 +108,12 @@ function lags(truth, tracks, ks) {
 }
 
 /** The best scale (CAP-4's): the one factor bringing the found camera centres nearest the true ones (in the true front camera's axes). */
-function bestScale(truth, cams, ks) {
-    const front = truth.cameras.find((c) => c.k === ks[0]);
+function bestScale(truth, cams, ks, fk = ks[0], after = false) {
+    // (In the calibration front's axes; a bumped camera's after-bump pose for the segment after its bump.)
+    const front = truth.cameras.find((c) => c.k === fk);
     let ab = 0, aa = 0;
     cams.forEach((cam, c) => {
-        const tc = truth.cameras.find((x) => x.k === ks[c]), tt = C.add(C.mulRv(front.R, tc.pos), front.t), fc = C.centreOf(cam);
+        const tc = truth.cameras.find((x) => x.k === ks[c]), pos = after && tc.bump ? tc.bump.pos : tc.pos, tt = C.add(C.mulRv(front.R, pos), front.t), fc = C.centreOf(cam);
         ab += C.dot(fc, tt); aa += C.dot(fc, fc);
     });
     return aa > 0 ? ab / aa : 1;
@@ -137,11 +138,12 @@ function crossOrder(e1, w1, e2, w2, f) {
  * one-view guess or a bridge), the raw's, the crossing order on the frames the truth says are crossed, the misreads caught and the false
  * drops, the swaps fixed and the hands sided right.
  */
-function score(sessionDir, run, ks) {
+function score(sessionDir, run, ks, fk = ks[0]) {
     const truth = readJson(path.join(sessionDir, 'truth.json'));
     const evFile = path.join(sessionDir, 'noise-events.jsonl.gz');
     const events = fs.existsSync(evFile) ? new Map(readLines(evFile).map((e) => [`${e.k}:${e.n}`, e])) : null;
-    const front = truth.cameras.find((c) => c.k === ks[0]);
+    // (The track is in the calibration front's axes and on its clock, whichever cameras made it: fk is that front.)
+    const front = truth.cameras.find((c) => c.k === fk), NOEV = { swapped: false, misread: [] };
     const G = ['head', 'shoulder', 'elbow', 'wrist', 'knuckle', 'hand', 'hip'];
     const err = { track: G.map(() => []), raw: G.map(() => []), bridged: G.map(() => []), shoulderScale: G.map(() => []) };
     const joint = new Map([[13, []], [14, []], [15, []], [16, []]]);
@@ -156,15 +158,17 @@ function score(sessionDir, run, ks) {
             if (bad) { x.misread += 1; if (out) x.caught += 1; if (called) x.caughtCalled += 1; } else { x.clean += 1; if (out) x.dropped += 1; if (called) x.called += 1; else if (out) x.conflict += 1; }
         }
     };
-    const swaps = { scene: 0, planted: 0, fixed: 0, falseFrames: 0, frames: 0 };
+    const swaps = { scene: 0, planted: 0, was: 0, fixed: 0, falseFrames: 0, frames: 0 };
     const bySeg = [];
     for (const part of run.parts) {
         const { res, cams, tracks, planted } = part, { grid, raw, track } = res;
-        const L = lags(truth, tracks, ks), best = bestScale(truth, cams, ks);
+        const after = part.seg.from != null, L = lags(truth, tracks, ks), best = bestScale(truth, cams, ks, fk, after);
+        const lag0 = L[0].lag - cams[0].d; // (the front clock's lag, from the first camera here: its lag less its offset)
+        const inSeg = (tau) => (part.seg.from == null || tau >= part.seg.from) && (part.seg.to == null || tau < part.seg.to);
         bySeg.push({ from: part.seg.from, to: part.seg.to, bestScale: r(best, 1e5) });
         const toFront = (X) => C.add(C.mulRv(front.R, X), front.t), up = C.mulRv(front.R, [0, 1, 0]);
         for (let i = 0; i < grid.n; i += 1) {
-            const Tt = S.truthAt(truth.track, grid.t0 + i * grid.step - L[0].lag);
+            const Tt = S.truthAt(truth.track, grid.t0 + i * grid.step - lag0);
             if (!Tt || !Tt.pose) continue;
             const tp = (j) => (j < T.POSE_N ? Tt.pose[j] && toFront(Tt.pose[j]) : (() => { const s = j < T.HAND0.r ? 'l' : 'r', h = Tt.hands[s]; return h ? toFront(h[j - T.HAND0[s]]) : null; })());
             for (let j = 0; j < T.NJ; j += 1) {
@@ -207,14 +211,16 @@ function score(sessionDir, run, ks) {
         // (Misreads, swaps, hands: per camera reading, from the scene's noise events.)
         if (!events) continue;
         tracks.forEach((tr, c) => {
-            const k = ks[c], scam = truth.cameras.find((x) => x.k === k);
+            const k = ks[c], tc = truth.cameras.find((x) => x.k === k), scam = after && tc.bump ? { ...tc, R: tc.bump.R, t: tc.bump.t } : tc;
             for (let i = 0; i < tr.n; i += 1) {
-                const ev = events.get(`${k}:${tr.row[i]}`);
-                if (!ev) continue;
+                // (Every reading in this segment, once: the scene writes an event line only for frames with noise in them.)
+                if (!inSeg(tr.at[i] - cams[c].d)) continue;
+                const ev = events.get(`${k}:${tr.row[i]}`) || NOEV;
                 const plantedHere = planted ? planted[c][i] : 0, wasSwapped = (ev.swapped ? 1 : 0) ^ plantedHere;
                 swaps.frames += 1;
                 if (ev.swapped) swaps.scene += 1;
                 if (plantedHere) swaps.planted += 1;
+                if (wasSwapped) swaps.was += 1;
                 if (wasSwapped && tr.swapped[i]) swaps.fixed += 1;
                 if (!wasSwapped && tr.swapped[i]) swaps.falseFrames += 1;
                 const flip = wasSwapped ^ tr.swapped[i];
@@ -264,7 +270,7 @@ function score(sessionDir, run, ks) {
             allButHips: rates(sum(G.map((g, gi) => catches.byGroup[gi]).filter((_, gi) => G[gi] !== 'hip'))),
         },
         handsSidedRight: rate(catches.handSided.right, catches.handSided.n),
-        swaps: { ...swaps, fixedRate: rate(swaps.fixed, swaps.scene + swaps.planted), falseRate: rate(swaps.falseFrames, swaps.frames) },
+        swaps: { ...swaps, fixedRate: rate(swaps.fixed, swaps.was), falseRate: rate(swaps.falseFrames, swaps.frames) },
     };
 }
 
@@ -291,7 +297,9 @@ function run(sessionDir, readId) {
     const ks = opt('cams') ? opt('cams').split(',').map(Number) : cal.cameras.map((c) => c.k);
     const settings = settingsOf(ks);
     const id = T.truthId(readId, calibId, settings);
-    if (!flag('no-write') && fs.existsSync(path.join(sessionDir, 'truth', id))) throw new Error(`${id} is written already`);
+    // (A run with planted swaps is a test of sabotaged readings: never written as truth.)
+    const noWrite = flag('no-write') || settings.plantSwaps > 0;
+    if (!noWrite && fs.existsSync(path.join(sessionDir, 'truth', id))) throw new Error(`${id} is written already`);
     const t0 = Date.now();
     const R = runTruth(sessionDir, readId, cal, ks, settings);
     const tBuild = Date.now();
@@ -301,7 +309,7 @@ function run(sessionDir, readId) {
     const noise = T.noiseFrom(p0.res, p0.cams, (c) => rowsOf(sessionDir, readId, ks[c]));
     const pattern = T.residualPattern(p0.res, p0.tracks, p0.cams);
     const tNoise = Date.now();
-    const sc = fs.existsSync(path.join(sessionDir, 'truth.json')) ? score(sessionDir, R, ks) : null;
+    const sc = fs.existsSync(path.join(sessionDir, 'truth.json')) ? score(sessionDir, R, ks, cal.front) : null;
     const tScore = Date.now();
     const rawText = T.frameLines(raw.s, raw.grid), trackText = T.frameLines(track.s, track.grid);
     const files = { 'raw.jsonl.gz': zlib.gzipSync(rawText), 'track.jsonl.gz': zlib.gzipSync(trackText) };
@@ -323,7 +331,7 @@ function run(sessionDir, readId) {
     files['meta.json'] = JSON.stringify(meta, null, 1);
     files['noise.json'] = JSON.stringify({ kind: 'lbcbot-capture-noise', v: 1, from: id, model: noise.model, perJoint: noise.perJoint, pattern, bones: meta.bones }, null, 1);
     if (sc) files['score.json'] = JSON.stringify(sc, null, 1);
-    const dir = flag('no-write') ? null : T.writeTruth(sessionDir, id, files);
+    const dir = noWrite ? null : T.writeTruth(sessionDir, id, files);
     const covKeys = ['left_elbow', 'right_elbow', 'left_wrist', 'right_wrist', 'left_hand.wrist', 'right_hand.middle_finger_mcp', 'nose', 'left_hip'];
     const summary = { id, dir, coverage: Object.fromEntries(covKeys.map((k2) => [k2, [meta.coverage.raw[k2], meta.coverage.track[k2]]])), cost: meta.cost, lines: linesOut, counts, score: sc && { wristElbow: sc.wristElbow, joints: sc.joints, crossing: sc.crossing, misreads: sc.misreads, handsSidedRight: sc.handsSidedRight, swaps: sc.swaps, segments: sc.segments } };
     console.log(JSON.stringify(summary, null, 1));
@@ -340,9 +348,9 @@ function subsets(sessionDir, readId) {
     const settings = settingsOf(ks);
     const hasTruth = fs.existsSync(path.join(sessionDir, 'truth.json'));
     const full = runTruth(sessionDir, readId, cal, ks, settings);
-    const fullScore = hasTruth ? score(sessionDir, full, ks) : null;
+    const fullScore = hasTruth ? score(sessionDir, full, ks, cal.front) : null;
     const truth = hasTruth ? readJson(path.join(sessionDir, 'truth.json')) : null;
-    const best = truth ? bestScale(truth, full.parts[0].cams, ks) : 1;
+    const best = truth ? bestScale(truth, full.parts[0].cams, ks, cal.front) : 1;
     const F = full.parts[0].res;
     const out = { calib: calibId, cams: ks, all: { coverage: pickCov(T.coverage(F.raw)), score: fullScore && { wristElbow: fullScore.wristElbow, joints: fullScore.joints, crossing: fullScore.crossing.orderRight } }, pairs: [] };
     for (let a = 0; a < ks.length; a += 1) {
@@ -363,7 +371,7 @@ function subsets(sessionDir, readId) {
                 }
                 cov[T.JOINT_NAMES[j]] = inFull ? r(both / inFull, 1e3) : null;
             }
-            const sc = hasTruth ? score(sessionDir, pr, pk) : null;
+            const sc = hasTruth ? score(sessionDir, pr, pk, cal.front) : null;
             out.pairs.push({
                 cams: pk, vsAllCm: Object.fromEntries(T.GROUPS.map((g, gi) => [g, pcts(G[gi])])), wristElbowVsAllCm: pcts([...G[2], ...G[3]]),
                 coverageOfAll: pickCov(cov), coverageAll: pickCov(T.coverage(P.raw)), score: sc && { wristElbow: sc.wristElbow, crossing: sc.crossing.orderRight },
@@ -382,14 +390,14 @@ function exportTrack(sessionDir, truthId) {
     const dir = path.join(sessionDir, 'truth', safeId(truthId));
     const meta = readJson(path.join(dir, 'meta.json')), truth = readJson(path.join(sessionDir, 'truth.json'));
     const cal = readJson(path.join(sessionDir, 'calib', safeId(meta.calib), 'calib.json'));
-    const ks = meta.cameras.map((c) => c.k), cams = camsOf(cal, ks), best = bestScale(truth, cams, ks);
+    const ks = meta.cameras.map((c) => c.k), cams = camsOf(cal, ks), best = bestScale(truth, cams, ks, cal.front);
     const n = meta.grid.n, grid = { t0: meta.grid.t0, step: meta.grid.stepMs };
     const track = T.parseLines(zlib.gunzipSync(fs.readFileSync(path.join(dir, 'track.jsonl.gz'))).toString('utf8'), n);
     const raw = T.parseLines(zlib.gunzipSync(fs.readFileSync(path.join(dir, 'raw.jsonl.gz'))).toString('utf8'), n);
     // (The front camera's lag from the scene's frames: the reading's rows.)
     const rows = rowsOf(sessionDir, meta.reader, ks[0]), e = new Map(truth.frames[ks[0]].map(([q, x]) => [q, x]));
-    const lag = C.quantile(rows.filter((x) => e.has(x.n)).map((x) => x.at - e.get(x.n)), 0.5);
-    const front = truth.cameras.find((c) => c.k === ks[0]), toFront = (X) => C.add(C.mulRv(front.R, X), front.t);
+    const lag = C.quantile(rows.filter((x) => e.has(x.n)).map((x) => x.at - e.get(x.n)), 0.5) - cams[0].d;
+    const front = truth.cameras.find((c) => c.k === cal.front), toFront = (X) => C.add(C.mulRv(front.R, X), front.t);
     const from = Number(opt('from', 0)) * 1000, to = Number(opt('to', 1e9)) * 1000, frames = [];
     const q = (X) => X.map((x) => Math.round(x * 1e4) / 1e4);
     for (let i = 0; i < n; i += 1) {

@@ -183,7 +183,7 @@ test('the truth format: frame lines round-trip, the id names its inputs, and not
     const id = T.truthId('paper/1', 'c2-x', { a: 1, b: [2] });
     assert.equal(id, T.truthId('paper/1', 'c2-x', { b: [2], a: 1 }), 'settings in any order');
     assert.notEqual(id, T.truthId('paper/1', 'c2-x', { a: 2, b: [2] }), 'other settings, another id');
-    assert.match(id, /^t1-paper_1--c2-x-[0-9a-f]{8}$/);
+    assert.match(id, /^t2-paper_1--c2-x-[0-9a-f]{8}$/);
 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cap5-truth-')), sess = path.join(root, 'session'), outside = path.join(root, 'outside');
     fs.mkdirSync(sess); fs.mkdirSync(outside);
@@ -212,4 +212,36 @@ test('the truth format: frame lines round-trip, the id names its inputs, and not
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
+});
+
+test('hands: a misread knuckle never re-sides a lone hand, and a lone hand read on the wrong side is put right', () => {
+    const lookAt = (pos, f, k) => {
+        const z = C.unit(C.sub([0, 1.35, 0], pos)), x = C.unit(C.cross([0, -1, 0], z)), y = C.cross(z, x), R = [...x, ...y, ...z];
+        return { k, fps: 30, R, t: C.scale(C.mulRv(R, pos), -1), f, cx: (W - 1) / 2, cy: (H - 1) / 2, k1: 0, k2: 0, w: W, h: H, d: 0, sig: [2, 2, 2, 2, 2, 2] };
+    };
+    const cams = [lookAt([0, 1.4, -1.2], 1300, 0), lookAt([-0.9, 1.45, -0.85], 1200, 1), lookAt([0.9, 1.4, -0.85], 1250, 2)];
+    const hand = (t) => Array.from({ length: 21 }, (_, p) => [-0.2 + 0.01 * p + 0.02 * Math.sin(0.002 * t), 1.2 + 0.005 * p, -0.1]);
+    // (Only the left hand is in view; `slot` says which side each camera reads it as.)
+    const make = (slot) => cams.map((cam) => {
+        const rows = [];
+        for (let i = 0; i < 60; i += 1) rows.push({ at: i * 33.333, n: i, w: W, h: H, pose: { img: [] }, hands: [] });
+        const tr = T.readTrack(rows, cam), P = C.newProj(false);
+        for (let i = 0; i < tr.n; i += 1) {
+            const X = hand(tr.at[i]);
+            for (let p = 0; p < 21; p += 1) { C.projJ(cam, X[p], P); T.put(tr, i, T.HAND0[slot(cam.k)] + p, P.u, P.v, 0.9); }
+        }
+        return tr;
+    });
+    const L = cams.map(() => [15, 15, 15, 15, 15, 15, 15]), lines = { loo: L, agree: L, fit: { 3: L } };
+    const grid = { hz: 60, step: 1000 / 60, t0: 0, n: 120 }, pose = T.newSeries(grid.n);
+    const frames = (found) => found.map((a) => a.reduce((s, v) => s + v, 0));
+
+    const one = make(() => 'l');
+    one[0].pos[(30 * T.NJ + T.HAND0.l + 5) * 2] += 40; // (one knuckle 40 px off in camera 0)
+    assert.deepEqual(frames(T.handPass(one, cams, lines, pose, grid)), [0, 0, 0], 'a misread knuckle re-sides nothing');
+
+    const wrong = make((k) => (k === 0 ? 'r' : 'l'));
+    const n = frames(T.handPass(wrong, cams, lines, pose, grid));
+    assert.ok(n[0] >= 55, `camera 0's lone hand put back on the left: ${n[0]} of 60`);
+    assert.deepEqual(n.slice(1), [0, 0], 'the cameras that read it right are left alone');
 });
