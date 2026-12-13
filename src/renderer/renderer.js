@@ -125,8 +125,10 @@ function applyUpdateStatus(status) {
             line.textContent = `Downloading ${status.version || 'the update'}… ${status.percent || 0}%`;
             break;
         case 'ready':
-            line.textContent = `Version ${status.version} is ready. It installs when you restart — `
-                + 'or automatically the next time you close the app.';
+            // Installed when LBCBot next opens (never as it closes: UPD-1), unless that was tried once for this version.
+            line.textContent = status.atLaunch
+                ? `Version ${status.version} is ready. It installs the next time LBCBot opens, or now with Restart to update.`
+                : `Version ${status.version} is ready. Restart to update installs it.`;
             break;
         case 'unsupported':
             line.textContent = status.reason || 'Automatic updates are not available here.';

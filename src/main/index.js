@@ -11,7 +11,8 @@ const obsDiscovery = require('./obsdiscovery');
 const { GreenSplitBridge, parseConnectionUrl } = require('./greensplit');
 const { MAX_ACCOUNTS } = require('./accounts');
 const { routeDeviceCommand } = require('./devicecontrol');
-const { Updater } = require('./updater');
+const { Updater, configureUpdater } = require('./updater');
+const { launchUpdate, markStore, readPendingCache } = require('./updateLaunch');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
@@ -195,6 +196,72 @@ function createWindow() {
         // (The page's camera went with it: its hotkeys and OBS listeners go too.)
         if (vtuber) vtuber.stop();
     });
+}
+
+const UPDATING_HTML = path.join(__dirname, '..', 'renderer', 'updating.html');
+
+/** The small "Updating LBCBot" window a launch shows while it installs a remembered update (updateLaunch.js). */
+function openUpdatingWindow(version) {
+    const win = new BrowserWindow({
+        icon: APP_ICON,
+        width: 400,
+        height: 132,
+        useContentSize: true,
+        frame: false,
+        resizable: false,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        center: true,
+        title: 'Updating LBCBot',
+        backgroundColor: '#121212',
+        show: !TEST.hidden,
+        webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    });
+    win.loadFile(UPDATING_HTML, { query: { s: 'updating', v: version } });
+    win.webContents.on('will-navigate', (event) => event.preventDefault());
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    return win;
+}
+
+/**
+ * UPD-1: an update downloaded last time installs now, before anything else starts — never as the app closes (see
+ * updateLaunch.js for why). Only on an installed Windows copy, and only with a mark. The single-instance lock is held
+ * while this decides and installs, so a second copy opened meanwhile (a double click) closes instead of deciding too.
+ * Returns { stop: true } when the app is quitting (installing, or another copy is), else what the normal start needs.
+ */
+async function updateBeforeOpening() {
+    if (!Updater.supported) return { stop: false };
+    const marks = markStore(app.getPath('userData'));
+    if (!marks.exists()) return { stop: false };
+    if (!app.requestSingleInstanceLock()) {
+        log('Update: another LBCBot is opening or installing an update; this copy closes.');
+        app.quit();
+        return { stop: true };
+    }
+    // eslint-disable-next-line global-require
+    const { autoUpdater } = require('electron-updater');
+    configureUpdater(autoUpdater, { autoDownload: false, log });
+    let win = null;
+    let version = null;
+    const out = await launchUpdate({
+        marks,
+        current: app.getVersion(),
+        updater: autoUpdater,
+        log,
+        cache: async () => readPendingCache((await autoUpdater.getOrCreateDownloadHelper()).cacheDirForPendingUpdate),
+        onUpdating: (v) => { version = v; win = openUpdatingWindow(v); },
+        // The Restart button's install: the installer shows itself, and the new version opens after it.
+        install: () => {
+            if (isQuitting || !autoUpdater.installerPath) return false;
+            autoUpdater.quitAndInstall(false, true);
+            return true;
+        },
+    });
+    if (out.install) return { stop: true };
+    app.releaseSingleInstanceLock();
+    if (win && !win.isDestroyed()) win.loadFile(UPDATING_HTML, { query: { s: 'fallback', v: app.getVersion() } });
+    return { stop: false, window: win, autoUpdater, downloading: out.downloading ? version : null };
 }
 
 /**
@@ -1402,6 +1469,7 @@ function buildServices() {
 
     updater = new Updater({
         onLog: log,
+        marks: markStore(app.getPath('userData')),
         onStatus: (status) => send('update-status', status),
     });
 
@@ -2037,6 +2105,9 @@ async function scrubDashboardStorage() {
 }
 
 app.whenReady().then(async () => {
+    // First, before anything connects or opens: a remembered update installs now (UPD-1).
+    const launch = await updateBeforeOpening();
+    if (launch.stop) return;
     // The keychain only answers once the app is ready, and every credential read below is served from what this loads.
     await store.load();
     buildServices();
@@ -2147,7 +2218,14 @@ app.whenReady().then(async () => {
     registerPickerIpc();
     watchTwitchSessionCookie();
     createWindow();
-    updater.start();
+    if (launch.window) {
+        // The updating window goes once the app's own window has its page (or after 5 s): never a moment with neither.
+        const splash = launch.window;
+        const close = () => { if (!splash.isDestroyed()) splash.close(); };
+        mainWindow.webContents.once('did-finish-load', close);
+        setTimeout(close, 5000);
+    }
+    updater.start({ autoUpdater: launch.autoUpdater, downloading: launch.downloading });
 
     const settings = store.settings();
     if (store.hasCredential()) {

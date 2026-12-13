@@ -1702,3 +1702,24 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .vt-cap__msg.is-warn, .vt-cap__report .is-warn { color: #fbbf24; }
 .vt-cap__report { margin: 10px 0 0; padding: 0 2px; list-style: none; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
 .vt-cap__report li + li { margin-top: 3px; }
+
+/* ---- Updating window (UPD-1) ---------------------------------------------------------------------------------- */
+/* The launch install's small frameless window: one card, the helmet, two lines and a sliding teal bar. */
+body.upd {
+    display: flex;
+    align-items: center;
+    background: var(--card);
+    border: 1px solid var(--line);
+    user-select: none;
+    -webkit-app-region: drag;
+}
+.upd__box { display: flex; align-items: center; gap: 16px; width: 100%; padding: 0 24px; }
+.upd__icon { flex: none; width: 44px; height: 44px; }
+.upd__text { flex: 1; min-width: 0; }
+.upd__title { font-size: 15px; font-weight: 600; }
+.upd__line { margin: 2px 0 12px; overflow: hidden; color: var(--muted); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
+.upd__bar { position: relative; height: 4px; border-radius: 2px; overflow: hidden; background: rgba(var(--accent-rgb), 0.15); }
+.upd__bar span { position: absolute; top: 0; bottom: 0; left: -35%; width: 35%; border-radius: 2px; background: var(--accent); animation: upd-slide 1.2s ease-in-out infinite; }
+.upd--fallback .upd__bar { visibility: hidden; }
+@keyframes upd-slide { to { left: 100%; } }
+@media (prefers-reduced-motion: reduce) { .upd__bar span { animation: none; left: 0; width: 100%; opacity: 0.5; } }

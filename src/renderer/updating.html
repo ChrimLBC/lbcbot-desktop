@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <!-- The launch install's small window (UPD-1): local files only, no preload, nothing reachable from it. -->
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self';" />
+    <title>Updating LBCBot</title>
+    <link rel="stylesheet" href="renderer.css" />
+</head>
+<body class="upd">
+    <main class="upd__box">
+        <img class="upd__icon" src="../assets/icon.png" alt="" />
+        <div class="upd__text">
+            <h1 id="upd-title" class="upd__title">Updating LBCBot</h1>
+            <p id="upd-line" class="upd__line">Installing the new version…</p>
+            <div class="upd__bar" role="progressbar" aria-label="Updating"><span></span></div>
+        </div>
+    </main>
+    <script src="updating.js"></script>
+</body>
+</html>

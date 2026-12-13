@@ -1,6 +1,7 @@
 'use strict';
 
 const { app } = require('electron');
+const { markOnDownloaded } = require('./updateLaunch');
 
 /**
  * In-app updates, so an installed copy is not frozen at whatever version it was downloaded as.
@@ -30,11 +31,13 @@ const { app } = require('electron');
  * that is not code-signed, so a mac build cannot self-update until there is a Developer ID certificate. Rather
  * than fail obscurely there, this stays off anywhere but Windows and says so.
  *
- * <h2>Nothing installs itself mid-stream</h2>
+ * <h2>Nothing installs itself mid-stream, or while the app closes</h2>
  *
  * The download is automatic, the restart is not. This app is run while live — a self-restarting dashboard
  * closing the window a streamer is reading is worse than being a version behind for an hour. The renderer gets
- * "ready", shows a Restart button, and the update otherwise applies the next time the app quits normally.
+ * "ready" and shows a Restart button; otherwise the update installs the next time the app OPENS, before its window
+ * (updateLaunch.js). Never as it closes: that is when people shut the PC down, and a shutdown that kills the installer
+ * half way deletes the app (Chris's PC, 2026-12-13).
  */
 
 /**
@@ -63,6 +66,22 @@ function friendlyUpdateError(error) {
         : "Couldn't check for updates. Try again later.";
 }
 
+/**
+ * The settings every use of electron-updater here shares (the launch install and the running app's checks).
+ * `autoInstallOnAppQuit` is OFF: nothing installs while the app closes, for any reason — the user, a shutdown, a log
+ * off (see the header and updateLaunch.js). electron-updater reads it both when a download finishes (to add its quit
+ * hook at all) and again at quit, so false here means its hook never runs an installer. The feed is FEED_URL and
+ * nothing else: no environment variable or setting can point a release build at another server.
+ */
+function configureUpdater(autoUpdater, { autoDownload, log }) {
+    autoUpdater.setFeedURL({ provider: 'generic', url: FEED_URL });
+    autoUpdater.autoDownload = autoDownload;
+    autoUpdater.autoInstallOnAppQuit = false;
+    const say = log || (() => {});
+    autoUpdater.logger = { info: (m) => say(`Update: ${m}`), warn: (m) => say(`Update: ${m}`), error: (m) => say(`Update error: ${m}`), debug: () => {} };
+    return autoUpdater;
+}
+
 /** Six hours. Long enough to be invisible, short enough that a fix lands the same stream day. */
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
@@ -71,8 +90,10 @@ class Updater {
      * @param onLog    line logger, shared with the rest of the app
      * @param onStatus called with { state, version?, percent?, error? } — the renderer's whole view of this
      */
-    constructor({ onLog, onStatus }) {
+    constructor({ onLog, onStatus, marks }) {
         this.log = onLog || (() => {});
+        // The next launch's install mark (updateLaunch.markStore over userData).
+        this.marks = marks || null;
         this.emit = onStatus || (() => {});
         this.timer = null;
         this.updater = null;
@@ -90,7 +111,11 @@ class Updater {
         this.emit(this.status);
     }
 
-    start() {
+    /**
+     * @param autoUpdater electron-updater's, when the launch install already loaded it
+     * @param downloading the version the launch's own check left downloading: it reports here when done, so no check now
+     */
+    start({ autoUpdater: given = null, downloading = null } = {}) {
         if (!Updater.supported) {
             // Two genuinely different reasons, and the difference matters to anyone reading the log: a dev run is
             // expected to say this, a mac build is a limitation worth knowing about.
@@ -107,17 +132,9 @@ class Updater {
         // Required lazily so a dev run with no electron-updater installed still starts, and so the module is not
         // loaded at all on platforms that cannot use it.
         // eslint-disable-next-line global-require
-        const { autoUpdater } = require('electron-updater');
+        const autoUpdater = given || require('electron-updater').autoUpdater;
         this.updater = autoUpdater;
-        autoUpdater.setFeedURL({ provider: 'generic', url: FEED_URL });
-
-        autoUpdater.autoDownload = true;
-        // Apply on the next normal quit as well as on the Restart button. Quitting is already the user ending
-        // their session, so finishing the install there interrupts nothing — what must never happen is the app
-        // restarting itself while a dashboard is on screen, and that is what autoDownload-without-autoInstall
-        // would not have prevented anyway.
-        autoUpdater.autoInstallOnAppQuit = true;
-        autoUpdater.logger = { info: (m) => this.log(`Update: ${m}`), warn: (m) => this.log(`Update: ${m}`), error: (m) => this.log(`Update error: ${m}`), debug: () => {} };
+        configureUpdater(autoUpdater, { autoDownload: true, log: this.log });
 
         autoUpdater.on('checking-for-update', () => this.setStatus({ state: 'checking' }));
         autoUpdater.on('update-not-available', () => this.setStatus({ state: 'current' }));
@@ -131,8 +148,18 @@ class Updater {
             percent: Math.round(p.percent || 0),
         }));
         autoUpdater.on('update-downloaded', (info) => {
-            this.log(`Update ${info.version} is ready — it installs when you restart.`);
-            this.setStatus({ state: 'ready', version: info.version });
+            // Remembered for the next launch, which installs it before the window (updateLaunch.js) — unless that
+            // launch already tried this version once: then it waits for the button.
+            let atLaunch = false;
+            try {
+                const r = markOnDownloaded(this.marks && this.marks.read(), info.version, app.getVersion());
+                if (r.write && this.marks) this.marks.write(r.mark);
+                atLaunch = r.atLaunch && !!this.marks;
+            } catch (error) {
+                this.log(`Update: could not remember ${info.version} for the next launch: ${error.message}`);
+            }
+            this.log(`Update ${info.version} is ready — it installs ${atLaunch ? 'the next time LBCBot opens, or ' : ''}when you click Restart to update.`);
+            this.setStatus({ state: 'ready', version: info.version, atLaunch });
         });
         autoUpdater.on('error', (error) => {
             // Never fatal and never a dialog: a failed check is not the user's problem and the app works fine
@@ -141,7 +168,8 @@ class Updater {
             this.setStatus({ state: 'error', error: friendlyUpdateError(error) });
         });
 
-        this.check();
+        if (downloading) this.setStatus({ state: 'downloading', version: downloading, percent: 0 });
+        else this.check();
         this.timer = setInterval(() => this.check(), CHECK_INTERVAL_MS);
     }
 
@@ -149,7 +177,7 @@ class Updater {
         if (!this.updater) return;
         // An already-downloaded update has nothing left to check for, and re-checking would reset the pane from
         // "ready to restart" back to "checking" for no reason.
-        if (this.status.state === 'ready') return;
+        if (this.status.state === 'ready' || this.status.state === 'downloading') return;
         this.updater.checkForUpdates().catch(() => { /* reported through the error event above */ });
     }
 
@@ -172,4 +200,4 @@ class Updater {
     }
 }
 
-module.exports = { Updater, friendlyUpdateError, FEED_URL };
+module.exports = { Updater, friendlyUpdateError, configureUpdater, FEED_URL };
