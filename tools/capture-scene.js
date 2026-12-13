@@ -228,7 +228,11 @@ function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7, loop = 1, bump
         }
         const times = L.sessionTimes(rows);
         frames[cam.k] = rows.map((x) => [x.n, r(x.e, 1000)]);
-        const lines = [JSON.stringify(L.readHeader({ id: readId, reader: { paper: true, noise: path.basename(noiseFile), model: modelId, seed }, session: path.basename(out), camera: { k: cam.k, name: cam.name, fps: cam.fps, w: cam.w, h: cam.h } }))];
+        // (Written a few thousand lines at a time, each its own gzip member (gunzip reads them as one stream): a long scene's camera is
+        // more text than one string can hold.)
+        const file = path.join(readDir, `cam-${cam.k}.jsonl.gz`);
+        fs.writeFileSync(file, '', { mode: 0o600, flag: 'wx' });
+        let lines = [JSON.stringify(L.readHeader({ id: readId, reader: { paper: true, noise: path.basename(noiseFile), model: modelId, seed }, session: path.basename(out), camera: { k: cam.k, name: cam.name, fps: cam.fps, w: cam.w, h: cam.h } }))];
         let read = 0, poses = 0, hands = 0;
         for (let i = 0; i < rows.length; i += 1) {
             const x = rows[i], T = S.truthAt(track, x.e), seen = cam.bump && x.e >= cam.bump.atMs ? cam.bumpTo : cam;
@@ -250,8 +254,9 @@ function paper({ motionFile, noiseFile, out, nCams = 4, seed = 7, loop = 1, bump
             }
             read += 1;
             lines.push(JSON.stringify(o));
+            if (lines.length >= 4096) { fs.appendFileSync(file, zlib.gzipSync(lines.join('\n') + '\n')); lines = []; }
         }
-        fs.writeFileSync(path.join(readDir, `cam-${cam.k}.jsonl.gz`), zlib.gzipSync(lines.join('\n') + '\n'), { mode: 0o600, flag: 'wx' });
+        if (lines.length) fs.appendFileSync(file, zlib.gzipSync(lines.join('\n') + '\n'));
         stats.push({ k: cam.k, name: cam.name, fps: cam.fps, frames: read, pose: poses, handsAny: hands });
     }
     const camOut = cams.map((c) => ({
