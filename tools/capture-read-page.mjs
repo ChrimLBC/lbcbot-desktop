@@ -18,6 +18,8 @@ const { frameOut } = nodeRequire(path.join(ROOT, 'src/main/vtuberRecord.js'));
 const Q = nodeRequire(path.join(ROOT, 'src/renderer/vtuberCaptureQueue.js'));
 
 const send = (m) => ipcRenderer.send('capread', m);
+/** The Pose model's bytes: the shipped lite one, or the file --pose-model gave (main's `poseFile`, an offline reading only). */
+const poseBytes = (bytes) => (job.poseFile ? new Uint8Array(fs.readFileSync(job.poseFile)) : bytes(L.MODEL_FILES.pose));
 const yieldNow = () => new Promise((r) => setTimeout(r, 0));
 
 async function makeTracker(delegate) {
@@ -26,7 +28,7 @@ async function makeTracker(delegate) {
     const wasm = new URL('../node_modules/@mediapipe/tasks-vision/wasm', location.href).href;
     const bytes = (f) => new Uint8Array(fs.readFileSync(path.join(ROOT, 'src/assets/vtuber', f)));
     // (As the VTuber page makes it with Arms and Hands on: the same options, the models as bytes (a page on file:// can't fetch).)
-    const t = await makeFaceTracker({ vision, wasm, model: bytes(L.MODEL_FILES.face), delegate, moods: 'none', pose: bytes(L.MODEL_FILES.pose), hands: bytes(L.MODEL_FILES.hands) });
+    const t = await makeFaceTracker({ vision, wasm, model: bytes(L.MODEL_FILES.face), delegate, moods: 'none', pose: poseBytes(bytes), hands: bytes(L.MODEL_FILES.hands) });
     t.reads = { arms: true, hands: true, gpu: delegate === 'GPU' };
     return t;
 }
@@ -186,7 +188,7 @@ async function makeStill(delegate) {
     const vision = await import(new URL('../node_modules/@mediapipe/tasks-vision/vision_bundle.mjs', location.href).href);
     const fileset = await vision.FilesetResolver.forVisionTasks(new URL('../node_modules/@mediapipe/tasks-vision/wasm', location.href).href);
     const bytes = (f) => new Uint8Array(fs.readFileSync(path.join(ROOT, 'src/assets/vtuber', f)));
-    const pose = await vision.PoseLandmarker.createFromOptions(fileset, { ...T.poseOptions(bytes(L.MODEL_FILES.pose), delegate), runningMode: 'IMAGE' });
+    const pose = await vision.PoseLandmarker.createFromOptions(fileset, { ...T.poseOptions(poseBytes(bytes), delegate), runningMode: 'IMAGE' });
     const hands = await vision.HandLandmarker.createFromOptions(fileset, { ...T.handOptions(bytes(L.MODEL_FILES.hands), delegate), runningMode: 'IMAGE' });
     return { read: (vf) => L.jointsOfResults(pose.detect(vf), hands.detect(vf), vf.displayWidth, vf.displayHeight) };
 }

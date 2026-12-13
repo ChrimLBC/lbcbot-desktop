@@ -15,6 +15,9 @@
  *     a v1 record of the front camera (vtuber-*.json.gz, what the VTuber page's "Save the last 2 minutes" writes, so the existing tools
  *     read it), and read.json (the run: frames, hits, speed and CPU a camera). The reader id names the tracker build and its settings, and
  *     a folder that's there already is never written into.
+ *     --pose-model <file>: read Pose with this .task file (an absolute path outside the repo, e.g. pose_landmarker_heavy.task) in place of
+ *     the shipped lite one: offline truth only, never shipped. The models' sha then hashes that file (so the reader id differs), `reads` names
+ *     it (lite / full / heavy, by the file's name), and read.json and each camera file's header record its name and sha256. Absent: unchanged.
  *   node tools/capture-read.js --bitrate <out.json> (--src <session dir>:<k> | --y4m <file>) [--rates 5,10,20] [--seconds 20] [--delegate CPU|GPU] [--video] [--bitrate-mode constant] [--latency quality] [--touch] [--dot <dots.json>]
  *     the bitrate check (risk 5): the same frames read before encoding and after encoding at each rate (Mbps) with the capture window's
  *     encoder settings, the joints' distances (px) as p50 / p99 a rate. Each frame is read on its own (the tracker's pose and hand models in
@@ -56,16 +59,44 @@ const opt = (name, dflt = null) => { const i = argv.indexOf(`--${name}`); return
 const flag = (name) => argv.includes(`--${name}`);
 const LIMIT_MS = Number(process.env.CAPTURE_READ_LIMIT_MS || 4 * 3600 * 1000);
 const DELEGATE = opt('delegate', 'CPU') === 'GPU' ? 'GPU' : 'CPU';
+// (--pose-model: the Pose model from this file in place of the shipped lite one; checked in trackerBuild, passed to each window as `poseFile` in its job.)
+function poseModelFile() {
+    if (!argv.includes('--pose-model')) return null;
+    const f = opt('pose-model');
+    if (!f || f.startsWith('--')) return fail('--pose-model needs a file');
+    if (!path.isAbsolute(f)) return fail('--pose-model: an absolute path');
+    if (!/\.task$/i.test(f) || !fs.existsSync(f) || !fs.statSync(f).isFile()) return fail(`--pose-model: no .task file at ${f}`);
+    const real = fs.realpathSync(f), root = fs.realpathSync(ROOT) + path.sep;
+    if (real.startsWith(root)) return fail('--pose-model: a file outside the repo (it is never shipped)');
+    return real;
+}
+let POSE_FILE = null; // (set by trackerBuild in main, before any job is made)
 
 const log = (...a) => console.log(...a);
 const fail = (why) => { const e = new Error(why); e.exitCode = 2; throw e; };
 
 function trackerBuild(delegate) {
+    POSE_FILE = poseModelFile();
     const source = JSON.parse(fs.readFileSync(path.join(ROOT, 'src/shared/SOURCE.json'), 'utf8')).commit;
     const mediapipe = JSON.parse(fs.readFileSync(path.join(ROOT, 'node_modules/@mediapipe/tasks-vision/package.json'), 'utf8')).version;
-    const modelsSha = L.modelsShaOf(path.join(ROOT, 'src/assets/vtuber'));
+    const dir = path.join(ROOT, 'src/assets/vtuber');
+    if (!POSE_FILE) {
+        const modelsSha = L.modelsShaOf(dir);
+        const id = L.readerId({ source, mediapipe, modelsSha, delegate, filter: true });
+        return { id, source, mediapipe, modelsSha, delegate, filter: true, reads: 'face+pose(lite)+hands', models: L.MODEL_FILES };
+    }
+    // (As modelsShaOf hashes the three models, with the given file's bytes where the lite Pose model's would be.)
+    const sha = (buf) => require('crypto').createHash('sha256').update(buf).digest('hex');
+    const poseBytes = fs.readFileSync(POSE_FILE);
+    const poseSha = sha(poseBytes);
+    const modelsSha = sha(Object.entries(L.MODEL_FILES).map(([k, f]) => (k === 'pose' ? poseSha : sha(fs.readFileSync(path.join(dir, f))))).join('|'));
     const id = L.readerId({ source, mediapipe, modelsSha, delegate, filter: true });
-    return { id, source, mediapipe, modelsSha, delegate, filter: true, reads: 'face+pose(lite)+hands', models: L.MODEL_FILES };
+    const poseName = path.basename(POSE_FILE);
+    const size = (/heavy/i.test(poseName) && 'heavy') || (/full/i.test(poseName) && 'full') || (/lite/i.test(poseName) && 'lite') || poseName;
+    return {
+        id, source, mediapipe, modelsSha, delegate, filter: true, reads: `face+pose(${size})+hands`,
+        models: { ...L.MODEL_FILES, pose: poseName }, poseModel: { file: poseName, sha256: poseSha },
+    };
 }
 
 let jobCount = 0;
@@ -210,7 +241,7 @@ async function readInto(dir, out, session, build, cams) {
         const rows = parseIndex(fs.readFileSync(path.join(dir, c.index), 'utf8'));
         const parts = L.splitRows(rows, c.got && c.got.frameRate > 45 ? split * 2 : split, L.WARM_S);
         parts.forEach((p, part) => jobs.push({
-            mode: 'read', root: ROOT, dir, out, build, k: c.k, codec: c.codec, video: c.video, index: c.index, front: c.k === front, part, ...p,
+            mode: 'read', root: ROOT, poseFile: POSE_FILE, dir, out, build, k: c.k, codec: c.codec, video: c.video, index: c.index, front: c.k === front, part, ...p,
             session: { id: session.id, origin: session.clock && session.clock.origin, scene: session.scene || null },
         }));
     }
@@ -287,7 +318,7 @@ async function bitrateCheck() {
     const build = trackerBuild(DELEGATE);
     const meter = cpuMeter();
     // (--dot: a made reel's known dot (tools/capture-calib.js dotreel), the wand's finder in place of the trackers.)
-    const r = await runWindow({ mode: 'bitrate', root: ROOT, build, src, rates, seconds, video: flag('video'), touch: flag('touch'), bitrateMode: opt('bitrate-mode') || null, latency: opt('latency') || null, dot: opt('dot') ? path.resolve(opt('dot')) : null }, (m) => log(`  ${m.frames} frames`));
+    const r = await runWindow({ mode: 'bitrate', root: ROOT, poseFile: POSE_FILE, build, src, rates, seconds, video: flag('video'), touch: flag('touch'), bitrateMode: opt('bitrate-mode') || null, latency: opt('latency') || null, dot: opt('dot') ? path.resolve(opt('dot')) : null }, (m) => log(`  ${m.frames} frames`));
     const cores = meter.stop();
     const doc = { kind: 'lbcbot-capture-bitrate', reader: build, src: { kind: src.kind, name: path.basename(src.file || src.dir) }, seconds, cores, ...r.result };
     doc.encoder = { bitrateMode: opt('bitrate-mode') || 'variable', latency: opt('latency') || 'quality' };
