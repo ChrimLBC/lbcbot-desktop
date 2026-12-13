@@ -1,0 +1,215 @@
+'use strict';
+
+/* CAP-5: 3D from the views (tools/captureTruth.js) against hand-worked cases: exact two- and three-view points, a weighted case, a planted
+   misread, a planted swap, a spline holding a bone, a pair against three, and the truth format (its lines, its id, and that nothing is
+   written outside the session: risk 11). */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const C = require('../tools/captureCalib');
+const S = require('../tools/captureScene');
+const T = require('../tools/captureTruth');
+
+const near = (a, b, tol, what) => assert.ok(Math.abs(a - b) <= tol, `${what}: ${a} vs ${b} (±${tol})`);
+const W = 1920, H = 1080;
+
+/** A solver camera at `pos` looking at `target` (world y up; the camera's x right, y down, z forward). */
+function look(pos, target, f, extra = {}) {
+    const z = C.unit(C.sub(target, pos)), x = C.unit(C.cross([0, -1, 0], z)), y = C.cross(z, x);
+    const R = [...x, ...y, ...z];
+    return { R, t: C.scale(C.mulRv(R, pos), -1), f, cx: (W - 1) / 2, cy: (H - 1) / 2, k1: 0, k2: 0, w: W, h: H, d: 0, sig: [2, 2, 2, 2, 2, 2], ...extra };
+}
+const CAMS = [
+    look([0, 1.4, -1.2], [0, 1.35, 0], 1300, { k: 0, name: 'front', fps: 30 }),
+    look([-0.9, 1.45, -0.85], [0, 1.35, 0], 1200, { k: 1, name: 'left', fps: 30 }),
+    look([0.9, 1.4, -0.85], [0, 1.35, 0], 1250, { k: 2, name: 'right', fps: 30 }),
+    look([0.1, 2.0, -1.0], [0, 1.35, 0], 1000, { k: 3, name: 'high', fps: 60, d: 7 }),
+];
+
+/** A body facing the front camera (its left on -x, the nose toward -z), each joint drifting on its own (ms in, metres out). */
+function bodyAt(t) {
+    const X = new Array(T.POSE_N);
+    for (let a = 0; a < T.POSE_N; a += 1) {
+        const b = T.PARTNER[a];
+        if (b < a) continue;
+        const p = b === a ? [0, 1.62, -0.1] : [0.06 + 0.012 * a, 1.68 - 0.022 * a, -0.01 * (a % 4)];
+        const left = S.POSE_NAMES[a].startsWith('left');
+        X[a] = [left ? -p[0] : p[0], p[1], p[2]];
+        if (b !== a) X[b] = [-X[a][0], p[1], p[2]];
+    }
+    return X.map((p, j) => C.add(p, [0.08 * Math.sin(0.002 * t + 0.3 * j), 0.05 * Math.sin(0.003 * t + j), 0.05 * Math.sin(0.0017 * t + 2 * j)]));
+}
+
+/** Gaussian noise from a seeded stream. */
+const gauss = (rnd) => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+
+/** A camera's reader rows over `ms` (its own session clock; the instant seen is at - d), with `noise` px, joints in `skip` never read. */
+function rowsOf(cam, { ms = 4000, noise = 0.6, seed = 5, skip = [] } = {}) {
+    const rnd = C.rng(seed + cam.k * 101), P = C.newProj(false), out = [], dt = 1000 / cam.fps;
+    for (let i = 0, at = 0; at <= ms; i += 1, at = i * dt) {
+        const X = bodyAt(at - cam.d);
+        const img = X.map((p, j) => {
+            if (skip.includes(j) || !C.projJ(cam, p, P)) return null;
+            return [(P.u + noise * gauss(rnd) + 0.5) / W, (P.v + noise * gauss(rnd) + 0.5) / H, 0, 1, 1];
+        });
+        out.push({ at, n: i, w: W, h: H, pose: { img }, hands: [] });
+    }
+    return out;
+}
+const tracksOf = (cams, opts = {}) => cams.map((cam) => T.readTrack(rowsOf(cam, { ...opts, skip: (opts.skipBy && opts.skipBy[cam.k]) || [] }), cam));
+const viewAt = (cam, X, du = 0, dv = 0, w = 1) => { const P = C.newProj(false); assert.ok(C.projJ(cam, X, P)); return { c: cam.k, cam, u: P.u + du, v: P.v + dv, w, dist: 0 }; };
+
+test('exact two- and three-view points come back exactly, and a third view tightens σ', () => {
+    const X = [0.12, 1.21, 0.07];
+    const two = T.pointOf([viewAt(CAMS[0], X), viewAt(CAMS[1], X)]);
+    const three = T.pointOf([viewAt(CAMS[0], X), viewAt(CAMS[1], X), viewAt(CAMS[2], X)]);
+    for (const [q, what] of [[two, 'two views'], [three, 'three views']]) {
+        for (let a = 0; a < 3; a += 1) near(q.X[a], X[a], 1e-7, `${what}, axis ${a}`);
+        assert.ok(Math.max(...q.err) < 1e-4, `${what}: reprojection ${q.err}`);
+        assert.ok(Number.isFinite(q.sigma) && q.sigma > 0, `${what}: σ ${q.sigma}`);
+    }
+    assert.ok(three.sigma < two.sigma, `σ: three ${three.sigma} vs two ${two.sigma}`);
+});
+
+test('a weighted case: three cameras in a row, the middle view 6 px off, moves the point by its weight\'s share', () => {
+    // (Cameras at x = -0.5, 0, 0.5 looking along +z, f = 1000, the point 2 m out. Linearised, X and Z decouple (Σ w x = 0), so the
+    // middle view's δ moves the point across by (Z/f)·δ·w0/(2w + w0) and not in depth: 4 mm at equal weights, 8 at 4×, 1.33 at ¼.)
+    const row = [-0.5, 0, 0.5].map((x, k) => look([x, 0, 0], [x, 0, 1], 1000, { k }));
+    const X = [0, 0, 2];
+    for (const [w0, mm] of [[1, 4], [4, 8], [0.25, 4 / 3]]) {
+        const q = T.pointOf([viewAt(row[0], X), viewAt(row[1], X, 6, 0, w0), viewAt(row[2], X)], Infinity);
+        near(Math.abs(q.X[0] - X[0]) * 1000, mm, 0.05, `across, middle weight ${w0}`);
+        near(q.X[1], 0, 1e-6, `height, middle weight ${w0}`);
+        near(q.X[2], 2, 5e-4, `depth, middle weight ${w0}`);
+    }
+    // (A view sampled between frames of a moving joint weighs less than one on a frame: its distance to a real frame.)
+    const tracks = tracksOf(CAMS.slice(0, 2), { noise: 0 }), dt = 1000 / 30;
+    const on = T.viewsAt(tracks, CAMS, 15, 20 * dt), between = T.viewsAt(tracks, CAMS, 15, 20.5 * dt);
+    assert.ok(on[0].dist === 0 && between[0].dist > 0, 'distance to a frame');
+    assert.ok(between[0].w < on[0].w, `weight between frames ${between[0].w} vs on a frame ${on[0].w}`);
+});
+
+test('the leave-one-view-out catch finds a planted misread and drops nothing else (four cameras, 30 and 60 fps)', () => {
+    const tracks = tracksOf(CAMS), J = T.NJ, i = 60, j = 15, tr = tracks[1];
+    tr.pos[(i * J + j) * 2] += 45; tr.pos[(i * J + j) * 2 + 1] -= 30;
+    const grid = T.gridOf(tracks, CAMS);
+    const lines = T.sessionLines(tracks, CAMS, grid, T.POSE_JOINTS);
+    assert.equal(lines.loo[1][3], 15, 'the line: 3× a clean session\'s median is under 15 px, so 15');
+    const count = T.catchPass(tracks, CAMS, lines, T.POSE_JOINTS);
+    assert.equal(tr.state[i * J + j], T.R.MISREAD);
+    assert.deepEqual(count, { misread: 1, conflict: 0 });
+    // (With two views only, the same misread is an epipolar conflict: both readings out, neither called the misread.)
+    const pair = tracksOf(CAMS.slice(0, 2));
+    pair[1].pos[(i * J + j) * 2] += 45; pair[1].pos[(i * J + j) * 2 + 1] -= 30;
+    const g2 = T.gridOf(pair, CAMS), l2 = T.sessionLines(pair, CAMS, g2, T.POSE_JOINTS);
+    const c2 = T.catchPass(pair, CAMS, l2, T.POSE_JOINTS);
+    assert.deepEqual(c2, { misread: 0, conflict: 2 });
+    assert.equal(pair[0].state[i * J + j], T.R.CONFLICT);
+    assert.equal(pair[1].state[i * J + j], T.R.CONFLICT);
+});
+
+test('the left-right swap test finds a planted swap, undoes it, and swaps nothing else', () => {
+    const tracks = tracksOf(CAMS), J = T.NJ, i = 40, tr = tracks[2];
+    const truthL = tr.pos.slice((i * J + 15) * 2, (i * J + 15) * 2 + 2);
+    T.swapPose(tr, i); tr.swapped[i] = 0;
+    assert.ok(Math.hypot(tr.pos[(i * J + 15) * 2] - truthL[0], tr.pos[(i * J + 15) * 2 + 1] - truthL[1]) > 50, 'planted');
+    const grid = T.gridOf(tracks, CAMS), lines = T.sessionLines(tracks, CAMS, grid, T.POSE_JOINTS);
+    const found = T.swapPass(tracks, CAMS, lines);
+    assert.equal(found[2][i], 1);
+    assert.equal(found.reduce((a, f) => a + f.reduce((s, x) => s + x, 0), 0), 1, 'one swap found in all');
+    assert.equal(tr.swapped[i], 1);
+    near(tr.pos[(i * J + 15) * 2], truthL[0], 1e-3, 'left wrist u back');
+    near(tr.pos[(i * J + 15) * 2 + 1], truthL[1], 1e-3, 'left wrist v back');
+});
+
+test('the spline track holds a bone to its session length, and still follows the joint', () => {
+    const grid = { hz: 60, step: 1000 / 60, t0: 0, n: 240 }, raw = T.newSeries(grid.n), rnd = C.rng(9);
+    const sh = (i) => [0.2 + 0.03 * Math.sin(i / 30), 1.4, 0.05 * Math.cos(i / 40)];
+    const el = (i) => { const a = i / 25; return C.add(sh(i), C.scale(C.unit([Math.sin(a), -Math.cos(a), 0.3 * Math.sin(a / 2)]), 0.3)); };
+    for (let i = 0; i < grid.n; i += 1) {
+        T.set3(raw, i, 11, sh(i).map((x) => x + 0.003 * gauss(rnd)), 0.003);
+        T.set3(raw, i, 13, el(i).map((x) => x + 0.003 * gauss(rnd)), 0.003);
+    }
+    const bones = T.sessionBones(raw, { bones: [[11, 13]] });
+    near(bones[0].len, 0.3, 0.003, 'the session\'s length');
+    assert.ok(bones[0].spread > 0.001, `raw spread ${bones[0].spread}`);
+    const free = T.trackOf(raw, grid, [11, 13], null), held = T.trackOf(raw, grid, [11, 13], [{ a: 11, b: 13, len: 0.3 }]);
+    let worstFree = 0, worstHeld = 0, sq = 0;
+    for (let i = 0; i < grid.n; i += 1) {
+        const lf = C.norm(C.sub(T.at3(free, i, 13), T.at3(free, i, 11))), lh = C.norm(C.sub(T.at3(held, i, 13), T.at3(held, i, 11)));
+        worstFree = Math.max(worstFree, Math.abs(lf - 0.3)); worstHeld = Math.max(worstHeld, Math.abs(lh - 0.3));
+        sq += C.norm(C.sub(T.at3(held, i, 13), el(i))) ** 2;
+    }
+    assert.ok(worstHeld < 1e-6, `held: ${worstHeld}`);
+    assert.ok(worstFree > 1e-3, `free: ${worstFree}`);
+    assert.ok(Math.sqrt(sq / grid.n) < 0.003, `the held elbow against the true one: ${Math.sqrt(sq / grid.n)} m RMS`);
+});
+
+test('a pair against three: what only the third camera adds is "seen by one" in the pair, the rest within millimetres', () => {
+    const three = CAMS.slice(0, 3), skipBy = { 0: [16] };
+    const all = T.buildTruth(tracksOf(three, { skipBy }), three), pair = T.buildTruth(tracksOf(three.slice(0, 2), { skipBy }), three.slice(0, 2));
+    const covAll = T.coverage(all.raw, [15, 16]), covPair = T.coverage(pair.raw, [15, 16]);
+    assert.ok(covAll.left_wrist > 0.97 && covAll.right_wrist > 0.97, JSON.stringify(covAll));
+    assert.ok(covPair.left_wrist > 0.97, JSON.stringify(covPair));
+    assert.equal(covPair.right_wrist, 0, 'one view in the pair: no truth');
+    let ones = 0, n = 0, worst = 0;
+    for (let i = 0; i < pair.raw.n; i += 1) {
+        if (pair.raw.flags[i * T.NJ + 16] & T.F.ONE) ones += 1;
+        if (T.isTruth(pair.raw, i, 15) && T.isTruth(all.raw, i, 15)) { n += 1; worst = Math.max(worst, C.norm(C.sub(T.at3(pair.raw, i, 15), T.at3(all.raw, i, 15)))); }
+    }
+    assert.ok(ones > 0.97 * pair.raw.n, `flagged seen by one: ${ones}/${pair.raw.n}`);
+    assert.ok(n > 0.97 * pair.raw.n && worst < 0.004, `pair against three: ${n} samples, worst ${worst} m`);
+    // (The one-view guess: on its ray, wide σ.)
+    const g = pair.raw.sig[100 * T.NJ + 16];
+    near(g, T.ONE_SIGMA_M, 1e-6, 'a one-view sample\'s σ');
+});
+
+test('the truth format: frame lines round-trip, the id names its inputs, and nothing is written outside the session (risk 11)', () => {
+    const grid = { hz: 60, step: 1000 / 60, t0: 12.5, n: 3 }, s = T.newSeries(3);
+    T.set3(s, 0, 15, [0.12345, -1.2, 2.5], 0.0042); s.mask[15] = 0b101; s.flags[15] = T.F.MISREAD;
+    T.set3(s, 2, 40, [0.5, 0.25, 1], T.ONE_SIGMA_M); s.mask[2 * T.NJ + 40] = 0b10; s.flags[2 * T.NJ + 40] = T.F.ONE;
+    const text = T.frameLines(s, grid), back = T.parseLines(text, 3);
+    assert.equal(text.trim().split('\n').length, 3);
+    assert.deepEqual(JSON.parse(text.split('\n')[0]), { i: 0, t: 12.5, j: [[15, 1235, -12000, 25000, 42, 5, T.F.MISREAD]] });
+    for (const [i, j] of [[0, 15], [2, 40]]) {
+        const x = i * T.NJ + j;
+        for (let a = 0; a < 3; a += 1) near(back.X[x * 3 + a], s.X[x * 3 + a], 5e-5, `round trip ${j}`);
+        assert.equal(back.mask[x], s.mask[x]); assert.equal(back.flags[x], s.flags[x]);
+    }
+    assert.equal(T.has(back, 1, 15), false);
+    const id = T.truthId('paper/1', 'c2-x', { a: 1, b: [2] });
+    assert.equal(id, T.truthId('paper/1', 'c2-x', { b: [2], a: 1 }), 'settings in any order');
+    assert.notEqual(id, T.truthId('paper/1', 'c2-x', { a: 2, b: [2] }), 'other settings, another id');
+    assert.match(id, /^t1-paper_1--c2-x-[0-9a-f]{8}$/);
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cap5-truth-')), sess = path.join(root, 'session'), outside = path.join(root, 'outside');
+    fs.mkdirSync(sess); fs.mkdirSync(outside);
+    const listing = () => {
+        const out = [];
+        const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); out.push(path.relative(root, p)); if (e.isDirectory() && !e.isSymbolicLink()) walk(p); } };
+        walk(root);
+        return out.sort();
+    };
+    try {
+        const dir = T.writeTruth(sess, id, { 'meta.json': '{}', 'raw.jsonl.gz': Buffer.from([1, 2]) });
+        assert.equal(dir, path.join(fs.realpathSync(sess), 'truth', id));
+        assert.equal(fs.statSync(path.join(dir, 'meta.json')).mode & 0o777, 0o600);
+        const before = listing();
+        for (const [badId, files, what] of [
+            ['../escape', { 'meta.json': '{}' }, 'an id with a path'], ['..', { 'meta.json': '{}' }, 'a dot id'],
+            ['ok-id', { '../../outside/x': '1' }, 'a file name with a path'], ['ok-id2', { '..': '1' }, 'a dot file name'],
+            [id, { 'meta.json': '{}' }, 'an id written already'],
+        ]) assert.throws(() => T.writeTruth(sess, badId, files), undefined, what);
+        assert.deepEqual(listing(), before, 'nothing written by the refusals');
+        // (A session whose truth folder leads elsewhere is refused before anything is written.)
+        const sess2 = path.join(root, 'session2');
+        fs.mkdirSync(sess2); fs.symlinkSync(outside, path.join(sess2, 'truth'));
+        assert.throws(() => T.writeTruth(sess2, 'x1', { 'meta.json': '{}' }), /leads out/);
+        assert.deepEqual(fs.readdirSync(outside), [], 'nothing outside');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
