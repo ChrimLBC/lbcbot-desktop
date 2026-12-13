@@ -147,8 +147,12 @@ test('the stop: training refuses any source that isn\'t rendered unless the clea
     assert.equal(C.trainable([src('rendered')], null).ok, true);
     assert.deepEqual(C.trainable([src('rendered'), src('session')], null).refused, [{ id: 'session', kind: 'session' }]);
     // The kinds: his three scenes and anything made from a record are records; a paper scene of render-1's or the library's motion is rendered.
-    assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'paper', motion: { kind: 'scene truth', scene: 'render' } }, 'paper-moves-4cam'), 'rendered');
-    assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'paper', motion: { kind: 'scene truth', scene: 'moves' } }, 'moves-train-4cam'), 'rendered');
+    const noise = { from: { scene: 'scene-render-1', source: 'render' } };
+    assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'paper', motion: { kind: 'scene truth', scene: 'render' }, noise }, 'paper-moves-4cam'), 'rendered');
+    assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'paper', motion: { kind: 'scene truth', scene: 'moves' }, noise }, 'moves-train-4cam'), 'rendered');
+    // A paper scene of rendered motion read through noise fitted on a session or on his scene: not rendered.
+    assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'paper', motion: { kind: 'scene truth', scene: 'moves' }, noise: { from: { cap5: 't2-x' } } }, 'm'), 'unknown');
+    assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'paper', motion: { kind: 'scene truth', scene: 'moves' }, noise: { from: { scene: 'paper-hard-4cam', source: 'render' } } }, 'm'), 'unknown');
     assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'render', motion: null }, 'render-1'), 'rendered');
     assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'paper', motion: { kind: 'v1 record (local only)' } }, 'x'), 'record');
     assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'paper', motion: { kind: 'scene truth', scene: 'render' } }, 'paper-clip1-4cam'), 'record');
@@ -166,6 +170,9 @@ test('the stop: training refuses any source that isn\'t rendered unless the clea
         assert.equal(C.trainable([src('unknown')], C.clearOf(file)).ok, false);
         fs.writeFileSync(file, '{"kind":"something else","clear":"a","allow":["session"]}');
         assert.equal(C.trainable([src('session')], C.clearOf(file)).ok, false);
+        // A noise file's origin is the scene above it: none here, so it is no rendered scene's.
+        fs.writeFileSync(path.join(dir, 'noise.json'), '{}');
+        assert.equal(C.noiseOrigin(path.join(dir, 'noise.json')).kind, 'unknown');
         // The builder refuses a session in a training role before it reads anything.
         assert.throws(() => C.buildSet({ name: 'x', out: path.join(dir, 'out'), sources: [{ dir, role: 'train', kind: 'session', truth: 't', calib: 'c', run: 'r' }] }), /refused: training on .*\(session\)/);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }

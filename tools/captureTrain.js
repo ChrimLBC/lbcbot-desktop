@@ -143,6 +143,8 @@ function makeFeaturizer() {
     const hist = [];
     return (rd, w, h, tMs, wz) => {
         const P = rd && rd.pose && rd.pose.img;
+        // (A point the reader didn't place (the scene maker's [0, 0, 0, 0.01, 0.01] behind the camera): zero, not in the picture.)
+        const unread = (p) => !p || (p[3] != null && p[3] <= 0.011 && p[4] != null && p[4] <= 0.011);
         if (!P || !P[11] || !P[12]) return null;
         const A = w / h, pic = (p) => [p[0] * A, p[1]];
         const a = pic(P[11]), b = pic(P[12]), O = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], wNow = Math.hypot(a[0] - b[0], a[1] - b[1]);
@@ -153,6 +155,7 @@ function makeFeaturizer() {
         const W = rd.pose.world, Wm = W && W[11] && W[12] ? mid(W[11], W[12]) : null, sw = Wm ? Math.max(0.05, norm(sub(W[11], W[12]))) : 1;
         for (let j = 0; j < POSE_IN; j += 1) {
             const p = P[j], q = pic(p), o = j * 6;
+            if (unread(p)) continue;
             x[o] = (q[0] - O[0]) / U; x[o + 1] = (q[1] - O[1]) / U; x[o + 2] = p[3] == null ? 1 : p[3]; x[o + 3] = p[4] == null ? 1 : p[4];
             x[o + 4] = inPic(p) ? 1 : 0;
             x[o + 5] = Wm && W[j] ? (W[j][2] - Wm[2]) / sw + (wz ? wz(j) : 0) : 0;
@@ -246,8 +249,25 @@ function kindOf(truth, name) {
     const m = truth.motion || null;
     if (m && typeof m.kind === 'string' && /record/i.test(m.kind)) return 'record';
     if ((truth.source === 'render' || truth.source === 'moves') && (!m || m.kind !== 'scene truth')) return 'rendered';
-    if (truth.source === 'paper' && m && m.kind === 'scene truth' && RENDERED_MOTIONS.includes(m.scene)) return 'rendered';
+    // (A paper scene's noise counts too: a model fitted from a session or record would carry his reader's habits into training.)
+    if (truth.source === 'paper' && m && m.kind === 'scene truth' && RENDERED_MOTIONS.includes(m.scene) && noiseRendered(truth.noise && truth.noise.from)) return 'rendered';
     return 'unknown';
+}
+
+/** A noise model's recorded origin is a rendered scene (the scene maker's `from`: { scene, source: 'render' }), never one of his. */
+const noiseRendered = (from) => !!from && from.source === 'render' && typeof from.scene === 'string' && !HIS.includes(from.scene) && !HIS.includes(from.scene.replace(/^scene-/, ''));
+
+/**
+ * A noise file's origin: the scene folder above it (its truth.json's kind) and its sha256. Only a model fitted on a rendered scene may
+ * shape training rows.
+ */
+function noiseOrigin(file) {
+    const real = fs.realpathSync.native(file), sha256 = crypto.createHash('sha256').update(fs.readFileSync(real)).digest('hex');
+    for (let d = path.dirname(real); path.dirname(d) !== d; d = path.dirname(d)) {
+        const t = path.join(d, 'truth.json');
+        if (fs.existsSync(t)) return { file: real, sha256, scene: path.basename(d), kind: kindOf(JSON.parse(fs.readFileSync(t, 'utf8')), path.basename(d)) };
+    }
+    return { file: real, sha256, scene: null, kind: 'unknown' };
 }
 
 const CLEAR_KIND = 'lbcbot-train-clear';
@@ -380,8 +400,10 @@ function streamsOf(src, opts) {
             if (tau == null || !fr.pose) continue;
             const T = truthAt(k, tau), w = fr.w || cam.w, h = fr.h || cam.h;
             if (!T || !T.pose) continue;
+            // (A knocked camera (--bump) reads from its new place after the knock.)
+            const view = cam.bump && tau >= cam.bump.atMs ? { ...cam, R: cam.bump.R, t: cam.bump.t } : cam;
             const rd = paper ? lowerOffPicture({ pose: { img: fr.pose.img.map((p) => p.slice()), world: fr.pose.world }, hands: fr.hands }, R) : fr;
-            const x = fz(rd, w, h, tau, wz), t = targetsOf(truthInCamera(cam, T));
+            const x = fz(rd, w, h, tau, wz), t = targetsOf(truthInCamera(view, T));
             if (x && t) rows.push({ x, y: t.y, m: t.m, n, tMs: tau });
         }
         const role = src.role === 'train' && inBand(cam.yawDeg, opts.heldYaw) ? 'heldcam' : src.role;
@@ -437,15 +459,17 @@ function streamsOf(src, opts) {
 function sceneSource(spec) {
     const dir = fs.realpathSync.native(spec.dir), name = path.basename(dir);
     if (spec.kind === 'session') {
-        return { id: `${name}:${spec.truth}`, dir, name, kind: 'session', role: spec.role, truth: spec.truth, calib: spec.calib, run: spec.run, motionIds: [], prints: [],
-            truthFields: { kind: 'lbcbot-capture-truth3d', truth: spec.truth, calib: spec.calib } };
+        // (A made scene's truth/ is a session too; one made from a record stays a record.)
+        const sceneTruth = path.join(dir, 'truth.json'), scene = fs.existsSync(sceneTruth) ? kindOf(JSON.parse(fs.readFileSync(sceneTruth, 'utf8')), name) : (HIS.includes(name) ? 'record' : null);
+        return { id: `${name}:${spec.truth}`, dir, name, kind: scene === 'record' ? 'record' : 'session', role: spec.role, truth: spec.truth, calib: spec.calib, run: spec.run, motionIds: [], prints: [],
+            truthFields: { kind: 'lbcbot-capture-truth3d', truth: spec.truth, calib: spec.calib, scene } };
     }
     const T = JSON.parse(fs.readFileSync(path.join(dir, 'truth.json'), 'utf8')), kind = kindOf(T, name);
     const run = spec.run || (fs.readdirSync(path.join(dir, 'read')).sort()[0]);
     const exposure = new Map(Object.entries(T.frames || {}).map(([k, rows]) => [+k, new Map(rows.map(([n, e]) => [n, e]))]));
     return { id: `${name}:${run}`, dir, name, kind, role: spec.role, run, paper: T.source === 'paper', truthJson: T, exposure: (k) => exposure.get(k) || null,
         motionIds: motionIds(T), prints: [...motionPrints(T.track)],
-        truthFields: { kind: T.kind, source: T.source, motion: T.motion ? { kind: T.motion.kind, scene: T.motion.scene } : null } };
+        truthFields: { kind: T.kind, source: T.source, motion: T.motion ? { kind: T.motion.kind, scene: T.motion.scene } : null, noiseFrom: T.noise && T.noise.from ? { source: T.noise.from.source || null, scene: T.noise.from.scene || null } : null } };
 }
 
 /** Is `dir` inside a git checkout? (Sets are data: they never go near a repo.) */
@@ -465,6 +489,7 @@ function buildSet(spec) {
     const sources = spec.sources.map((s) => { if (!ROLES.includes(s.role)) throw new Error(`not a role: ${s.role}`); return sceneSource(s); });
     const gate = trainable(sources.filter((s) => s.role === 'train'), spec.clear || null);
     if (!gate.ok) throw new Error(`refused: training on ${gate.refused.map((r) => `${r.id} (${r.kind})`).join(', ')}: rendered sources only (the stop, HANDOFF CAP-8)`);
+    if (sources.some((s) => s.role === 'train') && !(spec.noiseOrigin && spec.noiseOrigin.kind === 'rendered')) throw new Error('refused: the noise model for training rows must be fitted on a rendered scene');
     const opts = { noise: spec.noise, seed: spec.seed || 1, copies: spec.copies || 0, chunkS: spec.chunkS || 10, heldYaw: spec.heldYaw, wzNoise: spec.wzNoise };
     const streams = [];
     for (const src of sources) for (const st of streamsOf(src, { ...opts, cams: (spec.sources.find((x) => fs.realpathSync.native(x.dir) === src.dir && x.role === src.role) || {}).cams })) streams.push(st);
@@ -479,6 +504,7 @@ function buildSet(spec) {
     const set = {
         kind: 'lbcbot-capture-trainset', v: 1, name: spec.name, made: new Date().toISOString(), tool: 'tools/captureTrain.js (CAP-9a1)',
         stop: 'NVIDIA US11417011B2 (HANDOFF CAP-8): the trainer takes rendered sources only until the clear file allows more; his records never',
+        noise: spec.noiseOrigin || null,
         sources: sources.map((s) => ({ id: s.id, name: s.name, dir: s.dir, kind: s.kind, role: s.role, run: s.run, truth: s.truth || null, calib: s.calib || null, truthFields: s.truthFields, motionIds: s.motionIds, prints: s.prints })),
         split: { heldYaw: spec.heldYaw || null, by: 'scene (its motion) and camera (|yaw| in the band, real or virtual)', rowRoles: ROW_ROLE },
         layout: LAYOUT, targets: TARGETS, mirror: mirrorMaps(), proportions: PROPORTIONS, window: 16,
@@ -502,6 +528,6 @@ function buildSet(spec) {
 
 module.exports = {
     toFrame, virtualCamera, rotZ, mulRR, proportioned, PROPORTIONS, LAYOUT, TARGETS, F, T_N, partnerName, mirrorMaps, applyMap,
-    makeFeaturizer, targetsOf, truthInCamera, segCross, HIS, kindOf, CLEAR_KIND, clearOf, trainable, motionIds, motionPrints, readFrames,
+    makeFeaturizer, targetsOf, truthInCamera, segCross, HIS, kindOf, noiseRendered, noiseOrigin, CLEAR_KIND, clearOf, trainable, motionIds, motionPrints, readFrames,
     lowerOffPicture, readSessionTruth, inBand, leakCheck, ROW_ROLE, streamsOf, sceneSource, buildSet, inGit,
 };
