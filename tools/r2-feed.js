@@ -237,7 +237,8 @@ async function publish({ prefix, dir }) {
     // (tools/linux-feed-order.js puts it there after the build).
     if (feedFile === FEEDS.linux) {
         const raw = yaml.load(builtYml) || {};
-        if (raw.path !== 'LBCBot.AppImage' || !raw.files || String(raw.files[0].url) !== 'LBCBot.AppImage') {
+        const first = Array.isArray(raw.files) && raw.files[0];
+        if (raw.path !== 'LBCBot.AppImage' || !first || String(first.url) !== 'LBCBot.AppImage' || raw.sha512 !== first.sha512) {
             throw new Error(`${feedFile} must name LBCBot.AppImage first (path ${raw.path}): run tools/linux-feed-order.js on it`);
         }
     }

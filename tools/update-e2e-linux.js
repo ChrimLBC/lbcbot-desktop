@@ -87,9 +87,12 @@ const mountOf = (p) => (/\/\.mount_LBCBot[^/\s]*/.exec(p.argv.join(' ')) || ['']
 const rendererUp = ({ mount, notMount } = {}) => appProcs().some((p) => p.argv.includes('--type=renderer')
     && (!mount || mountOf(p) === mount) && (!notMount || mountOf(p) !== notMount));
 const rendererPids = () => appProcs().filter((p) => p.argv.includes('--type=renderer')).map((p) => p.pid);
-/** The app's own window is on the screen: titled "LBCBot" (the Updating window is "Updating LBCBot"). Needs xwininfo (x11-utils). */
+/**
+ * The app's own window is on the screen: a window NAMED "LBCBot" (the Updating window is "Updating LBCBot"). The name is the field
+ * right after the window id; every window's class is "LBCBot" too, so a bare "LBCBot" would match any of them. Needs x11-utils.
+ */
 const appWindowUp = () => {
-    try { return /"LBCBot"/.test(execFileSync('xwininfo', ['-root', '-tree'], { encoding: 'utf8' })); } catch (_) { return false; }
+    try { return /^\s*0x[0-9a-f]+ "LBCBot":/m.test(execFileSync('xwininfo', ['-root', '-tree'], { encoding: 'utf8' })); } catch (_) { return false; }
 };
 const markState = (state) => { const m = readMark(); return m && m.state === state ? m : null; };
 const mainProc = () => appProcs()
