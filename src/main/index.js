@@ -24,6 +24,7 @@ const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage, cleanPrefs, prefsO
 const { CaptureReport } = require('./vtuberCaptureReport');
 const { readNvencSessions, nvencBudget, NVENC_LIMIT, localObsStats } = require('./vtuberCaptureGiveWay');
 const { MOVES, MOVES_ID } = require('./vtuberCaptureMoves');
+const { addPhoneVideo, removePhoneVideo, lastSession } = require('./vtuberCapturePhone');
 const {
     DEVICE_PERMISSIONS, PRESENCE_MARKER, callLogin, callMayCapture, guardWebview, guestMayLoad, otherMayUse,
 } = require('./capturePolicy');
@@ -102,6 +103,8 @@ let lbcbot = null;
 let vtuber = null;
 /** VTuber capture's recording engine (vtuberCapture.js): one session at a time, in its own hidden window. CAP-2's card drives it from main. */
 let capture = null, captureReport = null, quitAfterCapture = false;
+/** Where the sessions are kept (the recorder's root; CAP-7p's phone videos go into the same folders). */
+const captureRoot = () => path.join(app.getPath('userData'), CAPTURE_DIR);
 /** The app window's own page, the one place the Capture card's calls are taken from. */
 const MAIN_PAGE = path.join(__dirname, '..', 'renderer', 'index.html');
 /** The record the VTuber page saved last (its "Show it" opens the folder there). */
@@ -2107,6 +2110,8 @@ function registerIpc() {
         return {
             on: true, status: capture.status(), moves: MOVES, standins: capture.offered.map((x, i) => ({ i, fps: x.fps })), disk: await capture.room(ask),
             prefs: prefsOut(store.capture()),
+            // (CAP-7p: the last finished session, for its phone video: one session.json read, on the card's refresh only.)
+            last: await lastSession(captureRoot(), capture.s ? capture.s.id : null).catch(() => null),
         };
     });
     // (CAP-S: the card's cap, ticks and Front, autosaved; checked in vtuberCapture.js. Only from the card's page with the tools on.)
@@ -2134,6 +2139,36 @@ function registerIpc() {
     });
     // (Stop is taken from the page with the tools off too: a session can always be stopped from where it's shown.)
     ipcMain.handle('vtuber-capture-stop', async (event) => (fromMainPage(event) ? capture.stop('stopped') : null));
+    /*
+     * CAP-7p: his phone's own MP4 added to a finished session as one more camera (main/vtuberCapturePhone.js reads, checks and copies it).
+     * The page names only the session; main asks for the file in its own dialog. One at a time; never while a session records.
+     */
+    let phoneBusy = false;
+    const SESSION_ID = /^\d{8}-\d{6}-[0-9a-f]{6}$/;
+    ipcMain.handle('vtuber-capture-phone-add', async (event, id) => {
+        if (!fromCardPage(event) || typeof id !== 'string' || !SESSION_ID.test(id)) return { ok: false, why: 'Not allowed.' };
+        if (phoneBusy) return { ok: false, code: 'busy', why: 'A video is being added already.' };
+        if (capture.s) return { ok: false, code: 'running', why: 'Stop the recording first.' };
+        phoneBusy = true;
+        try {
+            const pick = await dialog.showOpenDialog(mainWindow, {
+                title: 'Add a phone video', buttonLabel: 'Add', properties: ['openFile'],
+                filters: [{ name: 'Videos', extensions: ['mp4', 'MP4', 'm4v', 'mov', 'MOV'] }, { name: 'All files', extensions: ['*'] }],
+            });
+            if (pick.canceled || !pick.filePaths || !pick.filePaths[0]) return { ok: false, canceled: true };
+            if (!fromCardPage(event)) return { ok: false, why: 'Not allowed.' };
+            const send = (p) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtuber-capture-phone', { id, phase: p.phase, done: p.done }); };
+            return await addPhoneVideo({
+                root: captureRoot(), id, file: pick.filePaths[0], onProgress: send, log, running: !!capture.s,
+                freeBytes: async (dir) => { const s = await require('node:fs').promises.statfs(dir); return s.bavail * s.bsize; },
+            });
+        } finally { phoneBusy = false; }
+    });
+    ipcMain.handle('vtuber-capture-phone-remove', async (event, id, k) => {
+        if (!fromCardPage(event) || typeof id !== 'string' || !SESSION_ID.test(id) || !Number.isInteger(k)) return { ok: false, why: 'Not allowed.' };
+        if (phoneBusy) return { ok: false, code: 'busy', why: 'A video is being added already.' };
+        return removePhoneVideo({ root: captureRoot(), id, k, log });
+    });
     // (A mark too: only a running session takes one, and only one started with the tools on can run.)
     ipcMain.handle('vtuber-capture-mark', async (event, move, at, by) => (fromMainPage(event) ? capture.mark(move, at, by) : { ok: false, why: 'Not allowed.' }));
 
@@ -2212,7 +2247,7 @@ app.whenReady().then(async () => {
         return n === null ? null : { inUse: n, limit: NVENC_LIMIT, budget: nvencBudget(n) };
     };
     capture = new VtuberCapture({
-        root: path.join(app.getPath('userData'), CAPTURE_DIR),
+        root: captureRoot(),
         app: { name: 'LBCBot', version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, arch: process.arch, electron: process.versions.electron, chrome: process.versions.chrome },
         BrowserWindow, MessageChannelMain, powerSaveBlocker, log,
         html: path.join(__dirname, '..', 'renderer', 'vtuberCapture.html'),

@@ -1,0 +1,1 @@
+LBCBot test fixture: this is plain text, not a video.

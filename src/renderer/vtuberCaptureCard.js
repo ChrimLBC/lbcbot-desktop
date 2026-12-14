@@ -33,6 +33,8 @@ const card = {
     /** The ticks and Front as saved in main ({ name: ticked }, a name), and the cap (GB). */
     picks: {}, savedFront: null, capGb: 250, capMin: 1, capMax: 100000, retryT: null,
     moves: [], disk: null, status: null, msg: '', bad: false, mode: 'moves', reportId: null, report: null,
+    /** CAP-7p: the last finished session as main reads it ({ id, startMs, ms, cameras, phone: { k, line } | null }), and its phone video's add. */
+    last: null, phone: { busy: false, done: 0, msg: '', bad: false },
     p: { i: -1, paused: false, done: false, due: 0, len: 1 }, t0: 0, timer: null,
     /** The tracker as this session found it: { started, wasOn, starting, held (the last session's wasOn, while it still had the tracker) }, one per session (a late start of the last never touches the next's). */
     tk: null,
@@ -66,6 +68,7 @@ async function refresh() {
         card.disk = g.disk || null;
         card.standins = Array.isArray(g.standins) ? g.standins : [];
         takePrefs(g.prefs);
+        takeLast(g.last);
         if (g.status && g.status.running && !card.running) { card.running = true; card.status = g.status; }
     }
     // (The hours for the cameras just listed, as ticked: read again however they came out.)
@@ -186,7 +189,61 @@ async function refreshDisk() {
     if (card.running) return;
     card.diskNames = included().map((c) => c.name).join('\n');
     const g = await api.get(diskAsk()).catch(() => null);
-    if (g && g.on) { card.disk = g.disk; paint(); }
+    if (g && g.on) { card.disk = g.disk; takeLast(g.last); paint(); }
+}
+
+/* ---- CAP-7p: his phone's video, added to the last session -------------------------------------------------------------------------- */
+
+/** The last session as main read it; a new one clears what was said about the one before. */
+function takeLast(last) {
+    const was = card.last ? card.last.id : null;
+    card.last = last && typeof last.id === 'string' ? last : null;
+    if (!card.phone.busy && (!card.last || card.last.id !== was)) card.phone = { busy: false, done: 0, msg: '', bad: false };
+}
+
+/** Main asks for the file in its own dialog, then reads, checks and copies it; the progress comes back by onPhone. */
+async function addPhone() {
+    const last = card.last;
+    if (!last || last.phone || card.phone.busy || busy()) return;
+    card.phone = { busy: true, done: 0, copying: false, msg: '', bad: false };
+    paint();
+    const r = await api.phoneAdd(last.id).catch(() => null);
+    card.phone = { busy: false, done: 0, msg: '', bad: false };
+    if (r && r.ok) last.phone = { k: r.k, line: r.line };
+    else if (!(r && r.canceled)) { card.phone.msg = (r && r.why) || "Couldn't add that video."; card.phone.bad = true; }
+    paint();
+}
+
+async function removePhone() {
+    const last = card.last;
+    if (!last || !last.phone || card.phone.busy || busy()) return;
+    const r = await api.phoneRemove(last.id, last.phone.k).catch(() => null);
+    if (r && r.ok) { last.phone = null; card.phone = { busy: false, done: 0, msg: '', bad: false }; } else card.phone = { busy: false, done: 0, msg: (r && r.why) || "Couldn't take it out.", bad: true };
+    paint();
+}
+
+const when = (ms) => new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+function paintPhone() {
+    const box = $('vt-cap-last'), last = card.last, ph = card.phone;
+    box.hidden = !last || card.running || card.starting || card.ending;
+    if (box.hidden) return;
+    const n = Number(last.cameras) || 0;
+    $('vt-cap-last-what').textContent = `Last session: ${when(last.startMs)} · ${clock(last.ms / 1000)} · ${n} camera${n === 1 ? '' : 's'}`;
+    const has = !!last.phone;
+    const add = $('vt-cap-phone');
+    add.hidden = has;
+    add.disabled = ph.busy;
+    $('vt-cap-phone-undo').hidden = !has;
+    const copying = ph.busy && !!ph.copying;
+    $('vt-cap-phone-bar').hidden = !copying;
+    $('vt-cap-phone-bar').firstElementChild.style.width = `${Math.round(ph.done * 100)}%`;
+    const msg = $('vt-cap-phone-msg');
+    const text = copying ? `Copying the video… ${Math.floor(ph.done * 100)}%` : has ? last.phone.line : ph.msg;
+    msg.textContent = text;
+    msg.hidden = !text;
+    msg.classList.toggle('is-bad', !copying && !has && ph.bad);
+    $('vt-cap-phone-hint').hidden = has;
 }
 
 /* ---- Previews before Record ---------------------------------------------------------------------------------------------------------- */
@@ -538,6 +595,7 @@ function paint() {
         }
         rep.hidden = false;
     } else rep.hidden = true;
+    paintPhone();
     paintClock();
 }
 
@@ -547,6 +605,14 @@ function wire() {
     $('vt-cap-rec').addEventListener('click', () => (card.running ? stopRec() : record('moves')));
     $('vt-cap-stream').addEventListener('click', () => { if (!card.running) record('stream'); });
     $('vt-cap-again').addEventListener('click', lookAgain);
+    $('vt-cap-phone').addEventListener('click', addPhone);
+    $('vt-cap-phone-undo').addEventListener('click', removePhone);
+    api.onPhone((p) => {
+        if (!p || !card.phone.busy || !card.last || p.id !== card.last.id) return;
+        card.phone.copying = p.phase === 'hash' || p.phase === 'copy';
+        card.phone.done = Number.isFinite(p.done) ? Math.min(1, Math.max(0, p.done)) : 0;
+        paintPhone();
+    });
     // The cap, autosaved: a whole number of GB in range on Enter or leaving the box (never a part-typed one); anything else puts it back.
     const cap = $('vt-cap-cap');
     const saveCap = (final) => {
@@ -574,7 +640,8 @@ function wire() {
     api.onStatus((st) => {
         if (!st) return;
         card.status = st;
-        if (!st.running && st.report && st.id === card.reportId) card.report = st.report;
+        // (The report comes once the session's files are whole: the last session's row reads them again then, for its phone video.)
+        if (!st.running && st.report && st.id === card.reportId) { if (!card.report) refreshDisk(); card.report = st.report; }
         if (!st.running && card.running && !card.ending) ended(st, true);
         else paint();
     });
@@ -597,5 +664,6 @@ window.captureCardState = () => ({
     on: card.on, running: card.running, starting: card.starting, msg: card.msg, front: card.front, move: card.p.i, paused: card.p.paused, done: card.p.done,
     mode: card.mode, report: card.report, hint: $('vt-cap-hint').hidden ? '' : $('vt-cap-hint').textContent,
     disk: $('vt-cap-disk').textContent, capGb: card.capGb, retrying: !!card.retryT,
+    last: card.last, phone: { ...card.phone, text: $('vt-cap-phone-msg').hidden ? '' : $('vt-cap-phone-msg').textContent, hint: !$('vt-cap-phone-hint').hidden },
     cams: card.cams.map((c) => ({ key: c.key, kind: c.kind, name: c.name, pick: c.pick, virtual: c.virtual, include: c.include, k: c.k, why: c.why, preview: !!c.stream, front: card.front === c.key })),
 });

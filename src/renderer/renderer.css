@@ -1708,6 +1708,20 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .vt-cap__msg.is-warn, .vt-cap__report .is-warn { color: #fbbf24; }
 .vt-cap__report { margin: 10px 0 0; padding: 0 2px; list-style: none; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
 .vt-cap__report li + li { margin-top: 3px; }
+/* CAP-7p: the last session's row, the phone video's button, its copy's progress and result, and how to record with the phone. */
+.vt-cap__last { margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.06); }
+.vt-cap__last[hidden], .vt-cap__phone[hidden], .vt-cap__phone-bar[hidden], .vt-cap__phone-msg[hidden], .vt-cap__phone-hint[hidden] { display: none; }
+.vt-cap__last-row { gap: 8px; }
+.vt-cap__last-what { flex: 1 1 auto; min-width: 0; padding-left: 2px; overflow: hidden; color: var(--muted); font-size: 12.5px; white-space: nowrap; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.vt-cap__phone { flex: 0 0 auto; margin-left: 0; }
+.vt-cap__phone svg { width: 16px; height: 16px; }
+.vt-cap__phone-bar { height: 3px; margin: 9px 2px 0; overflow: hidden; border-radius: 2px; background: rgba(var(--accent-rgb), 0.15); }
+.vt-cap__phone-bar span { display: block; width: 0; height: 100%; background: var(--accent); }
+.vt-cap__phone-msg { margin: 8px 0 0; padding: 0 2px; color: var(--ink); font-size: 12.5px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.vt-cap__phone-msg.is-bad { color: var(--bad); }
+.vt-cap__phone-hint { margin-top: 10px; padding: 0 2px; line-height: 1.45; }
+.vt-cap__phone-hint b { font-weight: 600; }
+.vt-cap__phone-hint ul { margin: 3px 0 0; padding-left: 16px; }
 
 /* ---- Updating window (UPD-1) ---------------------------------------------------------------------------------- */
 /* The launch install's small frameless window: one card, the helmet, two lines and a sliding teal bar. */

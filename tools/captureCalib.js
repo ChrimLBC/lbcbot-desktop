@@ -413,6 +413,143 @@ function motionSync(tracks, { ref = 0, maxLagMs = 600, g = 4, smoothMs = 40, sig
     return { offsets, peaks };
 }
 
+/* ---- A camera that keeps its own clock (CAP-7p): an offset and a rate ------------------------------------------------------------------ */
+
+/*
+ * A phone's own video is placed on the session clock by its file's date (seconds off), and its clock runs at its own rate (about 50 ppm,
+ * ~45 ms over 15 minutes). Its offset against the front is then a line in time, d(a) = d0 + rate·(a - pivot) (a: front session ms), not
+ * a constant. The fit: a wide coarse search over the whole session, the offset in windows along it (motion, then again within ±60 ms of
+ * the first line), and a robust line through them; the camera's track is then re-timed so its offset is the constant d0, and the solve
+ * runs as for any camera. After the solve, the same windows by the epipolar geometry (sharper) fit what's left of the line, and the track
+ * is re-timed once more. Cameras on the session's own clock never pass through here: their sync is CAP-4's, unchanged.
+ */
+const SYNC_JOINTS = [0, 13, 14, 15, 16, HAND_BASE.l, HAND_BASE.r];
+
+/** The best lag of b against a over lags [0, nLag) (b[q + l] against a[q]): { l (fractional, by a parabola), peak }. */
+function bestLag(ga, gb, nLag) {
+    const score = new Float64Array(nLag);
+    for (let l = 0; l < nLag; l += 1) {
+        let s = 0, w = 0;
+        ga.forEach((a, ji) => { const r = corrAt(a, gb[ji], l); if (Number.isFinite(r.r)) { s += r.r * Math.sqrt(r.n); w += Math.sqrt(r.n); } });
+        score[l] = w ? s / w : -1;
+    }
+    let best = 0;
+    for (let i = 1; i < nLag; i += 1) if (score[i] > score[best]) best = i;
+    let frac = 0;
+    if (best > 0 && best < nLag - 1) { const a = score[best - 1], b = score[best], e = score[best + 1], den = a - 2 * b + e; if (Number.isFinite(a) && Number.isFinite(e) && den < 0) frac = (0.5 * (a - e)) / den; }
+    // (The runner-up away from the peak: a near tie means a repeated move fooled the search.)
+    let second = -1;
+    const away = Math.max(3, Math.round(nLag / 50));
+    for (let i = 0; i < nLag; i += 1) if (Math.abs(i - best) > away && score[i] > second) second = score[i];
+    return { l: best + frac, peak: score[best], second, edge: best === 0 || best === nLag - 1 };
+}
+
+/**
+ * Camera c's offset against ref in front-clock window [from, to), searched within ±span of centre (ms), on a g ms grid: { d, peak, second,
+ * edge }, or null when the window has too little motion in both.
+ */
+function windowOffset(tracks, c, from, to, centre, { ref = 0, span = 200, g = 4, smoothMs = 40, joints = SYNC_JOINTS } = {}) {
+    const len = Math.floor((to - from) / g), L = Math.round(span / g);
+    if (len < 50) return null;
+    const smooth = Math.max(1, Math.round(smoothMs / g)) | 1;
+    const js = tracks[ref].J === 1 ? [0] : joints;
+    const ga = js.map((j) => speedGrid(tracks[ref], j, from, len, g, smooth));
+    const gb = js.map((j) => speedGrid(tracks[c], j, from + centre - L * g, len + 2 * L, g, smooth));
+    const b = bestLag(ga, gb, 2 * L + 1);
+    if (!(b.peak > -1)) return null;
+    return { d: centre + (b.l - L) * g, peak: b.peak, second: b.second, edge: b.edge };
+}
+
+/** A robust line y = a + b·x through points (Tukey's biweight, reweighted): { a, b, n (points kept), rms (ms) }. */
+function robustLine(pts, { floor = 0.5, iters = 8 } = {}) {
+    let w = pts.map((p) => p.w || 1), a = 0, b = 0;
+    for (let it = 0; it < iters; it += 1) {
+        let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        pts.forEach((p, i) => { const v = w[i]; sw += v; sx += v * p.x; sy += v * p.y; sxx += v * p.x * p.x; sxy += v * p.x * p.y; });
+        if (!(sw > 0)) break;
+        const mx = sx / sw, my = sy / sw, vxx = sxx / sw - mx * mx;
+        b = vxx > 1e-9 ? (sxy / sw - mx * my) / vxx : 0;
+        a = my - b * mx;
+        const res = pts.map((p) => p.y - a - b * p.x);
+        const s = Math.max(floor, 1.4826 * quantile(res.map(Math.abs), 0.5));
+        w = pts.map((p, i) => { const u = res[i] / (4.685 * s); return Math.abs(u) < 1 ? (p.w || 1) * (1 - u * u) ** 2 : 0; });
+    }
+    const kept = pts.filter((_, i) => w[i] > 0);
+    const rms = kept.length ? Math.sqrt(kept.reduce((m, p) => m + (p.y - a - b * p.x) ** 2, 0) / kept.length) : null;
+    return { a, b, n: kept.length, rms };
+}
+
+/** Windows along the overlap of ref and camera c (front clock): [{ from, to, mid }]. */
+function windowsOf(tracks, c, d, { ref = 0, winMs = null, hopMs = null } = {}) {
+    const a0 = Math.max(tracks[ref].at[0], tracks[c].at[0] - d), a1 = Math.min(tracks[ref].at[tracks[ref].n - 1], tracks[c].at[tracks[c].n - 1] - d);
+    const span = a1 - a0;
+    if (!(span > 0)) return [];
+    const win = winMs || Math.min(60000, Math.max(20000, span / 6)), hop = hopMs || win / 2;
+    const out = [];
+    for (let f = a0; f + win <= a1 + 1e-6; f += hop) out.push({ from: f, to: f + win, mid: f + win / 2 });
+    if (!out.length) out.push({ from: a0, to: a1, mid: (a0 + a1) / 2 });
+    return out;
+}
+
+/**
+ * Camera c's own clock against ref, by motion: { d0 (ms at pivot), rate (camera ms per front ms, less 1), pivot, coarse, windows, line }.
+ * searchMs: how far the file's placing may be off.
+ */
+function clockFit(tracks, c, { ref = 0, searchMs = 30000, coarseG = 40, minPeak = 0.3, maxSePpm = 25 } = {}) {
+    const tr = tracks[ref], tc = tracks[c];
+    // The coarse search: the whole overlap, ±searchMs.
+    const T0 = tr.at[0], len = Math.floor((tr.at[tr.n - 1] - T0) / coarseG) + 1, L = Math.round(searchMs / coarseG);
+    const smooth = Math.max(1, Math.round(160 / coarseG)) | 1;
+    const ga = SYNC_JOINTS.map((j) => speedGrid(tr, j, T0, len, coarseG, smooth));
+    const gb = SYNC_JOINTS.map((j) => speedGrid(tc, j, T0 - L * coarseG, len + 2 * L, coarseG, smooth));
+    const cb = bestLag(ga, gb, 2 * L + 1);
+    const coarse = { d: (cb.l - L) * coarseG, peak: cb.peak, second: cb.second, edge: cb.edge };
+    // Windows, twice: about the coarse offset (wide), then about the first line (narrow).
+    const pivot = tr.at[0] + (tr.at[tr.n - 1] - tr.at[0]) / 2;
+    let line = { a: coarse.d, b: 0 }, wins = [];
+    for (const span of [300, 60]) {
+        wins = windowsOf(tracks, c, line.a, { ref }).map((w) => ({ ...w, ...(windowOffset(tracks, c, w.from, w.to, line.a + line.b * (w.mid - pivot), { ref, span }) || { d: null }) }));
+        const pts = wins.filter((w) => w.d != null && w.peak >= minPeak && !w.edge).map((w) => ({ x: w.mid - pivot, y: w.d, w: w.peak }));
+        if (pts.length < 2) break;
+        line = robustLine(pts);
+        // (Motion's windows wander by tens of ms with what the person does: a rate is taken only when the windows pin it, its standard
+        // error under maxSePpm. Otherwise the offset alone, and the epipolar windows after the solve find the rate.)
+        const mx = pts.reduce((s, p) => s + p.x, 0) / pts.length, sxx = pts.reduce((s, p) => s + (p.x - mx) ** 2, 0);
+        line.se = sxx > 0 && Number.isFinite(line.rms) ? line.rms / Math.sqrt(sxx) : Infinity;
+        if (!(line.se * 1e6 <= maxSePpm)) { line.b = 0; line.used = false; } else line.used = true;
+    }
+    return { d0: line.a, rate: line.b, pivot, coarse, windows: wins.map((w) => ({ mid: w.mid, d: w.d, peak: w.peak })), line: { n: line.n, rms: line.rms, sePpm: Number.isFinite(line.se) ? line.se * 1e6 : null, rateUsed: !!line.used } };
+}
+
+/**
+ * The same windows by the epipolar geometry of a solve (cams, camera c's track already re-timed): what's left of the line, { e0 (ms at
+ * pivot), rate, n, rms, windows }. Each window's offset within ±span of cams[c].d.
+ */
+function clockFitEpipolar(tracks, cams, c, pivot, { span = 30, g = 1 } = {}) {
+    const wins = windowsOf(tracks, c, cams[c].d).map((w) => {
+        const e = epipolarSync(tracks, cams, c, { span, g, from: w.from, to: w.to });
+        return { ...w, d: Number.isFinite(e.cost) && !e.edge && e.n >= 30 ? e.d : null, n: e.n };
+    });
+    const pts = wins.filter((w) => w.d != null).map((w) => ({ x: w.mid - pivot, y: w.d }));
+    const line = pts.length >= 2 ? robustLine(pts, { floor: 0.2 }) : { a: cams[c].d, b: 0, n: pts.length, rms: null };
+    return { e0: line.a, rate: line.b, n: line.n, rms: line.rms, windows: wins.map((w) => ({ mid: w.mid, d: w.d, n: w.n })) };
+}
+
+/**
+ * An own clock as a map of the camera's times onto the front camera's: retimed = scale·t + shift, so the instant at front time a sits at
+ * a (offset 0). From a line d(a) = d0 + rate·(a - pivot): t = a + d0 + rate·(a - pivot), so a = (t - d0 + rate·pivot) / (1 + rate).
+ */
+const clockOfLine = (d0, rate, pivot) => ({ scale: 1 / (1 + rate), shift: (rate * pivot - d0) / (1 + rate) });
+/** Two maps, the first then the second. */
+const clockThen = (m1, m2) => ({ scale: m2.scale * m1.scale, shift: m2.scale * m1.shift + m2.shift });
+const clockAt = (m, t) => m.scale * t + m.shift;
+
+/** A track's copy on a re-timed clock (its readings shared). */
+function retimed(tr, m) {
+    const at = Float64Array.from(tr.at, (t) => clockAt(m, t));
+    return { ...tr, at, dt: tr.dt * m.scale, fps: tr.fps / m.scale };
+}
+
 /* ---- The first guess (§2.3 step 2): the normalised eight-point method with RANSAC ------------------------------------------------- */
 
 /** Hartley's normalisation of 2D points: the matrix T (flat 3×3) that centres them with mean distance √2. */
@@ -533,10 +670,11 @@ function pickPose(poses, yawDeg) {
 }
 
 /** The front's frames paired with camera c's readings at the same instant (front time + d): [u0, v0, uc, vc, front frame, joint]. */
-function pairsWith(ref, tr, d, { step = 2, joints = null } = {}) {
+function pairsWith(ref, tr, d, { step = 2, joints = null, from = -Infinity, to = Infinity } = {}) {
     const out = [], S = newSample(), js = joints || Array.from({ length: ref.J }, (_, j) => j);
     for (let i = 0; i < ref.n; i += step) for (const j of js) {
         if (!ref.ok[i * ref.J + j]) continue;
+        if (ref.at[i] < from || ref.at[i] >= to) continue;
         if (!sampleAt(tr, j, ref.at[i] + d, S)) continue;
         out.push([ref.pos[(i * ref.J + j) * 2], ref.pos[(i * ref.J + j) * 2 + 1], S.u, S.v, i, j]);
     }
@@ -614,7 +752,7 @@ function firstGuess(tracks, offsets, { focal = [], place = [], sweep = [55, 100]
  * tau) wins, refined by a parabola. Slow motion leaves speed curves too smooth to time, but any motion across the epipolar lines shows an
  * offset's error at once. { d, cost, n }.
  */
-function epipolarSync(tracks, cams, c, { span = 200, g = 4, step = 3, tau = 8, joints = null, maxPairs = 4000 } = {}) {
+function epipolarSync(tracks, cams, c, { span = 200, g = 4, step = 3, tau = 8, joints = null, maxPairs = 4000, from = -Infinity, to = Infinity } = {}) {
     const ref = tracks[0], c0 = cams[0], cc = cams[c];
     const Ki0 = [1 / c0.f, 0, -c0.cx / c0.f, 0, 1 / c0.f, -c0.cy / c0.f, 0, 0, 1], Kic = [1 / cc.f, 0, -cc.cx / cc.f, 0, 1 / cc.f, -cc.cy / cc.f, 0, 0, 1];
     const t = cc.t, tx = [0, -t[2], t[1], t[2], 0, -t[0], -t[1], t[0], 0];
@@ -624,7 +762,7 @@ function epipolarSync(tracks, cams, c, { span = 200, g = 4, step = 3, tau = 8, j
     // has no pull: the offset whose pairs fit any one geometry best wins.)
     for (let k = -Math.round(span / g); k <= Math.round(span / g); k += 1) {
         const d = cc.d + k * g;
-        let P = pairsWith(ref, tracks[c], d, { step, joints });
+        let P = pairsWith(ref, tracks[c], d, { step, joints, from, to });
         if (P.length > maxPairs) { const st = P.length / maxPairs; P = Array.from({ length: maxPairs }, (_, i) => P[Math.floor(i * st)]); }
         if (P.length < 30) { costs.push({ d, cost: Infinity, n: P.length }); continue; }
         let F = F0, e2 = P.map((p) => sampson(F, p));
@@ -1487,7 +1625,7 @@ module.exports = {
     symEig, nullVector, svd3, cholesky, cholSolve, rotExp, rotAngleDeg, orthonormal, mul3, tr3, mulRv, mulRtv, centreOf, cross, dot, norm, sub, add, scale, unit,
     projJ, newProj, undistort, solverCam, triangulate,
     POSE_J, HAND_BASE, JOINTS, GROUP_NAMES, groupOfJoint, BONES, trackOf, frameAt, sampleAt, newSample, shoulderPx, quantile,
-    motionSync, normaliser, fundamental, sampson, rng, ransacF, Kmat, essentialGap, focalOfFov, fovOfFocal, posesFromE, placementDir, pickPose, pairsWith, firstGuess,
+    motionSync, SYNC_JOINTS, bestLag, windowOffset, robustLine, windowsOf, clockFit, clockFitEpipolar, clockOfLine, clockThen, clockAt, retimed, normaliser, fundamental, sampson, rng, ransacF, Kmat, essentialGap, focalOfFov, fovOfFocal, posesFromE, placementDir, pickPose, pairsWith, firstGuess,
     bundle, residuals, pcts, boneStats, pickFrames, framesFor, sigmaFrom, calibrate, refine, scaleFactor, scaled,
     dltResect, decomposeP, resectErr, plausibleP, inFront, spreadPick, resectRansac, timeByResection, addCamera, driftCheck, handGap, clapsIn, claps, clapOffsets, findDot,
 };

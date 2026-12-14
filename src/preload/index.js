@@ -83,6 +83,14 @@ contextBridge.exposeInMainWorld('lbcbot', {
             stop: () => ipcRenderer.invoke('vtuber-capture-stop'),
             mark: (move, at, by) => ipcRenderer.invoke('vtuber-capture-mark', move, at, by),
             prefs: (choices) => ipcRenderer.invoke('vtuber-capture-prefs', choices),
+            // (CAP-7p: a phone's video added to a finished session; main asks for the file and copies it; its progress comes back.)
+            phoneAdd: (id) => ipcRenderer.invoke('vtuber-capture-phone-add', id),
+            phoneRemove: (id, k) => ipcRenderer.invoke('vtuber-capture-phone-remove', id, k),
+            onPhone: (handler) => {
+                const listener = (_event, progress) => handler(progress);
+                ipcRenderer.on('vtuber-capture-phone', listener);
+                return () => ipcRenderer.removeListener('vtuber-capture-phone', listener);
+            },
             onStatus: (handler) => {
                 const listener = (_event, status) => handler(status);
                 ipcRenderer.on('vtuber-capture-status', listener);

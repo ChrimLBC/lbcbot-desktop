@@ -80,6 +80,16 @@ const camOut = (cam, info) => ({
     R: cam.R.map((x) => r(x, 1e12)), t: cam.t.map((x) => r(x, 1e9)), f: r(cam.f, 1e6), cx: cam.cx, cy: cam.cy, k1: r(cam.k1, 1e9), k2: r(cam.k2, 1e9), d: r(cam.d, 1e4),
     centre: C.centreOf(cam).map((x) => r(x, 1e6)), fovDeg: r(C.fovOfFocal(cam.w, cam.f), 1e3),
 });
+/**
+ * An own clock as calib.json keeps it: its own time t is at a + d on the front's clock when retimed = scale·t + shift = a + d. ppm: how
+ * much faster its clock ran; offsetStartMs: its own time less the front's at its first frame.
+ */
+const clockOut = (ck, cam) => ({
+    own: true, scale: ck.map.scale, shift: ck.map.shift, ppm: r((1 / ck.map.scale - 1) * 1e6, 100), offsetStartMs: r(ck.first - (C.clockAt(ck.map, ck.first) - cam.d), 100),
+    note: 'front ms = scale·(its own ms) + shift - d',
+    motion: { coarse: { d: r(ck.fit.coarse.d), peak: r(ck.fit.coarse.peak, 1000), second: r(ck.fit.coarse.second, 1000) }, d0: r(ck.fit.d0, 100), ppm: r(ck.fit.rate * 1e6, 100), pivot: ck.fit.pivot, line: { n: ck.fit.line.n, rms: r(ck.fit.line.rms, 100), sePpm: r(ck.fit.line.sePpm, 100), rateUsed: ck.fit.line.rateUsed }, windows: ck.fit.windows.map((w) => ({ mid: r(w.mid, 1), d: r(w.d, 100), peak: r(w.peak, 1000) })) },
+    epipolar: (ck.epipolar || []).map((e) => ({ span: e.span, g: e.g, e0: r(e.e0, 100), ppm: r(e.rate * 1e6, 100), n: e.n, rms: r(e.rms, 100), windows: e.windows.map((w) => ({ mid: r(w.mid, 1), d: r(w.d, 100), n: w.n })) })),
+});
 const lensOf = (cam) => ({ f: cam.f, k1: cam.k1, k2: cam.k2, w: cam.w, h: cam.h });
 
 /** Reprojection and leave-one-camera-out p50/p95: all, per camera, per group. */
@@ -128,8 +138,40 @@ function solve(sessionDir, readId) {
     let place = ks.map((k) => pairsOpt(settings.place)[k]), fov = ks.map((k) => pairsOpt(settings.fov)[k]);
     if (settings.stated === 'truth') { const s = stated(sessionDir, ks); place = s.place; if (settings.focal === 'known') fov = s.fov; }
     const focal = settings.focal === 'known' ? fov.map((deg, i) => (deg ? C.focalOfFov(L.cams[i].w, deg) : null)) : [];
+    // (CAP-7p) A camera that keeps its own clock (a phone's file, session.json clock 'own'): its offset and rate by motion, its track
+    // re-timed to a constant offset, then the solve as for any camera; after it, what's left of the line by the epipolar geometry, the
+    // track re-timed again and the solve refined. Cameras on the session's clock are untouched.
+    const clocks = ks.map((k, c) => {
+        const sc = session.cameras.find((x) => x.k === k);
+        if (c === 0 || !sc || sc.clock !== 'own') return null;
+        const spanMs = L.person[0].at[L.person[0].n - 1] - L.person[0].at[0];
+        const fit = C.clockFit(L.person, c, { searchMs: sc.phone && sc.phone.placedBy === 'none' ? spanMs : 30000 });
+        const map = C.clockOfLine(fit.d0, fit.rate, fit.pivot);
+        const first = L.person[c].at[0];
+        L.person[c] = C.retimed(L.person[c], map);
+        if (wand) L.dots[c] = C.retimed(L.dots[c], map);
+        return { fit, map, first, spanMs, epipolar: null };
+    });
     const tracks = wand ? L.dots : L.person;
-    const cal = C.calibrate(tracks, { focal, place, frames: settings.frames, sweep: settings.sweep });
+    let cal = C.calibrate(tracks, { focal, place, frames: settings.frames, sweep: settings.sweep });
+    // (Twice: wide windows (±120 ms, 2 ms steps) for a rate motion couldn't pin, then narrow ones (±30 ms, 1 ms) about that line. Each
+    // line found is taken out of the track (its offset with it: the camera's d starts again at 0) and the solve refined.)
+    for (const [span, g] of clocks.some(Boolean) ? [[120, 2], [30, 1]] : []) {
+        let again = false;
+        clocks.forEach((ck, c) => {
+            if (!ck) return;
+            const e = C.clockFitEpipolar(tracks, cal.cams, c, ck.fit.pivot, { span, g });
+            ck.epipolar = [...(ck.epipolar || []), { span, g, ...e }];
+            if (e.n < 2) return;
+            const m2 = C.clockOfLine(e.e0, e.rate, ck.fit.pivot);
+            ck.map = C.clockThen(ck.map, m2);
+            tracks[c] = C.retimed(tracks[c], m2);
+            if (wand) L.person[c] = C.retimed(L.person[c], m2);
+            cal = { ...cal, cams: cal.cams.map((x, i) => (i === c ? { ...x, d: 0 } : x)) };
+            again = true;
+        });
+        if (again) { const rf = C.refine(tracks, cal, { frames: settings.frames }); cal = { ...cal, cams: rf.cams, frames: rf.frames, rounds: [...cal.rounds, ...rf.rounds] }; }
+    }
     const tSolve = Date.now();
     const sc = C.scaleFactor(L.person, cal.cams, { shoulderM: settings.shoulder, worldShoulders: L.shoulders, bones: cal.bones });
     let cams = C.scaled(cal.cams, sc.factor);
@@ -165,7 +207,7 @@ function solve(sessionDir, readId) {
     const doc = {
         kind: 'lbcbot-capture-calib', v: 1, id, reader: readId, solver: C.SOLVER_VERSION, settings, session: session.id || path.basename(sessionDir), made: new Date().toISOString(),
         front: ks[0], units: 'metres; the front camera is the origin (x right, y down, z forward); pixels with centres at whole numbers; d = ms this camera\'s session time is later than the front\'s for the same instant',
-        cameras: cams.map((c, i) => camOut(c, L.cams[i])),
+        cameras: cams.map((c, i) => (clocks[i] ? { ...camOut(c, L.cams[i]), clock: clockOut(clocks[i], c) } : camOut(c, L.cams[i]))),
         segments, lenses: Object.fromEntries(cams.map((c, i) => [L.cams[i].device, lensOf(c)])),
         scale: { ...sc, factor: r(sc.factor, 1e6), target: r(sc.target, 1e5), solved: r(sc.solved, 1e6) },
         sync: { motion: cal.sync.offsets.map((x) => r(x, 100)), peaks: cal.sync.peaks && cal.sync.peaks.map((x) => r(x, 1000)), epipolar: cal.sync.epipolar || null, claps },
