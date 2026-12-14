@@ -76,7 +76,8 @@ function appProcs() {
     for (const d of fs.readdirSync('/proc')) {
         if (!/^\d+$/.test(d)) continue;
         let argv;
-        try { argv = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8').split('\0').filter(Boolean); } catch (_) { continue; }
+        // (Chromium retitles its child processes: a renderer's whole command line is one space-separated string.)
+        try { argv = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8').split(/[\0 ]/).filter(Boolean); } catch (_) { continue; }
         if (argv.some((a) => a.includes('/.mount_LBCBot'))) out.push({ pid: Number(d), argv });
     }
     return out;
