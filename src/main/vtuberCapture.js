@@ -36,12 +36,14 @@ const { makeGiveWay, GIVE_WAY, KEEP_EVERY } = require('./vtuberCaptureGiveWay');
 const CAPTURE_DIR = 'vtuber-capture';
 const SESSION_KIND = 'lbcbot-capture', SESSION_V = 1;
 const MAX_CAMERAS = 8;
-const BITRATE = Object.freeze({ default: 4e6, min: 1e6, max: 50e6 });
+const BITRATE = Object.freeze({ default: 6e6, min: 1e6, max: 50e6 });
 /**
  * Each mode's bitrate (CAP-S, 12-13): the lowest of 4, 6, 8 and 10 Mbps that keeps the compression line (the joints move within 2× the trackers'
- * own floor, p50 and p99) on the CAP-3 reels and the render, moves and stream (the gate's sparse frames) alike. It was 10 Mbps for both.
+ * own floor, p50 and p99) on the CAP-3 reels and the render, moves and stream (the gate's sparse frames) alike. It was 10 Mbps for both, then
+ * 4. It moved to 6 on Chris's own stream footage (CAP-S2, 12-14): at 4 the front camera broke the 2× line at p50 on 4 of 5 moving windows
+ * (2.01-2.12×) and the C920 on one; at 6 every moving window passes on both cameras (worst 1.89 / 1.78 and 1.83 / 1.86).
  */
-const MODE_BITRATE = Object.freeze({ moves: 4e6, stream: 4e6 });
+const MODE_BITRATE = Object.freeze({ moves: 6e6, stream: 6e6 });
 /** The recordings' cap, "Use at most N GB" on the card (GB of 1e9 bytes): 250 GB unless he sets another. */
 const CAP = Object.freeze({ defaultGb: 250, minGb: 1, maxGb: 100000 });
 /** A session's own bytes an hour are believed once it has run this long; each camera's are kept for the next session's estimate. */

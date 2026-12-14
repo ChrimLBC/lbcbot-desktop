@@ -172,7 +172,7 @@ async function launch(userData) {
             const st = await card();
             const r = await ask({ names: st.cams.filter((c) => c.include).map((c) => c.name) });
             const three = r.disk.moves;
-            check('the hours count the 3 ticked cameras', three.measured === 0 && within(three.hour, 3 * 2260800000, 0.001), { hour: three.hour });
+            check('the hours count the 3 ticked cameras', three.measured === 0 && within(three.hour, 3 * 3385800000, 0.001), { hour: three.hour });
             check('the disk line says them', new RegExp(`about ${Math.floor(three.hours)} h`).test(st.disk), st.disk);
             const obs = st.cams.find((c) => c.name === 'OBS Virtual Camera'), snap = st.cams.find((c) => c.name === 'Snap Camera');
             check("OBS's camera: it sends no picture, start its Virtual Camera", /start the Virtual Camera in OBS/.test(obs.why), obs.why);

@@ -402,15 +402,15 @@ test('the retry: only while on screen and not recording, only failed cameras, on
 
 test('the hours count only the ticked cameras, by mode: the measured rate when there is one, else the estimate at the mode\'s bitrate', () => {
     const est = (fps = 30, mode = 'moves') => C.hourBytes([{ fps }], C.MODE_BITRATE[mode]);
-    assert.equal(C.MODE_BITRATE.moves, 4e6);
-    assert.equal(C.MODE_BITRATE.stream, 4e6);
+    assert.equal(C.MODE_BITRATE.moves, 6e6);
+    assert.equal(C.MODE_BITRATE.stream, 6e6);
     assert.deepEqual(C.hourFor([{ name: 'A' }, { name: 'B' }, { name: 'C' }], 'moves', {}), { bytes: 3 * est(), measured: 0 });
     const rates = { stream: { A: { bph: 1.5e9 } }, moves: { A: { bph: 2e9 }, B: { bph: 'x' } } };
     assert.deepEqual(C.hourFor([{ name: 'A' }, { name: 'B' }], 'moves', rates), { bytes: 2e9 + est(), measured: 1 });
     assert.deepEqual(C.hourFor([{ name: 'A' }], 'stream', rates), { bytes: 1.5e9, measured: 1 });
     assert.deepEqual(C.hourFor([{ name: '__proto__' }], 'moves', rates), { bytes: est(), measured: 0 });
-    // His 3 cameras: 6.8 GB an hour at 4 Mbps (it was 45 GB for 8 listed at 10).
-    assert.equal(Math.round(C.hourFor([{ name: 'A' }, { name: 'B' }, { name: 'C' }], 'moves', {}).bytes / 1e8) / 10, 6.8);
+    // His 3 cameras: 10.2 GB an hour at 6 Mbps (CAP-S2; 6.8 at 4, and 45 GB for 8 listed at 10).
+    assert.equal(Math.round(C.hourFor([{ name: 'A' }, { name: 'B' }, { name: 'C' }], 'moves', {}).bytes / 1e8) / 10, 10.2);
 });
 
 test('the cap math: the smaller of (cap - used) and (free - floor); a session starts only with an hour in it', () => {
