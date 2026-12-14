@@ -102,12 +102,19 @@ const LAYOUT = Object.freeze((() => {
     n.push('face.on', 'face.cx', 'face.cy', 'face.w', 'face.h', 'face.yaw', 'face.pitch', 'face.roll', 'aspect');
     return n;
 })());
+const CONTACTS = Object.freeze(['chin', 'mouth', 'ear', 'fear', 'top', 'behind', 'hand']);
 const TARGETS = Object.freeze((() => {
     const n = [];
     for (const pt of ['sh', 'el', 'wr', 'pc']) for (const s of ['l', 'r']) for (const c of 'xyz') n.push(`${pt}${s}.${c}`);
     for (const v of ['hd', 'pn']) for (const s of ['l', 'r']) for (const c of 'xyz') n.push(`${v}${s}.${c}`);
     for (const s of ['l', 'r']) n.push(`bn${s}.x`, `bn${s}.y`, `bn${s}.z`, `bn${s}.w`);
     n.push('cross.on', 'cross.front');
+    // (CAP-9b1: each arm's upper-arm and forearm directions in the person's own chest frame [left, up, forward] (truth.mjs frameOf's, with
+    // up from the hips' middle), the contacts (§2.7: the hand at the chin, mouth, own ear, far ear, top of the head, behind the head, the
+    // other hand) and the forearms' crossing seen from the chest's front, as CAP-6's scorer judges it.)
+    for (const v of ['du', 'df']) for (const s of ['l', 'r']) for (const c of 'xyz') n.push(`${v}${s}.${c}`);
+    for (const s of ['l', 'r']) for (const k of CONTACTS) n.push(`ct${s}.${k}`);
+    n.push('xc.on', 'xc.front');
     return n;
 })());
 const F = LAYOUT.length, T_N = TARGETS.length;
@@ -116,11 +123,11 @@ const F = LAYOUT.length, T_N = TARGETS.length;
 function partnerName(name) {
     let m = /^p(\d+)\.(.+)$/.exec(name);
     if (m) return `p${S.PARTNER[+m[1]]}.${m[2]}`;
-    m = /^(h|sh|el|wr|pc|hd|pn|bn)([lr])(.*)$/.exec(name);
+    m = /^(h|sh|el|wr|pc|hd|pn|bn|du|df|ct)([lr])(.*)$/.exec(name);
     if (m) return `${m[1]}${m[2] === 'l' ? 'r' : 'l'}${m[3]}`;
     return name;
 }
-const MIRROR_NEG = /(\.x$|^face\.(cx|yaw|roll)$|^cross\.front$)/;
+const MIRROR_NEG = /(\.x$|^face\.(cx|yaw|roll)$|^(cross|xc)\.front$)/;
 /** The mirror as maps: mirrored[i] = sign[i] · v[perm[i]], for the input layout and the targets. */
 function mirrorMaps() {
     const of = (names) => {
@@ -141,14 +148,24 @@ const inPic = (p) => p[0] >= 0 && p[0] <= 1 && p[1] >= 0 && p[1] <= 1;
  */
 function makeFeaturizer() {
     const hist = [];
+    let last = null;
     return (rd, w, h, tMs, wz) => {
         const P = rd && rd.pose && rd.pose.img;
         // (A point the reader didn't place (the scene maker's [0, 0, 0, 0.01, 0.01] behind the camera): zero, not in the picture.)
         const unread = (p) => !p || (p[3] != null && p[3] <= 0.011 && p[4] != null && p[4] <= 0.011);
         if (!P || !P[11] || !P[12]) return null;
         const A = w / h, pic = (p) => [p[0] * A, p[1]];
-        const a = pic(P[11]), b = pic(P[12]), O = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], wNow = Math.hypot(a[0] - b[0], a[1] - b[1]);
-        if ((P[11][3] == null || P[11][3] > 0.5) && (P[12][3] == null || P[12][3] > 0.5)) hist.push([tMs, wNow]);
+        // (CAP-9b1: an unread shoulder doesn't set the origin: the last read one is held for a second, then no row.)
+        let O, wNow;
+        if (unread(P[11]) || unread(P[12])) {
+            if (!last || tMs - last.tMs > 1000) return null;
+            ({ O, wNow } = last);
+        } else {
+            const a = pic(P[11]), b = pic(P[12]);
+            O = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; wNow = Math.hypot(a[0] - b[0], a[1] - b[1]);
+            last = { O, wNow, tMs };
+        }
+        if (!unread(P[11]) && !unread(P[12]) && (P[11][3] == null || P[11][3] > 0.5) && (P[12][3] == null || P[12][3] > 0.5)) hist.push([tMs, wNow]);
         while (hist.length && hist[0][0] < tMs - 1000) hist.shift();
         const U = Math.max(0.03, hist.length ? hist.reduce((s, x) => s + x[1], 0) / hist.length : wNow);
         const x = new Float32Array(F);
@@ -213,6 +230,7 @@ function targetsOf(C) {
         y[i] = sn; m[i] = 1;
         if (sn > 1e-3) put(`bn${s}.x`, scale(c, SIDE_SIGN[s] / sn));
     }
+    chestTargets(P, C.hands, put, y, m, at);
     // (The forearms in the picture: crossing, and which is nearer the camera where they cross.)
     const pj = (p) => [p[0] / p[2], p[1] / p[2]];
     const ok = [13, 14, 15, 16].every((j) => P[j][2] > 1e-6), X = ok ? segCross(pj(P[13]), pj(P[15]), pj(P[14]), pj(P[16])) : null;
@@ -224,6 +242,51 @@ function targetsOf(C) {
     }
     m[io + 1] = ok ? 1 : 0;
     return { y, m };
+}
+
+/** The person's chest frame (truth.mjs frameOf with up from the hips' middle): { L, U, F, O } or null without shoulders and hips. */
+function chestFrame(P) {
+    if ([11, 12, 23, 24].some((j) => !P[j])) return null;
+    const L = unit(sub(P[11], P[12])), up = sub(mid(P[11], P[12]), mid(P[23], P[24])), U = unit(sub(up, scale(L, dot(up, L))));
+    return norm(L) > 0 && norm(U) > 0 ? { L, U, F: cross(L, U), O: mid(P[11], P[12]) } : null;
+}
+const inChest = (fr, d, point = false) => { const v = point ? sub(d, fr.O) : d; return [dot(v, fr.L), dot(v, fr.U), dot(v, fr.F)]; };
+/** Forearms (elbow e, wrist w, in chest terms) crossing as CAP-6's crossedOf: the left wrist right of the right one and the segments meeting
+ * in the left-up plane; front +1 when the left forearm is the more forward there, -1 the right. */
+function chestCross(l, r) {
+    if (!(l.w[0] < r.w[0])) return 0;
+    const X = segCross([l.e[0], l.e[1]], [l.w[0], l.w[1]], [r.e[0], r.e[1]], [r.w[0], r.w[1]]);
+    if (!X) return 0;
+    const fl = l.e[2] + X[0] * (l.w[2] - l.e[2]), fr = r.e[2] + X[1] * (r.w[2] - r.e[2]);
+    return fl > fr ? 1 : -1;
+}
+/** Contact radii (m): a hand point this near the place. */
+const CONTACT_R = Object.freeze({ chin: 0.05, mouth: 0.04, ear: 0.06, fear: 0.06, top: 0.07, hand: 0.04 });
+/** The chest-frame targets: du/df per arm, the contacts (masked without a face), xc. */
+function chestTargets(P, hands, put, y, m, at) {
+    const fr = chestFrame(P);
+    if (!fr) return;
+    const own = {};
+    for (const s of ['l', 'r']) {
+        const [sh, el, wr] = s === 'l' ? [11, 13, 15] : [12, 14, 16];
+        put(`du${s}.x`, inChest(fr, unit(sub(P[el], P[sh])))); put(`df${s}.x`, inChest(fr, unit(sub(P[wr], P[el]))));
+        own[s] = { e: inChest(fr, P[el], true), w: inChest(fr, P[wr], true) };
+    }
+    const c = chestCross(own.l, own.r), io = at.get('xc.on');
+    y[io] = c ? 1 : 0; m[io] = 1; y[io + 1] = c; m[io + 1] = 1;
+    if ([0, 7, 8, 9, 10].some((j) => !P[j])) return;
+    const ptsOf = (s) => { const H = hands && hands[s] && hands[s].every((p) => p) ? hands[s] : []; const wr = s === 'l' ? 15 : 16; return [P[wr], ...H, ...[17, 19, 21].map((j) => P[s === 'l' ? j : j + 1]).filter((p) => p)]; };
+    const mouth = mid(P[9], P[10]), headC = mid(P[7], P[8]), top = add(headC, scale(fr.U, 0.12));
+    const near = (pts, q, r) => pts.some((p) => norm(sub(p, q)) <= r);
+    for (const s of ['l', 'r']) {
+        const pts = ptsOf(s), o = s === 'l' ? 'r' : 'l', oth = ptsOf(o), wr = P[s === 'l' ? 15 : 16];
+        const v = {
+            chin: near(pts, sub(mouth, scale(fr.U, 0.05)), CONTACT_R.chin), mouth: near(pts, mouth, CONTACT_R.mouth),
+            ear: near(pts, P[s === 'l' ? 7 : 8], CONTACT_R.ear), fear: near(pts, P[s === 'l' ? 8 : 7], CONTACT_R.fear), top: near(pts, top, CONTACT_R.top),
+            behind: inChest(fr, wr, true)[1] > 0 && dot(sub(wr, headC), fr.F) < -0.03, hand: pts.some((p) => near(oth, p, CONTACT_R.hand)),
+        };
+        for (const k of CONTACTS) { const i = at.get(`ct${s}.${k}`); y[i] = v[k] ? 1 : 0; m[i] = 1; }
+    }
 }
 
 /** A truth (world or front axes) turned into a camera's frame. */
@@ -257,6 +320,14 @@ function kindOf(truth, name) {
 /** A noise model's recorded origin is a rendered scene (the scene maker's `from`: { scene, source: 'render' }), never one of his. */
 const noiseRendered = (from) => !!from && from.source === 'render' && typeof from.scene === 'string' && !HIS.includes(from.scene) && !HIS.includes(from.scene.replace(/^scene-/, ''));
 
+/** A scene folder's truth: truth.json, or truth.json.gz when the render tool wrote it gzipped (over 20 MB of JSON); null if neither. */
+function sceneTruthOf(dir) {
+    const p = path.join(dir, 'truth.json');
+    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (fs.existsSync(`${p}.gz`)) return JSON.parse(zlib.gunzipSync(fs.readFileSync(`${p}.gz`)).toString('utf8'));
+    return null;
+}
+
 /**
  * A noise file's origin: the scene folder above it (its truth.json's kind) and its sha256. Only a model fitted on a rendered scene may
  * shape training rows.
@@ -264,8 +335,20 @@ const noiseRendered = (from) => !!from && from.source === 'render' && typeof fro
 function noiseOrigin(file) {
     const real = fs.realpathSync.native(file), sha256 = crypto.createHash('sha256').update(fs.readFileSync(real)).digest('hex');
     for (let d = path.dirname(real); path.dirname(d) !== d; d = path.dirname(d)) {
-        const t = path.join(d, 'truth.json');
-        if (fs.existsSync(t)) return { file: real, sha256, scene: path.basename(d), kind: kindOf(JSON.parse(fs.readFileSync(t, 'utf8')), path.basename(d)) };
+        const T = sceneTruthOf(d);
+        if (!T) continue;
+        // (CAP-9b1: the folder's kind and the model's own recorded origin must agree: a model fitted on his record and copied into a
+        // rendered scene's folder carries a `from` that isn't that scene's render.)
+        const scene = path.basename(d), folder = kindOf(T, scene);
+        let from = null;
+        try { const mdl = JSON.parse(fs.readFileSync(real, 'utf8')); from = (mdl.model && mdl.model.from) || mdl.from || null; } catch { from = null; }
+        // (Either the scene maker's { scene, source: 'render' } naming this folder, or CAP-5's own noise.json: `from` its truth's id, the
+        // file in <scene>/truth/<id>/ beside that truth's meta.json, whose id and session name this scene.)
+        const fitted = typeof from === 'string' && path.basename(path.dirname(real)) === from && path.dirname(path.dirname(real)) === path.join(d, 'truth') && (() => {
+            try { const mt = JSON.parse(fs.readFileSync(path.join(path.dirname(real), 'meta.json'), 'utf8')); return mt.id === from && mt.session === scene; } catch { return false; }
+        })();
+        const agrees = fitted || (noiseRendered(from) && from.scene.replace(/^scene-/, '') === scene.replace(/^scene-/, ''));
+        return { file: real, sha256, scene, kind: folder === 'rendered' && agrees ? 'rendered' : folder === 'record' ? 'record' : 'unknown', from };
     }
     return { file: real, sha256, scene: null, kind: 'unknown' };
 }
@@ -291,7 +374,7 @@ function trainable(sources, clear) {
 
 /** A scene's motion ids: its moves' names under the motion's own source (render-1's list, the moves library), so copies share them. */
 function motionIds(truth) {
-    const m = truth.motion || {}, group = m.kind === 'scene truth' ? m.scene : truth.source;
+    const m = truth.motion || {}, group = m.kind === 'scene truth' ? m.scene : (typeof m.group === 'string' && m.group) || truth.source;
     const moves = (m.kind === 'scene truth' ? m.moves : truth.moves) || truth.moves || [];
     return moves.map((x) => `${group}:${x.name}`);
 }
@@ -460,11 +543,13 @@ function sceneSource(spec) {
     const dir = fs.realpathSync.native(spec.dir), name = path.basename(dir);
     if (spec.kind === 'session') {
         // (A made scene's truth/ is a session too; one made from a record stays a record.)
-        const sceneTruth = path.join(dir, 'truth.json'), scene = fs.existsSync(sceneTruth) ? kindOf(JSON.parse(fs.readFileSync(sceneTruth, 'utf8')), name) : (HIS.includes(name) ? 'record' : null);
+        const sceneTruth = sceneTruthOf(dir), scene = sceneTruth ? kindOf(sceneTruth, name) : (HIS.includes(name) ? 'record' : null);
         return { id: `${name}:${spec.truth}`, dir, name, kind: scene === 'record' ? 'record' : 'session', role: spec.role, truth: spec.truth, calib: spec.calib, run: spec.run, motionIds: [], prints: [],
             truthFields: { kind: 'lbcbot-capture-truth3d', truth: spec.truth, calib: spec.calib, scene } };
     }
-    const T = JSON.parse(fs.readFileSync(path.join(dir, 'truth.json'), 'utf8')), kind = kindOf(T, name);
+    const T = sceneTruthOf(dir);
+    if (!T) throw new Error(`no truth.json[.gz] in ${dir}`);
+    const kind = kindOf(T, name);
     const run = spec.run || (fs.readdirSync(path.join(dir, 'read')).sort()[0]);
     const exposure = new Map(Object.entries(T.frames || {}).map(([k, rows]) => [+k, new Map(rows.map(([n, e]) => [n, e]))]));
     return { id: `${name}:${run}`, dir, name, kind, role: spec.role, run, paper: T.source === 'paper', truthJson: T, exposure: (k) => exposure.get(k) || null,
@@ -527,7 +612,7 @@ function buildSet(spec) {
 }
 
 module.exports = {
-    toFrame, virtualCamera, rotZ, mulRR, proportioned, PROPORTIONS, LAYOUT, TARGETS, F, T_N, partnerName, mirrorMaps, applyMap,
+    toFrame, virtualCamera, CONTACTS, chestFrame, chestCross, inChest, rotZ, mulRR, proportioned, PROPORTIONS, LAYOUT, TARGETS, F, T_N, partnerName, mirrorMaps, applyMap,
     makeFeaturizer, targetsOf, truthInCamera, segCross, HIS, kindOf, noiseRendered, noiseOrigin, CLEAR_KIND, clearOf, trainable, motionIds, motionPrints, readFrames,
-    lowerOffPicture, readSessionTruth, inBand, leakCheck, ROW_ROLE, streamsOf, sceneSource, buildSet, inGit,
+    lowerOffPicture, readSessionTruth, sceneTruthOf, inBand, leakCheck, ROW_ROLE, streamsOf, sceneSource, buildSet, inGit,
 };

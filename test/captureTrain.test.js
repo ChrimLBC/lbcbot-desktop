@@ -177,3 +177,121 @@ test('the stop: training refuses any source that isn\'t rendered unless the clea
         assert.throws(() => C.buildSet({ name: 'x', out: path.join(dir, 'out'), sources: [{ dir, role: 'train', kind: 'session', truth: 't', calib: 'c', run: 'r' }] }), /refused: training on .*\(session\)/);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+/* ---- CAP-9b1 ---------------------------------------------------------------------------------------------------------------------- */
+
+/** A person facing the camera (OpenCV frame: the left shoulder at +x, up is -y, the chest faces -z), with a face. */
+function facing(arms) {
+    const pose = Array(33).fill(null);
+    Object.assign(pose, { 0: [0, -0.3, 1.9], 7: [0.08, -0.3, 2], 8: [-0.08, -0.3, 2], 9: [0.03, -0.25, 1.92], 10: [-0.03, -0.25, 1.92],
+        11: [0.2, 0, 2], 12: [-0.2, 0, 2], 23: [0.1, 0.5, 2], 24: [-0.1, 0.5, 2] }, arms);
+    return { pose, hands: { l: null, r: null } };
+}
+const tOf = (T, name) => { const t = C.targetsOf(T), i = C.TARGETS.indexOf(name); return [t.y[i], t.m[i]]; };
+const vOf = (T, name) => { const t = C.targetsOf(T), i = C.TARGETS.indexOf(name); return Array.from(t.y.slice(i, i + 3)); };
+
+test('CAP-9b1: the chest-frame directions of a hand-worked pose', () => {
+    // (Left arm straight out to his left; right upper arm down, its forearm toward the camera: his forward.)
+    const T = facing({ 13: [0.5, 0, 2], 15: [0.8, 0, 2], 14: [-0.2, 0.3, 2], 16: [-0.2, 0.3, 1.7] });
+    near(vOf(T, 'dul.x'), [1, 0, 0]); near(vOf(T, 'dfl.x'), [1, 0, 0]); near(vOf(T, 'dur.x'), [0, -1, 0]); near(vOf(T, 'dfr.x'), [0, 0, 1]);
+});
+
+test('CAP-9b1: a planted cross gives its order, and the mirror flips it', () => {
+    const cross = (zl, zr) => facing({ 13: [0.25, 0.2, zl], 15: [-0.2, 0.4, zl], 14: [-0.25, 0.2, zr], 16: [0.2, 0.4, zr] });
+    assert.deepEqual(tOf(cross(1.7, 1.8), 'xc.on'), [1, 1]);
+    assert.deepEqual(tOf(cross(1.7, 1.8), 'xc.front'), [1, 1]); // (the left forearm nearer the camera: in front)
+    assert.deepEqual(tOf(cross(1.8, 1.7), 'xc.front'), [-1, 1]);
+    assert.equal(tOf(mirrorTruth({ ...cross(1.7, 1.8), hands: { l: [], r: [] } }), 'xc.front')[0], -1);
+    // (Uncrossed: the wrists on their own sides.)
+    assert.deepEqual(tOf(facing({ 13: [0.3, 0.2, 2], 15: [0.3, 0.4, 1.8], 14: [-0.3, 0.2, 2], 16: [-0.3, 0.4, 1.8] }), 'xc.on'), [0, 1]);
+});
+
+test('CAP-9b1: contacts: the left hand at the far (right) ear and nothing else', () => {
+    const T = facing({ 13: [0.25, 0.1, 2], 15: [-0.1, -0.3, 2], 14: [-0.3, 0.2, 2], 16: [-0.3, 0.45, 1.9] });
+    const on = C.CONTACTS.filter((k) => tOf(T, `ctl.${k}`)[0] === 1);
+    assert.deepEqual(on, ['fear']);
+    assert.deepEqual(C.CONTACTS.filter((k) => tOf(T, `ctr.${k}`)[0] === 1), []);
+    // (Without the face: masked.)
+    const noFace = facing({ 13: [0.25, 0.1, 2], 15: [-0.1, -0.3, 2], 14: [-0.3, 0.2, 2], 16: [-0.3, 0.45, 1.9] });
+    noFace.pose[7] = null;
+    assert.equal(tOf(noFace, 'ctl.fear')[1], 0);
+});
+
+test('CAP-9b1: a render of library moves shares their ids with the paper scenes (motion.group)', () => {
+    const moves = [{ name: 'jab' }];
+    assert.deepEqual(C.motionIds({ source: 'render', motion: { kind: 'library moves (rendered)', group: 'moves' }, moves }), ['moves:jab']);
+    assert.deepEqual(C.motionIds({ source: 'render', moves }), ['render:jab']);
+    assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'render', motion: { kind: 'library moves (rendered)', group: 'moves' } }, 'cap9b1-moves-train'), 'rendered');
+});
+
+test('CAP-9b1: real-reader rows keep the leak check: a held move rendered for training, or a real camera in the held band', () => {
+    const set = (trainIds, yaw) => ({ split: { heldYaw: [35, 55] },
+        sources: [{ id: 'tr', dir: '/a', role: 'train', motionIds: trainIds, prints: [] }, { id: 'he', dir: '/b', role: 'held', motionIds: ['moves:jab'], prints: [] }],
+        streams: [{ id: 'tr/cam0', source: 'tr', role: 'train', camera: { kind: 'real', k: 0, yawDeg: yaw } }, { id: 'he/cam0', source: 'he', role: 'held', camera: { kind: 'real', k: 0, yawDeg: 0 } }] });
+    assert.equal(C.leakCheck(set(['moves:kick'], 20)).ok, true);
+    const moved = C.leakCheck(set(['moves:jab'], 20));
+    assert.equal(moved.ok, false); assert.equal(moved.checks.find((c) => c.name === 'moves').ok, false);
+    assert.equal(C.leakCheck(set(['moves:kick'], -45)).checks.find((c) => c.name === 'camera').ok, false);
+});
+
+test('CAP-9b1: noiseOrigin needs the folder and the model\'s own from to agree', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cap9b1-'));
+    const mk = (scene, truth, from) => {
+        const d = path.join(root, scene); fs.mkdirSync(d);
+        fs.writeFileSync(path.join(d, 'truth.json'), JSON.stringify(truth));
+        const f = path.join(d, 'noise.json'); fs.writeFileSync(f, JSON.stringify({ kind: 'lbcbot-capture-noise', model: { from } }));
+        return C.noiseOrigin(f);
+    };
+    const R = { kind: 'lbcbot-capture-truth', source: 'render' };
+    assert.equal(mk('render-x', R, { scene: 'render-x', source: 'render' }).kind, 'rendered');
+    assert.equal(mk('render-y', R, { scene: 'paper-clip1-4cam', source: 'render' }).kind, 'unknown'); // (his model copied in)
+    assert.equal(mk('render-z', R, { scene: 'render-x', source: 'render' }).kind, 'unknown'); // (another render's model)
+    assert.equal(mk('render-w', R, { scene: 'render-w', source: 'session' }).kind, 'unknown');
+    assert.equal(mk('paper-clip2-4cam', R, { scene: 'paper-clip2-4cam', source: 'render' }).kind, 'record');
+    // (CAP-5's own noise.json, in <scene>/truth/<id>/: its from is that truth's id, and the truth's meta names this scene.)
+    const cap5 = (scene, id, meta, from = id) => {
+        const d = path.join(root, scene), t = path.join(d, 'truth', id); fs.mkdirSync(t, { recursive: true });
+        fs.writeFileSync(path.join(d, 'truth.json'), JSON.stringify(R)); fs.writeFileSync(path.join(t, 'meta.json'), JSON.stringify(meta));
+        const f = path.join(t, 'noise.json'); fs.writeFileSync(f, JSON.stringify({ kind: 'lbcbot-capture-noise', from, model: {} }));
+        return C.noiseOrigin(f).kind;
+    };
+    assert.equal(cap5('render-5', 't2-a', { id: 't2-a', session: 'render-5' }), 'rendered');
+    assert.equal(cap5('render-6', 't2-b', { id: 't2-b', session: 'paper-hard-4cam' }), 'unknown'); // (his truth folder copied in)
+    assert.equal(cap5('render-7', 't2-c', { id: 't2-c', session: 'render-7' }, 't2-x'), 'unknown'); // (from names another truth)
+    fs.rmSync(root, { recursive: true });
+});
+
+test('CAP-9b1: buildSet refuses training rows shaped by a noise model not fitted on a render', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cap9b1-')), d = path.join(root, 'scene-a');
+    fs.mkdirSync(path.join(d, 'read', 'r1'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'truth.json'), JSON.stringify({ kind: 'lbcbot-capture-truth', source: 'render', cameras: [], moves: [], track: { hz: 30, t0: 0, samples: [] } }));
+    const spec = { name: 'refuse', out: path.join(root, 'out'), sources: [{ dir: d, role: 'train' }] };
+    assert.throws(() => C.buildSet({ ...spec, noiseOrigin: { kind: 'unknown' } }), /noise model/);
+    assert.throws(() => C.buildSet({ ...spec, noiseOrigin: null }), /noise model/);
+    fs.rmSync(root, { recursive: true });
+});
+
+test('CAP-9b1: an unread shoulder doesn\'t set the origin: the last read one is held a second, then no row', () => {
+    const P = Array.from({ length: 33 }, (_, j) => [0.3 + 0.01 * j, 0.2 + 0.015 * j, 0, 0.9, 0.95]);
+    P[11] = [0.6, 0.5, 0, 0.9, 0.95]; P[12] = [0.4, 0.5, 0, 0.9, 0.95];
+    const rd = (pts) => ({ pose: { img: pts, world: null }, hands: [] }), fz = C.makeFeaturizer();
+    const a = fz(rd(P), 1280, 720, 0, null);
+    const Q = P.map((p) => p.slice()); Q[11] = [0, 0, 0, 0.01, 0.01];
+    const b = fz(rd(Q), 1280, 720, 500, null);
+    const i0 = C.LAYOUT.indexOf('p0.x');
+    near([b[i0], b[i0 + 1]], [a[i0], a[i0 + 1]], 1e-6);
+    assert.equal(b[C.LAYOUT.indexOf('p11.x')], 0); // (the unread point itself: zero)
+    assert.equal(fz(rd(Q), 1280, 720, 1600, null), null);
+});
+
+test('CAP-9b1: a long render\'s gzipped truth is read like a plain one, and a folder with neither is refused', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cap9b1-')), a = path.join(root, 'scene-a'), b = path.join(root, 'scene-b');
+    const T = { kind: 'lbcbot-capture-truth', source: 'render', cameras: [], moves: [], track: { hz: 30, t0: 0, samples: [] } };
+    fs.mkdirSync(path.join(a, 'read', 'r1'), { recursive: true }); fs.mkdirSync(path.join(b, 'read', 'r1'), { recursive: true });
+    fs.writeFileSync(path.join(a, 'truth.json.gz'), require('node:zlib').gzipSync(Buffer.from(JSON.stringify(T))));
+    assert.deepEqual(C.sceneTruthOf(a), T);
+    assert.equal(C.sceneSource({ dir: a, role: 'train' }).kind, 'rendered');
+    assert.equal(C.sceneTruthOf(b), null);
+    assert.throws(() => C.sceneSource({ dir: b, role: 'train' }), /no truth/);
+    fs.rmSync(root, { recursive: true });
+});
