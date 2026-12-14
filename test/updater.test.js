@@ -10,7 +10,7 @@ Module._load = function load(request, ...rest) {
     if (request === 'electron') return { app: { getVersion: () => '0.0.0', isPackaged: false } };
     return realLoad.call(this, request, ...rest);
 };
-const { friendlyUpdateError, updateMode, FEED_URL, FEED_URLS, MAC_FEED_URL } = require('../src/main/updater');
+const { friendlyUpdateError, updateMode, FEED_URL, FEED_URLS, MAC_FEED_URL, LINUX_FEED_URL, DEB_DOWNLOAD_URL } = require('../src/main/updater');
 Module._load = realLoad;
 
 const UNREACHABLE = "Couldn't reach download.lbcbot.com to check for updates. Try again in a few minutes.";
@@ -48,7 +48,13 @@ test('each system does what can work there: Windows and an AppImage install, the
     const appImage = __filename; // (any file in a folder this user can write)
     assert.deepEqual(updateMode({ platform: 'win32', packaged: true, testMacFeed: '' }), { mode: 'install' });
     assert.deepEqual(updateMode({ platform: 'linux', packaged: true, env: { APPIMAGE: appImage }, testMacFeed: '' }), { mode: 'install', target: appImage });
-    assert.equal(updateMode({ platform: 'linux', packaged: true, env: {}, testMacFeed: '' }).mode, 'off');
+    assert.equal(updateMode({ platform: 'linux', packaged: true, env: {}, testMacFeed: '', execPath: '/home/u/lbcbot/lbcbot-desktop' }).mode, 'off');
+    // The .deb (DP-2b): notify-only, its own feed and file; an AppImage's mount is never taken for it.
+    assert.deepEqual(updateMode({ platform: 'linux', packaged: true, env: {}, testMacFeed: '', execPath: '/opt/LBCBot/lbcbot-desktop' }),
+        { mode: 'notify', feed: LINUX_FEED_URL, kind: 'deb', download: DEB_DOWNLOAD_URL });
+    assert.equal(LINUX_FEED_URL, 'https://download.lbcbot.com/linux/latest-linux.yml');
+    assert.equal(DEB_DOWNLOAD_URL, 'https://download.lbcbot.com/linux/LBCBot.deb');
+    assert.equal(updateMode({ platform: 'linux', packaged: true, env: { APPIMAGE: '/opt/LBCBot/x' }, testMacFeed: '', execPath: '/opt/LBCBot/lbcbot-desktop' }).mode, 'off');
     assert.deepEqual(updateMode({ platform: 'darwin', packaged: true, testMacFeed: '' }), { mode: 'notify', feed: MAC_FEED_URL });
     assert.equal(updateMode({ platform: 'freebsd', packaged: true, testMacFeed: '' }).mode, 'off');
     assert.deepEqual(updateMode({ platform: 'win32', packaged: false, testMacFeed: '' }), { mode: 'off', why: 'source' });

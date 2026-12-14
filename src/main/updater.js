@@ -59,6 +59,13 @@ const FEED_BASE = 'https://download.lbcbot.com';
 const FEED_URLS = { win32: `${FEED_BASE}/win`, linux: `${FEED_BASE}/linux` };
 const FEED_URL = FEED_URLS.win32;
 const MAC_FEED_URL = `${FEED_BASE}/mac/latest-mac.yml`;
+/**
+ * The .deb (DP-2b, 12-14): for Ubuntu and Debian, it installs an AppArmor profile so the sandbox runs on Ubuntu 24.04. It installs into
+ * /opt/LBCBot as root, so it doesn't replace itself: like the Mac, it reads linux/latest-linux.yml and links the fixed .deb.
+ */
+const LINUX_FEED_URL = `${FEED_BASE}/linux/latest-linux.yml`;
+const DEB_DOWNLOAD_URL = `${FEED_BASE}/linux/LBCBot.deb`;
+const DEB_DIR = '/opt/LBCBot/';
 
 /**
  * Test only, from source (a packaged build ignores it): the Mac's notify-only reading against a local feed, on any system, for the
@@ -69,16 +76,18 @@ const TEST_MAC_FEED = !app.isPackaged ? (process.env.LBCBOT_TEST_MAC_FEED || '')
 /**
  * What this copy does about updates:
  *   install — download in the background, install at the next launch or with Restart (Windows; a Linux AppImage it can replace);
- *   notify  — say when a newer version is out and link its download (the Mac);
+ *   notify  — say when a newer version is out and link its download (the Mac; a Linux .deb: { kind: 'deb', download });
  *   off     — a run from source, or a Linux copy that can't replace its own file ({ why }).
  */
-function updateMode({ platform = process.platform, packaged = app.isPackaged, env = process.env, testMacFeed = TEST_MAC_FEED } = {}) {
+function updateMode({ platform = process.platform, packaged = app.isPackaged, env = process.env, testMacFeed = TEST_MAC_FEED, execPath = process.execPath } = {}) {
     if (!packaged) return testMacFeed ? { mode: 'notify', feed: testMacFeed } : { mode: 'off', why: 'source' };
     if (platform === 'win32') return { mode: 'install' };
     if (platform === 'darwin') return { mode: 'notify', feed: MAC_FEED_URL };
     if (platform === 'linux') {
         const t = appImageTarget(env.APPIMAGE);
-        return t.target ? { mode: 'install', target: t.target } : { mode: 'off', why: t.why };
+        if (t.target) return { mode: 'install', target: t.target };
+        if (!env.APPIMAGE && String(execPath).startsWith(DEB_DIR)) return { mode: 'notify', feed: LINUX_FEED_URL, kind: 'deb', download: DEB_DOWNLOAD_URL };
+        return { mode: 'off', why: t.why };
     }
     return { mode: 'off', why: `no updates on ${platform}` };
 }
@@ -148,8 +157,9 @@ class Updater {
     start({ autoUpdater: given = null, downloading = null } = {}) {
         const how = updateMode();
         if (how.mode === 'notify') {
-            // The Mac: read the feed, never download (see macFeed.js).
+            // The Mac and a Linux .deb: read the feed, never download (see macFeed.js).
             this.macFeed = how.feed;
+            this.notifyKind = how.kind || 'mac';
             this.check();
             this.timer = setInterval(() => this.check(), CHECK_INTERVAL_MS);
             return;
@@ -232,7 +242,7 @@ class Updater {
             const r = await readMacFeed({ url: this.macFeed, current: app.getVersion() });
             if (r.state === 'available') {
                 this.log(`Update ${r.version} is out: Settings → Download gets it.`);
-                this.setStatus({ state: 'available', version: r.version });
+                this.setStatus({ state: 'available', version: r.version, kind: this.notifyKind });
             } else if (r.state === 'current') {
                 this.setStatus({ state: 'current' });
             } else {
@@ -273,4 +283,4 @@ class Updater {
     }
 }
 
-module.exports = { Updater, friendlyUpdateError, configureUpdater, updateMode, FEED_URL, FEED_URLS, MAC_FEED_URL };
+module.exports = { Updater, friendlyUpdateError, configureUpdater, updateMode, FEED_URL, FEED_URLS, MAC_FEED_URL, LINUX_FEED_URL, DEB_DOWNLOAD_URL };

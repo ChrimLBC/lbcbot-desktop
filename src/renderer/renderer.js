@@ -146,7 +146,9 @@ function applyUpdateStatus(status) {
             line.textContent = installingLine(status.version);
             break;
         case 'available':
-            line.textContent = `Version ${status.version} is out. Download it, then replace LBCBot in Applications.`;
+            line.textContent = status.kind === 'deb'
+                ? `Version ${status.version} is out. Download it, then open it and choose Install.`
+                : `Version ${status.version} is out. Download it, then replace LBCBot in Applications.`;
             break;
         case 'unsupported':
             line.textContent = status.reason || 'Automatic updates are not available here.';

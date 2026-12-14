@@ -1749,11 +1749,11 @@ function registerIpc() {
         return updater.status;
     });
 
-    // The Mac's newer-version notice (notify-only, macFeed.js): the fixed dmg in the browser, only while a newer version is out. A
-    // test run (no window) notes it instead of opening a browser.
+    // The newer-version notice (notify-only: the Mac, macFeed.js; a Linux .deb): its fixed dmg or .deb in the browser, only while a newer
+    // version is out. A test run (no window) notes it instead of opening a browser.
     ipcMain.handle('open-update-download', async () => {
         if (updater.status.state !== 'available') return { ok: false, error: 'No newer version is out.' };
-        const url = macDownloadUrl();
+        const url = updateMode().download || macDownloadUrl();
         if (TEST.hidden) {
             log(`Update: test run, not opening ${url}`);
             return { ok: true, url };

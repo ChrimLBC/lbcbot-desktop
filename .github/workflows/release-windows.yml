@@ -236,21 +236,39 @@ jobs:
           [[ "$WANT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be x.y.z"; exit 1; }
           npm version "$WANT_VERSION" --no-git-tag-version --allow-same-version
 
-      # Ubuntu 24.04 keeps user namespaces from unprivileged programs (AppArmor), which Chromium's sandbox needs: let them, so the checks
-      # run the app with its sandbox on, as on a person's desktop. xvfb is the screen nobody sees; FUSE mounts the AppImage.
-      - name: A screen nobody sees, FUSE, and the sandbox's namespaces
+      # The runner stays a stock Ubuntu 24.04 until the stock check below is done: user namespaces restricted (AppArmor), as on a person's
+      # desktop. xvfb is the screen nobody sees (x11-utils and imagemagick read and photograph it); FUSE mounts the AppImage.
+      - name: A screen nobody sees, and FUSE
         run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb fuse3 > /dev/null
+          sudo apt-get install -y -qq xvfb fuse3 x11-utils imagemagick > /dev/null
 
-      # The static AppImage runtime (toolsets.appimage 1.0.3): no libfuse2 needed on the person's machine. latest-linux.yml is written
-      # beside it (url: the bare file name); the blockmap rides inside the AppImage.
-      - name: Build AppImage
+      # The static AppImage runtime (toolsets.appimage 1.0.3): no libfuse2 needed on the person's machine. The .deb (DP-2b) is for Ubuntu
+      # and Debian: it installs an AppArmor profile for its own binary, so the sandbox runs where Ubuntu restricts user namespaces.
+      # latest-linux.yml is written beside them and names both (url: the bare file names); the AppImage's blockmap rides inside it.
+      - name: Build AppImage and .deb
         run: npx electron-builder --linux --publish never
 
       - name: Check the packed app
         run: node tools/pack-verify.js dist/linux-unpacked
+
+      # Stock Ubuntu 24.04, as the site's Linux buttons hand it over (DP-2b): the .deb opens with its page in the sandbox; the AppImage,
+      # which Ubuntu keeps from the sandbox, says why and loads no page.
+      - name: Stock Ubuntu 24.04 (xvfb)
+        run: bash tools/linux-stock-check.sh dist "$RUNNER_TEMP/stock"
+
+      - name: Keep the stock check's pictures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-stock-24.04
+          path: ${{ runner.temp }}/stock
+          if-no-files-found: ignore
+
+      # Other Linux from here on (Fedora, Arch, Debian...): user namespaces open, so the AppImage runs with its sandbox. The capture check
+      # below needs it too: it runs the asar under the stock Electron binary, which no profile covers.
+      - name: Open user namespaces, as other Linux has them
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       # The file people download, not just the folder it was made from: its own contents, then the app itself, started as a person
       # would (it must open its page and ignore --inspect), then capture-check against its app.asar with a made-up camera.
@@ -287,6 +305,7 @@ jobs:
           name: LBCBot-linux
           path: |
             dist/LBCBot.AppImage
+            dist/LBCBot.deb
             dist/latest-linux.yml
           if-no-files-found: error
 
@@ -329,6 +348,38 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: node tools/r2-feed.js delete --prefix "test/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
+  # The same stock check on Ubuntu 22.04 (DP-2b), from the build above: no restriction there, so the AppImage runs sandboxed too. It reads
+  # the build's artifact and publishes nothing; a failure here shows on the run after the Linux publish, not before it.
+  linux_2204:
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: LBCBot-linux
+          path: dist
+
+      - name: A screen nobody sees, and FUSE
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb fuse3 x11-utils imagemagick > /dev/null
+
+      - name: Stock Ubuntu 22.04 (xvfb)
+        run: bash tools/linux-stock-check.sh dist "$RUNNER_TEMP/stock"
+
+      - name: Keep the stock check's pictures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-stock-22.04
+          path: ${{ runner.temp }}/stock
+          if-no-files-found: ignore
+
   # Linux self-update, end to end (hand runs only; publishes nothing): A and B built with the feed swapped at pack time to a local one,
   # then tools/update-e2e-linux.js under xvfb. UPD-1's pattern, as the Windows pair was run.
   update_e2e:
@@ -346,9 +397,8 @@ jobs:
 
       - run: npm ci
 
-      - name: A screen nobody sees, FUSE, and the sandbox's namespaces
+      - name: A screen nobody sees, and FUSE
         run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb fuse3 > /dev/null
 
@@ -362,10 +412,37 @@ jobs:
           npm version 1.0.1 --no-git-tag-version --allow-same-version
           npx electron-builder --linux --publish never
           cp dist/LBCBot.AppImage "$e2e/A.AppImage"
+          cp dist/LBCBot.deb "$e2e/A.deb"
           rm -rf dist
           npm version 1.0.2 --no-git-tag-version --allow-same-version
           npx electron-builder --linux --publish never
-          cp dist/LBCBot.AppImage dist/latest-linux.yml "$e2e/feed/linux/"
+          cp dist/LBCBot.AppImage dist/LBCBot.deb dist/latest-linux.yml "$e2e/feed/linux/"
+
+      # The .deb on the stock runner (user namespaces restricted, as Ubuntu 24.04 ships): A installed, B in the feed. It opens sandboxed and
+      # says B is out (notify-only: it installs as root, so it never replaces itself).
+      - name: The .deb's update notice, stock 24.04 (xvfb)
+        run: |
+          set -euo pipefail
+          e2e="$RUNNER_TEMP/e2e"
+          [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ] || { echo "this runner doesn't restrict user namespaces"; exit 1; }
+          sudo apt-get install -y -qq "$e2e/A.deb" > /dev/null
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory "$e2e/feed" > /dev/null 2>&1 &
+          srv=$!
+          xvfb-run -a /opt/LBCBot/lbcbot-desktop > "$e2e/deb-app.log" 2>&1 &
+          ok=0
+          for i in $(seq 1 60); do sleep 1; if grep -q 'Update 1.0.2 is out' "$e2e/deb-app.log"; then ok=1; break; fi; done
+          r="$(pgrep -f -- '/opt/LBCBot/lbcbot-desktop.*--type=renderer' | head -1 || true)"
+          pkill -f /opt/LBCBot/lbcbot-desktop || true
+          kill $srv || true
+          cat "$e2e/deb-app.log"
+          [ "$ok" = 1 ] || { echo "A (1.0.1) never said 1.0.2 is out"; exit 1; }
+          [ -n "$r" ] || { echo "A opened no page"; exit 1; }
+          sudo apt-get remove -y -qq lbcbot-desktop > /dev/null
+          echo "PASS the .deb (1.0.1) opened and said 1.0.2 is out"
+
+      # The AppImage's own swap (UPD-1, DP-1) as other Linux runs it: user namespaces open, so A and B start with their sandbox.
+      - name: Open user namespaces, as other Linux has them
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Update end to end (xvfb)
         run: xvfb-run -a node tools/update-e2e-linux.js --a "$RUNNER_TEMP/e2e/A.AppImage" --feed "$RUNNER_TEMP/e2e/feed" --port 8765 --out "$RUNNER_TEMP/e2e/out"
