@@ -427,9 +427,16 @@ function annexB(data, lenSize, key, paramSets) {
         nals.push(nal);
         p += len;
     }
-    const parts = [];
-    if (key) for (const ps of paramSets) if (((ps[0] & 31) === 7 && !hasSps) || ((ps[0] & 31) === 8 && !hasPps)) parts.push(START_CODE, ps);
-    for (const nal of nals) parts.push(START_CODE, nal);
+    // (Both missing, the usual case: SPS and PPS first. Only the PPS missing: it goes just before the first slice, after the sample's own
+    // SPS; only the SPS missing: it goes first, before the sample's PPS.)
+    const parts = [], type = (x) => x[0] & 31;
+    let pps = key && !hasPps ? paramSets.filter((ps) => type(ps) === 8) : [];
+    if (key && !hasSps) { for (const ps of [...paramSets.filter((x) => type(x) === 7), ...pps]) parts.push(START_CODE, ps); pps = []; }
+    for (const nal of nals) {
+        if (pps.length && type(nal) >= 1 && type(nal) <= 5) { for (const ps of pps) parts.push(START_CODE, ps); pps = []; }
+        parts.push(START_CODE, nal);
+    }
+    for (const ps of pps) parts.push(START_CODE, ps);
     return Buffer.concat(parts);
 }
 

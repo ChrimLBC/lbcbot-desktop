@@ -2137,6 +2137,7 @@ function registerIpc() {
         // (Checked again after the camera prompt: a window hidden or minimized while it was open never starts a recording.)
         if (!fromCardPage(event)) return { ok: false, why: 'Not allowed.' };
         if (!TEST.hidden && !(mainWindow.isVisible() && !mainWindow.isMinimized())) return { ok: false, why: 'Not allowed.' };
+        if (phoneBusy) return { ok: false, why: 'A phone video is being added: wait for it to finish.' };
         return capture.start(card);
     });
     // (Stop is taken from the page with the tools off too: a session can always be stopped from where it's shown.)

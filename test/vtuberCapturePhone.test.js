@@ -187,8 +187,9 @@ test('a keyframe that carries its own SPS gets no second one', () => {
     const out = M.splitAnnexB(P.annexB(M.avccOf([sps, pps, idr]), 4, true, [sps, pps]));
     assert.deepEqual(out.map((n) => n[0]), [0x67, 0x68, 0x65]);
     assert.throws(() => P.annexB(Buffer.from([0, 0, 0, 9, 1, 2]), 4, false, []), /past its sample/);
-    // One with its SPS but not its PPS gets the PPS alone.
-    assert.deepEqual(M.splitAnnexB(P.annexB(M.avccOf([sps, idr]), 4, true, [sps, pps])).map((n) => n[0]), [0x68, 0x67, 0x65]);
+    // One with its SPS but not its PPS gets the PPS alone, after its SPS; one with its PPS only gets the SPS first.
+    assert.deepEqual(M.splitAnnexB(P.annexB(M.avccOf([Buffer.from([0x09, 0xf0]), sps, idr]), 4, true, [sps, pps])).map((n) => n[0]), [0x09, 0x67, 0x68, 0x65]);
+    assert.deepEqual(M.splitAnnexB(P.annexB(M.avccOf([pps, idr]), 4, true, [sps, pps])).map((n) => n[0]), [0x67, 0x68, 0x65]);
 });
 
 test('dates past 2100 are no date; a negative composition offset in a version-0 ctts is read signed', async () => {
