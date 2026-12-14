@@ -34,8 +34,16 @@ const APP_ENV = { ...process.env, HOME, XDG_CONFIG_HOME: path.join(HOME, '.confi
 const APPS = path.join(HOME, 'Applications');
 fs.mkdirSync(APPS);
 const TARGET = path.join(APPS, 'LBCBot.AppImage');
-const USER_DATA = path.join(HOME, '.config', 'LBCBot');
-const MARK = path.join(USER_DATA, 'update-pending.json');
+// The app's settings folder is whatever Electron names it under the temporary XDG_CONFIG_HOME: the one that holds the mark, once written.
+const CONFIG = path.join(HOME, '.config');
+let userData = null;
+const markPath = () => {
+    if (!userData && fs.existsSync(CONFIG)) {
+        const d = fs.readdirSync(CONFIG).find((n) => fs.existsSync(path.join(CONFIG, n, 'update-pending.json')));
+        if (d) userData = path.join(CONFIG, d);
+    }
+    return userData && path.join(userData, 'update-pending.json');
+};
 const TEMP_PREFIX = '.LBCBot.AppImage.update-';
 
 let failed = 0;
@@ -46,8 +54,11 @@ const check = (name, ok, extra) => {
     console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra !== undefined ? ` ${JSON.stringify(extra)}` : ''}`);
 };
 const sha = (f) => crypto.createHash('sha512').update(fs.readFileSync(f)).digest('base64');
-const readMark = () => { try { return JSON.parse(fs.readFileSync(MARK, 'utf8')); } catch (_) { return null; } };
-const writeMark = (m) => { fs.mkdirSync(USER_DATA, { recursive: true }); fs.writeFileSync(MARK, JSON.stringify(m)); };
+const readMark = () => { try { return JSON.parse(fs.readFileSync(markPath(), 'utf8')); } catch (_) { return null; } };
+const writeMark = (m) => {
+    if (!markPath()) throw new Error('no settings folder with a mark in it: step 1 never got as far as a download');
+    fs.writeFileSync(markPath(), JSON.stringify(m));
+};
 const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
 async function waitFor(pred, ms, every = 100) {
@@ -66,11 +77,11 @@ function appProcs() {
         if (!/^\d+$/.test(d)) continue;
         let argv;
         try { argv = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8').split('\0').filter(Boolean); } catch (_) { continue; }
-        if (argv[0] && argv[0].includes('/.mount_LBCBot')) out.push({ pid: Number(d), argv });
+        if (argv.some((a) => a.includes('/.mount_LBCBot'))) out.push({ pid: Number(d), argv });
     }
     return out;
 }
-const mountOf = (p) => (/\/\.mount_LBCBot[^/]*/.exec(p.argv[0]) || [''])[0];
+const mountOf = (p) => (/\/\.mount_LBCBot[^/\s]*/.exec(p.argv.join(' ')) || [''])[0];
 /** A renderer is up (from a given mount, or any but one): the app's window, or the Updating window before it. */
 const rendererUp = ({ mount, notMount } = {}) => appProcs().some((p) => p.argv.includes('--type=renderer')
     && (!mount || mountOf(p) === mount) && (!notMount || mountOf(p) !== notMount));
