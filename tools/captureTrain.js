@@ -580,7 +580,7 @@ function buildSet(spec) {
     if (!gate.ok) throw new Error(`refused: training on ${gate.refused.map((r) => `${r.id} (${r.kind})`).join(', ')}: rendered sources only (the stop, HANDOFF CAP-8)`);
     if (sources.some((s) => s.role === 'train') && !(spec.noiseOrigin && spec.noiseOrigin.kind === 'rendered')) throw new Error('refused: the noise model for training rows must be fitted on a rendered scene');
     // (CAP-9b1 review: a noise model fitted on a scene this set holds out or scores would carry that scene's reader errors into training.)
-    if (sources.some((s) => s.role === 'train') && sources.some((s) => s.role !== 'train' && s.name === spec.noiseOrigin.scene)) throw new Error(`refused: the noise model was fitted on ${spec.noiseOrigin.scene}, which this set holds out or scores`);
+    if (sources.some((s) => s.role === 'train') && sources.some((s) => s.role !== 'train' && s.name.replace(/^scene-/, '') === String(spec.noiseOrigin.scene).replace(/^scene-/, ''))) throw new Error(`refused: the noise model was fitted on ${spec.noiseOrigin.scene}, which this set holds out or scores`);
     const opts = { noise: spec.noise, seed: spec.seed || 1, copies: spec.copies || 0, chunkS: spec.chunkS || 10, heldYaw: spec.heldYaw, wzNoise: spec.wzNoise };
     const streams = [];
     for (const src of sources) for (const st of streamsOf(src, { ...opts, cams: (spec.sources.find((x) => fs.realpathSync.native(x.dir) === src.dir && x.role === src.role) || {}).cams })) streams.push(st);
