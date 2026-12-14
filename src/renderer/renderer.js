@@ -107,6 +107,7 @@ function applyUpdateStatus(status) {
     if (!status) return;
     const line = el('update-status');
     const restart = el('restart-update');
+    const download = el('download-update');
     const check = el('check-updates');
 
     if (status.currentVersion) {
@@ -119,6 +120,8 @@ function applyUpdateStatus(status) {
     // Kept in its place while the install starts, so nothing shifts under the line.
     restart.hidden = !(ready || installing);
     restart.disabled = installing;
+    // The Mac's notice (notify-only: an unsigned Mac can't install its own updates): the newer version's download, in the browser.
+    download.hidden = status.state !== 'available';
     // Nothing left to check for once an update is downloaded — the next step is the restart.
     check.disabled = ready || installing || status.state === 'checking' || status.state === 'downloading'
         || status.state === 'unsupported';
@@ -141,6 +144,9 @@ function applyUpdateStatus(status) {
             break;
         case 'installing':
             line.textContent = installingLine(status.version);
+            break;
+        case 'available':
+            line.textContent = `Version ${status.version} is out. Download it, then replace LBCBot in Applications.`;
             break;
         case 'unsupported':
             line.textContent = status.reason || 'Automatic updates are not available here.';
@@ -2939,6 +2945,10 @@ function wire() {
     el('check-updates').addEventListener('click', async () => {
         el('update-status').textContent = 'Checking…';
         applyUpdateStatus(await window.lbcbot.checkForUpdates());
+    });
+    el('download-update').addEventListener('click', async () => {
+        const result = await window.lbcbot.openUpdateDownload();
+        if (!result || !result.ok) el('update-status').textContent = (result && result.error) || "Couldn't open the download.";
     });
     el('restart-update').addEventListener('click', async () => {
         el('restart-update').disabled = true;

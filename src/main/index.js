@@ -12,7 +12,9 @@ const obsDiscovery = require('./obsdiscovery');
 const { GreenSplitBridge, parseConnectionUrl } = require('./greensplit');
 const { MAX_ACCOUNTS } = require('./accounts');
 const { routeDeviceCommand } = require('./devicecontrol');
-const { Updater, configureUpdater } = require('./updater');
+const { Updater, configureUpdater, updateMode } = require('./updater');
+const { installAppImage } = require('./appImageInstall');
+const { macDownloadUrl } = require('./macFeed');
 const { launchUpdate, markStore, readPendingCache } = require('./updateLaunch');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
@@ -229,8 +231,12 @@ function openUpdatingWindow(version) {
     return win;
 }
 
-/** Whether the update installer (the artifact's own name) is running: a launch then leaves it to reopen LBCBot. */
+/**
+ * Whether the update installer (the artifact's own name) is running: a launch then leaves it to reopen LBCBot. Windows only: Linux's
+ * install is a rename inside the app itself (appImageInstall.js), with nothing left running after it.
+ */
 function installerRunning() {
+    if (process.platform !== 'win32') return Promise.resolve(false);
     return new Promise((resolve) => {
         const args = ['/FI', 'IMAGENAME eq LBCBot-Setup.exe', '/NH', '/FO', 'CSV'];
         execFile('tasklist', args, { windowsHide: true, timeout: 5000 }, (error, out) => {
@@ -247,7 +253,7 @@ let appStarted = false;
 
 /**
  * UPD-1: an update downloaded last time installs now, before anything else starts — never as the app closes (see
- * updateLaunch.js for why). Only on an installed Windows copy, and only with a mark.
+ * updateLaunch.js for why). Only on a copy that installs its own updates (Windows, a Linux AppImage), and only with a mark.
  *
  * An installed Windows copy runs once: a second launch shows the first one's window and closes. Otherwise a second
  * copy could act on the mark while the first runs — and the installer closes every LBCBot it finds, mid-stream included.
@@ -292,6 +298,10 @@ async function updateBeforeOpening() {
             // The Restart button's install: silent, and the new version opens by itself after it, as the window says.
             install: () => {
                 if (isQuitting || sessionEnding || !autoUpdater.installerPath) return false;
+                // Linux: the AppImage swapped in one rename, then the new one starts once this copy has quit (appImageInstall.js).
+                if (process.platform === 'linux') {
+                    return installAppImage({ installer: autoUpdater.installerPath, target: updateMode().target, log, quit: () => app.quit() });
+                }
                 autoUpdater.quitAndInstall(true, true);
                 // (False when it could not start: electron-updater clears this then, and the app opens instead.)
                 return autoUpdater.quitAndInstallCalled === true;
@@ -1737,6 +1747,19 @@ function registerIpc() {
     ipcMain.handle('check-for-updates', async () => {
         updater.check();
         return updater.status;
+    });
+
+    // The Mac's newer-version notice (notify-only, macFeed.js): the fixed dmg in the browser, only while a newer version is out. A
+    // test run (no window) notes it instead of opening a browser.
+    ipcMain.handle('open-update-download', async () => {
+        if (updater.status.state !== 'available') return { ok: false, error: 'No newer version is out.' };
+        const url = macDownloadUrl();
+        if (TEST.hidden) {
+            log(`Update: test run, not opening ${url}`);
+            return { ok: true, url };
+        }
+        await shell.openExternal(url);
+        return { ok: true, url };
     });
 
     ipcMain.handle('restart-for-update', async () => {

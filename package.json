@@ -1,7 +1,7 @@
 {
   "name": "lbcbot-desktop",
   "version": "1.0.10",
-  "description": "LBCBot desktop app — bridges OBS and GreenSplit to LBCBot in both directions and sets up overlay browser sources.",
+  "description": "LBCBot desktop app \u2014 bridges OBS and GreenSplit to LBCBot in both directions and sets up overlay browser sources.",
   "private": true,
   "author": {
     "name": "LBCBot",
@@ -13,8 +13,9 @@
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "dist": "electron-builder",
-    "dist:mac": "electron-builder --mac",
-    "dist:win": "electron-builder --win"
+    "dist:mac": "electron-builder --mac --publish never",
+    "dist:win": "electron-builder --win",
+    "dist:linux": "electron-builder --linux --publish never"
   },
   "license": "UNLICENSED",
   "dependencies": {
@@ -62,10 +63,19 @@
     "mac": {
       "category": "public.app-category.video",
       "target": [
-        "dmg"
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
       ],
+      "artifactName": "LBCBot-${arch}.${ext}",
+      "identity": "-",
       "extendInfo": {
-        "NSCameraUsageDescription": "LBCBot uses your camera on its VTuber page, to move your avatar in OBS, and in a Stream Together call you join."
+        "NSCameraUsageDescription": "LBCBot uses your camera on its VTuber page, to move your avatar in OBS, and in a Stream Together call you join.",
+        "NSMicrophoneUsageDescription": "LBCBot uses your microphone only in a Stream Together call you join."
       },
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist"
@@ -86,8 +96,19 @@
     },
     "linux": {
       "target": [
-        "AppImage"
-      ]
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "LBCBot.${ext}",
+      "category": "Video",
+      "synopsis": "Bridges OBS and GreenSplit to LBCBot"
+    },
+    "toolsets": {
+      "appimage": "1.0.3"
     }
   }
 }

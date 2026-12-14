@@ -2,6 +2,8 @@
 
 const { app } = require('electron');
 const { markOnDownloaded } = require('./updateLaunch');
+const { appImageTarget, installAppImage } = require('./appImageInstall');
+const { readMacFeed } = require('./macFeed');
 
 /**
  * In-app updates, so an installed copy is not frozen at whatever version it was downloaded as.
@@ -24,12 +26,13 @@ const { markOnDownloaded } = require('./updateLaunch');
  * put — a release that exists on GitHub and reaches nobody. That is exactly what happened to v1.0.1, so the
  * workflow now writes the tag's version into `package.json` before building and the two cannot drift.
  *
- * <h2>Windows only, for now</h2>
+ * <h2>Each system its own way (DP-1)</h2>
  *
- * NSIS updates work unsigned: SmartScreen warns on the downloaded installer the same way it warns on the first
- * one, and the user can proceed. macOS is different in kind — Squirrel.Mac refuses to apply an update to an app
- * that is not code-signed, so a mac build cannot self-update until there is a Developer ID certificate. Rather
- * than fail obscurely there, this stays off anywhere but Windows and says so.
+ * Windows: NSIS updates work unsigned: SmartScreen warns on the downloaded installer the same way it warns on the
+ * first one, and the user can proceed. Linux: the AppImage updates itself the same way (download in the background,
+ * install at the next launch or with the button), its file swapped by appImageInstall.js so a kill part-way leaves the
+ * old one working. macOS is different in kind — Squirrel.Mac refuses to apply an update to an app that is not signed
+ * with a Developer ID, so the Mac only says when a newer version is out and links its download (macFeed.js).
  *
  * <h2>Nothing installs itself mid-stream, or while the app closes</h2>
  *
@@ -51,7 +54,34 @@ const { markOnDownloaded } = require('./updateLaunch');
  * <p>A generic feed, not the `github` provider: that one loads the HTML page `releases/latest` first, and that page
  * 504'd for a whole afternoon (2026-11-27) while the release files downloaded fine.
  */
-const FEED_URL = 'https://download.lbcbot.com/win';
+const FEED_BASE = 'https://download.lbcbot.com';
+/** Each system's folder there (tools/r2-feed.js): Windows reads win/latest.yml, Linux linux/latest-linux.yml, the Mac mac/latest-mac.yml. */
+const FEED_URLS = { win32: `${FEED_BASE}/win`, linux: `${FEED_BASE}/linux` };
+const FEED_URL = FEED_URLS.win32;
+const MAC_FEED_URL = `${FEED_BASE}/mac/latest-mac.yml`;
+
+/**
+ * Test only, from source (a packaged build ignores it): the Mac's notify-only reading against a local feed, on any system, for the
+ * pane's check (tools/update-pane-check.js).
+ */
+const TEST_MAC_FEED = !app.isPackaged ? (process.env.LBCBOT_TEST_MAC_FEED || '') : '';
+
+/**
+ * What this copy does about updates:
+ *   install — download in the background, install at the next launch or with Restart (Windows; a Linux AppImage it can replace);
+ *   notify  — say when a newer version is out and link its download (the Mac);
+ *   off     — a run from source, or a Linux copy that can't replace its own file ({ why }).
+ */
+function updateMode({ platform = process.platform, packaged = app.isPackaged, env = process.env, testMacFeed = TEST_MAC_FEED } = {}) {
+    if (!packaged) return testMacFeed ? { mode: 'notify', feed: testMacFeed } : { mode: 'off', why: 'source' };
+    if (platform === 'win32') return { mode: 'install' };
+    if (platform === 'darwin') return { mode: 'notify', feed: MAC_FEED_URL };
+    if (platform === 'linux') {
+        const t = appImageTarget(env.APPIMAGE);
+        return t.target ? { mode: 'install', target: t.target } : { mode: 'off', why: t.why };
+    }
+    return { mode: 'off', why: `no updates on ${platform}` };
+}
 
 /**
  * The one short line the pane shows for a failed check. The full error goes to the log; the pane only needs to say
@@ -73,8 +103,8 @@ function friendlyUpdateError(error) {
  * hook at all) and again at quit, so false here means its hook never runs an installer. The feed is FEED_URL and
  * nothing else: no environment variable or setting can point a release build at another server.
  */
-function configureUpdater(autoUpdater, { autoDownload, log }) {
-    autoUpdater.setFeedURL({ provider: 'generic', url: FEED_URL });
+function configureUpdater(autoUpdater, { autoDownload, log, platform = process.platform }) {
+    autoUpdater.setFeedURL({ provider: 'generic', url: FEED_URLS[platform] || FEED_URL });
     autoUpdater.autoDownload = autoDownload;
     autoUpdater.autoInstallOnAppQuit = false;
     const say = log || (() => {});
@@ -101,9 +131,9 @@ class Updater {
         this.status = { state: 'idle', currentVersion: app.getVersion() };
     }
 
-    /** True when updates can actually be applied here — see the Windows-only note above. */
+    /** True when updates can actually be installed here: Windows, or a Linux AppImage it can replace (updateMode). */
     static get supported() {
-        return process.platform === 'win32' && app.isPackaged;
+        return updateMode().mode === 'install';
     }
 
     setStatus(status) {
@@ -116,18 +146,26 @@ class Updater {
      * @param downloading the version the launch's own check left downloading: it reports here when done, so no check now
      */
     start({ autoUpdater: given = null, downloading = null } = {}) {
-        if (!Updater.supported) {
-            // Two genuinely different reasons, and the difference matters to anyone reading the log: a dev run is
-            // expected to say this, a mac build is a limitation worth knowing about.
+        const how = updateMode();
+        if (how.mode === 'notify') {
+            // The Mac: read the feed, never download (see macFeed.js).
+            this.macFeed = how.feed;
+            this.check();
+            this.timer = setInterval(() => this.check(), CHECK_INTERVAL_MS);
+            return;
+        }
+        if (how.mode !== 'install') {
+            // A dev run is expected to say this; a Linux copy that can't replace its own file is worth knowing about.
+            if (app.isPackaged) this.log(`Update: this copy doesn't update itself: ${how.why}.`);
             this.setStatus({
                 state: 'unsupported',
                 reason: app.isPackaged
-                    ? 'Automatic updates need a code-signed build on this platform. Download the latest version '
-                        + 'from the website instead.'
+                    ? "This copy can't update itself. Download the newest from lbcbot.com."
                     : 'Running from source — updates only apply to an installed copy.',
             });
             return;
         }
+        this.appImage = how.target || null;
 
         // Required lazily so a dev run with no electron-updater installed still starts, and so the module is not
         // loaded at all on platforms that cannot use it.
@@ -174,11 +212,36 @@ class Updater {
     }
 
     check() {
+        if (this.macFeed) {
+            this.checkMac();
+            return;
+        }
         if (!this.updater) return;
         // An already-downloaded update has nothing left to check for, and re-checking would reset the pane from
         // "ready to restart" back to "checking" for no reason.
         if (this.status.state === 'ready' || this.status.state === 'downloading') return;
         this.updater.checkForUpdates().catch(() => { /* reported through the error event above */ });
+    }
+
+    /** The Mac: one read of the feed. A newer version reads as `available` (the pane's Download button); same or older as current. */
+    async checkMac() {
+        if (this.macChecking) return;
+        this.macChecking = true;
+        this.setStatus({ state: 'checking' });
+        try {
+            const r = await readMacFeed({ url: this.macFeed, current: app.getVersion() });
+            if (r.state === 'available') {
+                this.log(`Update ${r.version} is out: Settings → Download gets it.`);
+                this.setStatus({ state: 'available', version: r.version });
+            } else if (r.state === 'current') {
+                this.setStatus({ state: 'current' });
+            } else {
+                this.log(`Could not check for updates: ${r.why}`);
+                this.setStatus({ state: 'error', error: friendlyUpdateError({ message: r.why }) });
+            }
+        } finally {
+            this.macChecking = false;
+        }
     }
 
     /** Apply a downloaded update now. No-op unless one is actually ready — quitAndInstall would just quit. */
@@ -189,6 +252,15 @@ class Updater {
         // Silent, and the app reopens by itself after it (--updated /S --force-run): the assisted installer's pages
         // would stall every update on "Next >" (UPD-1, 12-13). The pane says so in place before the app goes.
         this.setStatus({ state: 'installing', version: this.status.version });
+        if (this.appImage) {
+            // Linux: the AppImage swapped in one rename, then the new one starts once this copy has quit (appImageInstall.js).
+            const { version } = this.status;
+            setImmediate(() => {
+                const started = installAppImage({ installer: this.updater.installerPath, target: this.appImage, log: this.log, quit: () => app.quit() });
+                if (!started) this.setStatus({ state: 'ready', version, atLaunch: false });
+            });
+            return { ok: true };
+        }
         setImmediate(() => this.updater.quitAndInstall(true, true));
         return { ok: true };
     }
@@ -201,4 +273,4 @@ class Updater {
     }
 }
 
-module.exports = { Updater, friendlyUpdateError, configureUpdater, FEED_URL };
+module.exports = { Updater, friendlyUpdateError, configureUpdater, updateMode, FEED_URL, FEED_URLS, MAC_FEED_URL };

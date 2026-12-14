@@ -9,8 +9,12 @@
     <true/>
     <key>com.apple.security.cs.disable-library-validation</key>
     <true/>
-    <!-- The VTuber page's camera (NSCameraUsageDescription in package.json says why). Never the microphone. -->
+    <!-- The VTuber page's camera (video only, never the microphone), and the Stream Together call's camera and microphone once the person
+         says yes in the app's own box (capturePolicy.js). package.json's NSCameraUsageDescription and NSMicrophoneUsageDescription say why:
+         without the microphone's, macOS ends the app the moment a call asks for it (DP-1). -->
     <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.device.audio-input</key>
     <true/>
 </dict>
 </plist>

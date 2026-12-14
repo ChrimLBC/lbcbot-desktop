@@ -1,0 +1,98 @@
+name: Publish (Mac)
+
+# The Mac's half of a release (DP-1, 12-13). The dmgs are built and checked on Chris's Mac by tools/release-mac.sh, which uploads them and
+# latest-mac.yml to the tag's GitHub release and then starts this job: the R2 keys stay in GitHub and never reach that Mac. This job
+# checks each file against latest-mac.yml (sha512 and size), publishes to R2 mac/ the Windows way (mac/<version>/ immutable, the fixed
+# mac/LBCBot-arm64.dmg and mac/LBCBot-x64.dmg, latest-mac.yml last), prunes to five versions, and then removes the Mac files from the
+# GitHub release (R2 is where people and the app get them; the release keeps the Windows bridge). r2_test: the same under
+# test/<run>-<attempt>/mac with fake versions pruned, then deleted, and the GitHub release left as it was.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The release tag (vX.Y.Z) whose Mac files tools/release-mac.sh uploaded'
+        required: true
+      r2_test:
+        description: 'Dry run under test/<run>-<attempt>/mac; the GitHub release is left as it is'
+        type: boolean
+        default: false
+
+jobs:
+  mac:
+    runs-on: ubuntu-latest
+    permissions:
+      # Reads the release's files and, live, removes the Mac ones.
+      contents: write
+    concurrency:
+      group: ${{ inputs.r2_test && format('publish-mac-{0}', github.run_id) || 'publish-mac-live' }}
+      cancel-in-progress: false
+    env:
+      TAG: ${{ inputs.tag }}
+      R2_PREFIX: ${{ inputs.r2_test && format('test/{0}-{1}/mac', github.run_id, github.run_attempt) || 'mac' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: The tag is a version
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be vX.Y.Z"; exit 1; }'
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      # Only tools/r2-feed.js runs here (js-yaml, and the AWS CLI the runner has). No install scripts: Electron isn't needed.
+      - run: npm ci --ignore-scripts
+
+      - name: Fetch the Mac files from the release
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'LBCBot-*.dmg' --pattern 'LBCBot-*.dmg.blockmap' --pattern 'latest-mac.yml'
+          ls -l dist
+          want="${TAG#v}"
+          got="$(sed -n 's/^version:[[:space:]]*//p' dist/latest-mac.yml | tr -d "'\"")"
+          [ "$got" = "$want" ] || { echo "latest-mac.yml names $got, the tag is $want"; exit 1; }
+
+      - name: Publish to R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node tools/r2-feed.js publish --prefix "$R2_PREFIX"
+
+      - name: Prune R2
+        if: ${{ !inputs.r2_test }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node tools/r2-feed.js prune --prefix "$R2_PREFIX" --version "${TAG#v}" --keep 5
+
+      - name: Remove the Mac files from the GitHub release
+        if: ${{ !inputs.r2_test }}
+        run: |
+          for f in dist/LBCBot-*.dmg dist/LBCBot-*.dmg.blockmap dist/latest-mac.yml; do
+            gh release delete-asset "$TAG" "$(basename "$f")" --repo "$GITHUB_REPOSITORY" --yes
+          done
+
+      - name: 'Dry run: prune fake versions'
+        if: ${{ inputs.r2_test }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          V="${TAG#v}"
+          node -e "const [a,b,c]=process.argv[1].split('.').map(Number); process.exit(a>1||(a===1&&(b>3||(b===3&&c>12)))?0:1)" "$V" \
+            || { echo "the dry run's version must be above 1.3.12 (its fakes sit below it)"; exit 1; }
+          node tools/r2-feed.js seed --prefix "$R2_PREFIX" --names 1.2.0,1.3.2,1.3.9,1.3.10,1.3.11,1.3.12,notes
+          node tools/r2-feed.js prune --prefix "$R2_PREFIX" --version "$V" --keep 5 --expect "$V,1.3.12,1.3.11,1.3.10,1.3.9"
+
+      - name: 'Dry run: delete test/<run>'
+        if: ${{ always() && inputs.r2_test }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node tools/r2-feed.js delete --prefix "test/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

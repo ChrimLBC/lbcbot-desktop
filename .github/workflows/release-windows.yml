@@ -1,4 +1,4 @@
-name: Release (Windows)
+name: Release (Windows, Linux)
 
 # Tag-driven, not push-driven. A desktop release is a thing people download and keep, so it should be an
 # explicit act with a version attached — not a side effect of every commit to main. Also runnable by hand
@@ -16,6 +16,10 @@ on:
         default: ''
       r2_test:
         description: 'Dry run: publish to the bucket under test/<run>/, check it as served, prune fakes, install it, then delete test/<run>/'
+        type: boolean
+        default: false
+      update_e2e:
+        description: 'Linux self-update end to end: an A and a B AppImage against a local feed, under xvfb (DP-1). Nothing is published.'
         type: boolean
         default: false
 
@@ -194,3 +198,182 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         shell: bash
         run: node tools/r2-feed.js delete --prefix "test/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+  # The Linux AppImage (DP-1, 12-13), from the same tag, after the Windows job: Windows makes the GitHub release the Mac script uploads to,
+  # and a dry run's Windows job deletes the whole test/<run>-<attempt>/ when it ends, so the two never share it at once. Runs even when
+  # the Windows job failed (one system failing holds back the others), never when the run is cancelled.
+  linux:
+    needs: windows
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'release-linux-live' || format('release-linux-{0}', github.run_id) }}
+      cancel-in-progress: false
+    env:
+      R2_PREFIX: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'linux' || format('test/{0}-{1}/linux', github.run_id, github.run_attempt) }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Set version from tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+
+      - name: Set version from input
+        if: github.event_name == 'workflow_dispatch' && inputs.version != ''
+        env:
+          WANT_VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$WANT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be x.y.z"; exit 1; }
+          npm version "$WANT_VERSION" --no-git-tag-version --allow-same-version
+
+      # Ubuntu 24.04 keeps user namespaces from unprivileged programs (AppArmor), which Chromium's sandbox needs: let them, so the checks
+      # run the app with its sandbox on, as on a person's desktop. xvfb is the screen nobody sees; FUSE mounts the AppImage.
+      - name: A screen nobody sees, FUSE, and the sandbox's namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb fuse3 > /dev/null
+
+      # The static AppImage runtime (toolsets.appimage 1.0.3): no libfuse2 needed on the person's machine. latest-linux.yml is written
+      # beside it (url: the bare file name); the blockmap rides inside the AppImage.
+      - name: Build AppImage
+        run: npx electron-builder --linux --publish never
+
+      - name: Check the packed app
+        run: node tools/pack-verify.js dist/linux-unpacked
+
+      # The file people download, not just the folder it was made from: its own contents, then the app itself, started as a person
+      # would (it must open its page and ignore --inspect), then capture-check against its app.asar with a made-up camera.
+      - name: Check and start the AppImage (xvfb)
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/appimage"
+          mkdir -p "$work/apps"
+          cp dist/LBCBot.AppImage "$work/apps/LBCBot.AppImage"
+          ( cd "$work" && "$work/apps/LBCBot.AppImage" --appimage-extract > /dev/null )
+          node tools/pack-verify.js "$work/squashfs-root"
+          xvfb-run -a "$work/apps/LBCBot.AppImage" --inspect=9339 > "$work/app.log" 2>&1 &
+          page=0
+          for i in $(seq 1 45); do
+            sleep 2
+            if pgrep -f -- '--type=renderer' | xargs -r -I{} cat /proc/{}/cmdline 2>/dev/null | tr '\0' ' ' | grep -q '/.mount_LBCBot'; then page=1; break; fi
+          done
+          port="$(ss -ltnH 'sport = :9339' | wc -l)"
+          pkill -f '/.mount_LBCBot' || true
+          if [ "$page" != 1 ]; then echo "the AppImage opened no page in 90 s"; tail -n 40 "$work/app.log"; exit 1; fi
+          if [ "$port" != 0 ]; then echo "--inspect opened a debugger port: the inspect fuse is not off"; exit 1; fi
+          echo "started: a page opened, --inspect ignored"
+
+      - name: Capture check on the packed app (xvfb)
+        run: |
+          npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/pw" playwright-core@1.66.0 > /dev/null
+          node tools/fake-camera.js "$RUNNER_TEMP/camera.y4m"
+          PLAYWRIGHT_CORE="$RUNNER_TEMP/pw/node_modules/playwright-core" CAPTURE_APP="$PWD/dist/linux-unpacked/resources/app.asar" \
+            xvfb-run -a node tools/capture-check.js "$RUNNER_TEMP/camera.y4m"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: LBCBot-linux
+          path: |
+            dist/LBCBot.AppImage
+            dist/latest-linux.yml
+          if-no-files-found: error
+
+      # linux/<version>/ immutable, the fixed linux/LBCBot.AppImage, then latest-linux.yml last. Keys reach the AWS CLI only through
+      # this step's env; never echoed, no `set -x`.
+      - name: Publish to R2
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.r2_test)
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node tools/r2-feed.js publish --prefix "$R2_PREFIX"
+
+      - name: Prune R2
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node tools/r2-feed.js prune --prefix "$R2_PREFIX" --version "$(node -p "require('./package.json').version")" --keep 5
+
+      - name: 'Dry run: prune fake versions'
+        if: github.event_name == 'workflow_dispatch' && inputs.r2_test
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          V="$(node -p "require('./package.json').version")"
+          node -e "const [a,b,c]=process.argv[1].split('.').map(Number); process.exit(a>1||(a===1&&(b>3||(b===3&&c>12)))?0:1)" "$V" \
+            || { echo "the dry run's version must be above 1.3.12 (its fakes sit below it)"; exit 1; }
+          node tools/r2-feed.js seed --prefix "$R2_PREFIX" --names 1.2.0,1.3.2,1.3.9,1.3.10,1.3.11,1.3.12,notes
+          node tools/r2-feed.js prune --prefix "$R2_PREFIX" --version "$V" --keep 5 --expect "$V,1.3.12,1.3.11,1.3.10,1.3.9"
+
+      - name: 'Dry run: delete test/<run>'
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.r2_test
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node tools/r2-feed.js delete --prefix "test/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+  # Linux self-update, end to end (hand runs only; publishes nothing): A and B built with the feed swapped at pack time to a local one,
+  # then tools/update-e2e-linux.js under xvfb. UPD-1's pattern, as the Windows pair was run.
+  update_e2e:
+    if: github.event_name == 'workflow_dispatch' && inputs.update_e2e
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: A screen nobody sees, FUSE, and the sandbox's namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb fuse3 > /dev/null
+
+      - name: Build A (1.0.1) and B (1.0.2) against a local feed
+        run: |
+          set -euo pipefail
+          sed -i "s#^const FEED_BASE = 'https://download.lbcbot.com';#const FEED_BASE = 'http://127.0.0.1:8765';#" src/main/updater.js
+          grep -q "^const FEED_BASE = 'http://127.0.0.1:8765';" src/main/updater.js
+          e2e="$RUNNER_TEMP/e2e"
+          mkdir -p "$e2e/feed/linux"
+          npm version 1.0.1 --no-git-tag-version --allow-same-version
+          npx electron-builder --linux --publish never
+          cp dist/LBCBot.AppImage "$e2e/A.AppImage"
+          rm -rf dist
+          npm version 1.0.2 --no-git-tag-version --allow-same-version
+          npx electron-builder --linux --publish never
+          cp dist/LBCBot.AppImage dist/latest-linux.yml "$e2e/feed/linux/"
+
+      - name: Update end to end (xvfb)
+        run: xvfb-run -a node tools/update-e2e-linux.js --a "$RUNNER_TEMP/e2e/A.AppImage" --feed "$RUNNER_TEMP/e2e/feed" --port 8765 --out "$RUNNER_TEMP/e2e/out"
+
+      - name: Keep the e2e logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: update-e2e-linux
+          path: ${{ runner.temp }}/e2e/out
+          if-no-files-found: ignore

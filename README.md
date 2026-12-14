@@ -203,11 +203,19 @@ which `windowOpenPolicy` hands to the system browser (`sites.browserTarget`). Th
 
 ## Releasing, and how an installed copy updates itself
 
-Tag and push; the Windows workflow does the rest.
+Two steps, in this order (DP-1, 12-13): the tag, then the Mac script on Chris's Mac.
 
 ```bash
-git tag v1.0.3 && git push origin v1.0.3
+git tag v1.3.27 <full-sha> && git push origin v1.3.27   # Windows, then Linux, on GitHub's runners
+tools/release-mac.sh v1.3.27                            # once that run is green: the Mac's two dmgs
 ```
+
+The tag's run (`release-windows.yml`, "Release (Windows, Linux)") builds Windows, publishes it and makes the GitHub release, then
+builds the Linux AppImage and publishes that. `tools/release-mac.sh` builds both Mac dmgs from the tag in a throwaway worktree,
+checks them, uploads them with `latest-mac.yml` to the tag's GitHub release, and starts `publish-mac.yml`: a small Linux job that
+checks each file's sha512, publishes to R2 `mac/`, and removes the Mac files from the GitHub release. The R2 keys never leave
+GitHub. No runner on the Mac while the repo is public: one would run anyone's pull request there. `--r2-test` dry-runs the publish
+first; `--publish-only` starts the job again for files already uploaded.
 
 **The tag is the version.** The workflow writes `${TAG#v}` into `package.json` before building, so the version
 compiled into the app always matches the release it came from. This is not tidiness — it is the thing that makes
@@ -237,12 +245,20 @@ are invisible to everyone who already has the app.
 | `win/LBCBot-Setup.exe` | the website's download button | `no-cache` |
 | `win/latest.yml` | the feed (`FEED_URL` in `src/main/updater.js`), naming `<version>/LBCBot-Setup.exe` | `no-cache` |
 
-latest.yml goes up **last**, after the installer it names is checked as served (sha512 and size), so the feed never
+Linux and the Mac use the same layout under `linux/` and `mac/`:
+
+| Key | What |
+|---|---|
+| `linux/<version>/LBCBot.AppImage`, `linux/LBCBot.AppImage`, `linux/latest-linux.yml` | x64 AppImage (static runtime: no libfuse2 needed); its blockmap is inside it |
+| `mac/<version>/LBCBot-{arm64,x64}.dmg` + `.blockmap`, `mac/LBCBot-arm64.dmg`, `mac/LBCBot-x64.dmg`, `mac/latest-mac.yml` | two dmgs, ad-hoc signed; the app links its own arch |
+
+Each feed goes up **last**, after every file it names is checked as served (sha512 and size), so a feed never
 points at a missing file. Then a prune keeps the newest five version folders by semver (never the newest). Until
 CS-4 of the close-source plan the tag also publishes a GitHub release, for copies older than 1.3.24.
 
-**A dry run:** Actions → Release (Windows) → Run workflow on a branch, version `x.y.z` (above 1.3.12), `r2_test` on. It
-publishes under `test/<run>-<attempt>/win/`, checks it as served, prunes fake versions, then deletes that folder. A hand run never
+**A dry run:** Actions → Release (Windows, Linux) → Run workflow on a branch, version `x.y.z` (above 1.3.12), `r2_test` on. It
+publishes under `test/<run>-<attempt>/win/` and then `.../linux/`, checks each as served, prunes fake versions, then deletes that
+folder. `update_e2e` on also builds a Linux A and B against a local feed and runs `tools/update-e2e-linux.js` under xvfb. A hand run never
 publishes live, even one started on a tag. Every build, a tag's included, is installed silently on the runner and started
 before anything is published.
 
@@ -259,9 +275,15 @@ window (a small "Updating LBCBot" window, the installer, then the new version; o
 while it closes: closing is when people shut down, and a shutdown that kills the installer half way deletes the app
 (Chris's PC, 2026-12-13, UPD-1).
 
-**Windows only.** Squirrel.Mac refuses to update an app that is not code-signed, so a mac build cannot
-self-update until there is a Developer ID certificate; the Settings pane says so there rather than pretending to
-check. There is also no mac build in CI yet — the website's download button is the Windows installer.
+**Linux** works the same way, with one difference: electron-updater's own AppImage install deletes the running file
+and then moves the download over it, which a kill in between leaves with no app. So `src/main/appImageInstall.js` copies
+the download beside the AppImage under a hidden name, checks its sha512, syncs it, and renames it over the AppImage in one
+step; the old file stays whole until then. A copy not run from a writable AppImage says it can't update itself.
+
+**The Mac only tells.** Squirrel.Mac refuses to update an app that is not signed with a Developer ID, so the Mac app reads
+`mac/latest-mac.yml` and, when a newer version is out, says so in the Settings pane with a Download button that opens its own
+dmg in the browser. It never downloads or installs anything. First run on a Mac: macOS refuses the ad-hoc signed app from a
+download ("cannot be opened"/"not verified"); right-click → Open, or System Settings → Privacy & Security → Open Anyway.
 
 > Anyone running a build from **before** v1.0.2 has no updater in it at all and has to download the installer
 > once by hand. Self-updating starts from the version after that.

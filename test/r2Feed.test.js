@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const yaml = require('js-yaml');
-const { pruneVersions, newerThan, r2LatestYml, compareVersions } = require('../tools/r2-feed');
+const { pruneVersions, newerThan, r2LatestYml, compareVersions, feedName } = require('../tools/r2-feed');
 
 // electron-builder 26's latest.yml for an NSIS build, as it writes it.
 const BUILT = `version: 1.3.24
@@ -68,4 +68,22 @@ test('the prune refuses when the version just published is not listed, or keep i
 test('publishing under a newer folder is caught', () => {
     assert.deepEqual(newerThan(['1.3.23', '1.3.25', 'x', '1.4.0'], '1.3.24'), ['1.3.25', '1.4.0']);
     assert.deepEqual(newerThan(['1.3.23', '1.3.24'], '1.3.24'), []);
+});
+
+test('each system\'s folder has its own feed file, and nothing else is a feed folder', () => {
+    assert.equal(feedName('win'), 'latest.yml');
+    assert.equal(feedName('linux'), 'latest-linux.yml');
+    assert.equal(feedName('mac'), 'latest-mac.yml');
+    assert.equal(feedName('test/123-1/linux'), 'latest-linux.yml');
+    assert.throws(() => feedName('test/123-1'), /not a win, linux or mac folder/);
+});
+
+test('the Mac feed names two dmgs: each moves into the version folder, checksums untouched', () => {
+    const text = 'version: 1.3.27\nfiles:\n  - url: LBCBot-x64.dmg\n    sha512: xx\n    size: 2\n  - url: LBCBot-arm64.dmg\n    sha512: aa\n    size: 1\npath: LBCBot-x64.dmg\nsha512: xx\nreleaseDate: \'2026-12-13T00:00:00.000Z\'\n';
+    const r = r2LatestYml(text, yaml);
+    const back = yaml.load(r.text);
+    assert.deepEqual(back.files.map((f) => f.url), ['1.3.27/LBCBot-x64.dmg', '1.3.27/LBCBot-arm64.dmg']);
+    assert.equal(back.path, '1.3.27/LBCBot-x64.dmg');
+    assert.deepEqual(r.files, [{ file: 'LBCBot-x64.dmg', sha512: 'xx', size: 2 }, { file: 'LBCBot-arm64.dmg', sha512: 'aa', size: 1 }]);
+    assert.equal(r.size, 2);
 });

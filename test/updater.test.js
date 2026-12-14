@@ -10,7 +10,7 @@ Module._load = function load(request, ...rest) {
     if (request === 'electron') return { app: { getVersion: () => '0.0.0', isPackaged: false } };
     return realLoad.call(this, request, ...rest);
 };
-const { friendlyUpdateError, FEED_URL } = require('../src/main/updater');
+const { friendlyUpdateError, updateMode, FEED_URL, FEED_URLS, MAC_FEED_URL } = require('../src/main/updater');
 Module._load = realLoad;
 
 const UNREACHABLE = "Couldn't reach download.lbcbot.com to check for updates. Try again in a few minutes.";
@@ -37,4 +37,22 @@ test('anything else still gets a short line', () => {
 
 test('the feed is the R2 bucket\'s win/ folder on download.lbcbot.com', () => {
     assert.equal(FEED_URL, 'https://download.lbcbot.com/win');
+});
+
+test('each system its feed: win/, linux/, and the Mac reads mac/latest-mac.yml', () => {
+    assert.deepEqual(FEED_URLS, { win32: 'https://download.lbcbot.com/win', linux: 'https://download.lbcbot.com/linux' });
+    assert.equal(MAC_FEED_URL, 'https://download.lbcbot.com/mac/latest-mac.yml');
+});
+
+test('each system does what can work there: Windows and an AppImage install, the Mac only notifies, the rest is off', () => {
+    const appImage = __filename; // (any file in a folder this user can write)
+    assert.deepEqual(updateMode({ platform: 'win32', packaged: true, testMacFeed: '' }), { mode: 'install' });
+    assert.deepEqual(updateMode({ platform: 'linux', packaged: true, env: { APPIMAGE: appImage }, testMacFeed: '' }), { mode: 'install', target: appImage });
+    assert.equal(updateMode({ platform: 'linux', packaged: true, env: {}, testMacFeed: '' }).mode, 'off');
+    assert.deepEqual(updateMode({ platform: 'darwin', packaged: true, testMacFeed: '' }), { mode: 'notify', feed: MAC_FEED_URL });
+    assert.equal(updateMode({ platform: 'freebsd', packaged: true, testMacFeed: '' }).mode, 'off');
+    assert.deepEqual(updateMode({ platform: 'win32', packaged: false, testMacFeed: '' }), { mode: 'off', why: 'source' });
+    // The pane check's local feed works only from source.
+    assert.deepEqual(updateMode({ platform: 'win32', packaged: false, testMacFeed: 'http://127.0.0.1:1/mac/latest-mac.yml' }), { mode: 'notify', feed: 'http://127.0.0.1:1/mac/latest-mac.yml' });
+    assert.deepEqual(updateMode({ platform: 'win32', packaged: true, testMacFeed: 'http://127.0.0.1:1/x' }), { mode: 'install' });
 });

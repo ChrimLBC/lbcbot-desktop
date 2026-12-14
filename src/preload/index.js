@@ -59,6 +59,8 @@ contextBridge.exposeInMainWorld('lbcbot', {
     // and cannot make the app install anything that electron-updater has not already verified by checksum.
     checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
     restartForUpdate: () => ipcRenderer.invoke('restart-for-update'),
+    // The Mac's notice: opens the fixed download in the browser (main holds the address; nothing here names one).
+    openUpdateDownload: () => ipcRenderer.invoke('open-update-download'),
 
     // The VTuber page (vtuber.js in main): the page runs the camera and its face tracker and hands each frame over; main checks it and
     // sends it to OBS. No picture or point crosses, only the frame's numbers. `frame` is one-way: 30 a second, nothing to answer.
