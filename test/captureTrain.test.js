@@ -221,7 +221,7 @@ test('CAP-9b1: a render of library moves shares their ids with the paper scenes 
     const moves = [{ name: 'jab' }];
     assert.deepEqual(C.motionIds({ source: 'render', motion: { kind: 'library moves (rendered)', group: 'moves' }, moves }), ['moves:jab']);
     assert.deepEqual(C.motionIds({ source: 'render', moves }), ['render:jab']);
-    assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'render', motion: { kind: 'library moves (rendered)', group: 'moves' } }, 'cap9b1-moves-train'), 'rendered');
+    assert.equal(C.kindOf({ kind: 'lbcbot-capture-truth', source: 'render', motion: { kind: 'library moves (rendered)', group: 'moves', source: 'moves' } }, 'cap9b1-moves-train'), 'rendered');
 });
 
 test('CAP-9b1: real-reader rows keep the leak check: a held move rendered for training, or a real camera in the held band', () => {
@@ -293,5 +293,19 @@ test('CAP-9b1: a long render\'s gzipped truth is read like a plain one, and a fo
     assert.equal(C.sceneSource({ dir: a, role: 'train' }).kind, 'rendered');
     assert.equal(C.sceneTruthOf(b), null);
     assert.throws(() => C.sceneSource({ dir: b, role: 'train' }), /no truth/);
+    fs.rmSync(root, { recursive: true });
+});
+
+test('CAP-9b1 review: a render plays only rendered motion; a noise model fitted on a held scene is refused', () => {
+    const R = (motion) => C.kindOf({ kind: 'lbcbot-capture-truth', source: 'render', motion }, 'render-q');
+    assert.equal(R(undefined), 'rendered');
+    assert.equal(R({ kind: 'made-up gestures (CAP-9b1 makeRandomChoreo)', group: 'random' }), 'rendered');
+    assert.equal(R({ kind: 'library moves (rendered, CAP-9b1 motion-pack)', group: 'moves', source: 'moves' }), 'rendered');
+    assert.equal(R({ kind: 'library moves (rendered, CAP-9b1 motion-pack)', group: 'moves', source: 'paper' }), 'unknown'); // (his scene packed)
+    assert.equal(R({ kind: 'something else', group: 'x' }), 'unknown');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cap9b1-')), T = { kind: 'lbcbot-capture-truth', source: 'render', cameras: [], moves: [], track: { hz: 30, t0: 0, samples: [] } };
+    for (const n of ['a', 'b']) { fs.mkdirSync(path.join(root, n, 'read', 'r1'), { recursive: true }); fs.writeFileSync(path.join(root, n, 'truth.json'), JSON.stringify(T)); }
+    const spec = { name: 'n', out: path.join(root, 'out'), sources: [{ dir: path.join(root, 'a'), role: 'train' }, { dir: path.join(root, 'b'), role: 'held' }] };
+    assert.throws(() => C.buildSet({ ...spec, noiseOrigin: { kind: 'rendered', scene: 'b' } }), /holds out or scores/);
     fs.rmSync(root, { recursive: true });
 });

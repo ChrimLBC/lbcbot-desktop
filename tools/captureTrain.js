@@ -311,11 +311,15 @@ function kindOf(truth, name) {
     if (!truth || truth.kind !== 'lbcbot-capture-truth') return 'unknown';
     const m = truth.motion || null;
     if (m && typeof m.kind === 'string' && /record/i.test(m.kind)) return 'record';
-    if ((truth.source === 'render' || truth.source === 'moves') && (!m || m.kind !== 'scene truth')) return 'rendered';
+    if ((truth.source === 'render' || truth.source === 'moves') && (!m || m.kind !== 'scene truth')) return truth.source === 'moves' || motionRendered(m) ? 'rendered' : 'unknown';
     // (A paper scene's noise counts too: a model fitted from a session or record would carry his reader's habits into training.)
     if (truth.source === 'paper' && m && m.kind === 'scene truth' && RENDERED_MOTIONS.includes(m.scene) && noiseRendered(truth.noise && truth.noise.from)) return 'rendered';
     return 'unknown';
 }
+
+/** A render's own motion (CAP-9b1): none (the tool's move list), the made-up gestures, or a pack of the moves library's own truth (source
+ * moves); any other motion played on the avatar (a pack of one of his scenes, say) isn't rendered. */
+const motionRendered = (m) => !m || (m.group === 'random' && typeof m.kind === 'string' && m.kind.includes('makeRandomChoreo')) || (m.group === 'moves' && m.source === 'moves');
 
 /** A noise model's recorded origin is a rendered scene (the scene maker's `from`: { scene, source: 'render' }), never one of his. */
 const noiseRendered = (from) => !!from && from.source === 'render' && typeof from.scene === 'string' && !HIS.includes(from.scene) && !HIS.includes(from.scene.replace(/^scene-/, ''));
@@ -554,7 +558,7 @@ function sceneSource(spec) {
     const exposure = new Map(Object.entries(T.frames || {}).map(([k, rows]) => [+k, new Map(rows.map(([n, e]) => [n, e]))]));
     return { id: `${name}:${run}`, dir, name, kind, role: spec.role, run, paper: T.source === 'paper', truthJson: T, exposure: (k) => exposure.get(k) || null,
         motionIds: motionIds(T), prints: [...motionPrints(T.track)],
-        truthFields: { kind: T.kind, source: T.source, motion: T.motion ? { kind: T.motion.kind, scene: T.motion.scene } : null, noiseFrom: T.noise && T.noise.from ? { source: T.noise.from.source || null, scene: T.noise.from.scene || null } : null } };
+        truthFields: { kind: T.kind, source: T.source, motion: T.motion ? { kind: T.motion.kind, scene: T.motion.scene, group: T.motion.group, source: T.motion.source } : null, noiseFrom: T.noise && T.noise.from ? { source: T.noise.from.source || null, scene: T.noise.from.scene || null } : null } };
 }
 
 /** Is `dir` inside a git checkout? (Sets are data: they never go near a repo.) */
@@ -575,6 +579,8 @@ function buildSet(spec) {
     const gate = trainable(sources.filter((s) => s.role === 'train'), spec.clear || null);
     if (!gate.ok) throw new Error(`refused: training on ${gate.refused.map((r) => `${r.id} (${r.kind})`).join(', ')}: rendered sources only (the stop, HANDOFF CAP-8)`);
     if (sources.some((s) => s.role === 'train') && !(spec.noiseOrigin && spec.noiseOrigin.kind === 'rendered')) throw new Error('refused: the noise model for training rows must be fitted on a rendered scene');
+    // (CAP-9b1 review: a noise model fitted on a scene this set holds out or scores would carry that scene's reader errors into training.)
+    if (sources.some((s) => s.role === 'train') && sources.some((s) => s.role !== 'train' && s.name === spec.noiseOrigin.scene)) throw new Error(`refused: the noise model was fitted on ${spec.noiseOrigin.scene}, which this set holds out or scores`);
     const opts = { noise: spec.noise, seed: spec.seed || 1, copies: spec.copies || 0, chunkS: spec.chunkS || 10, heldYaw: spec.heldYaw, wzNoise: spec.wzNoise };
     const streams = [];
     for (const src of sources) for (const st of streamsOf(src, { ...opts, cams: (spec.sources.find((x) => fs.realpathSync.native(x.dir) === src.dir && x.role === src.role) || {}).cams })) streams.push(st);
