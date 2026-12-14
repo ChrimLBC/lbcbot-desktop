@@ -38,9 +38,10 @@ dispatch() {
 if [ "$PUBLISH_ONLY" = 1 ]; then dispatch; exit 0; fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/lbcbot-mac-release.XXXXXX")"
+WORK="$(cd "$WORK" && pwd -P)" # /var is /private/var: hdiutil and mount name the real path
 MNT="$WORK/mnt"
 cleanup() {
-  if mount | grep -q " on $MNT "; then hdiutil detach -quiet "$MNT" || hdiutil detach -force -quiet "$MNT" || true; fi
+  if [ -d "$MNT" ]; then hdiutil detach -quiet "$MNT" 2> /dev/null || hdiutil detach -force -quiet "$MNT" 2> /dev/null || true; fi
   git -C "$REPO" worktree remove --force "$WORK/src" 2> /dev/null || true
   rm -rf "$WORK"
 }

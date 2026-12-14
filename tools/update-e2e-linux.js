@@ -28,9 +28,13 @@ const A_SRC = path.resolve(arg('a', ''));
 const FEED = path.resolve(arg('feed', ''));
 const PORT = Number(arg('port', '8765'));
 const OUT = path.resolve(arg('out', path.join(os.tmpdir(), 'update-e2e')));
-const APPS = fs.mkdtempSync(path.join(os.homedir(), 'Applications-e2e-'));
+// A home of its own: the app's settings and updater cache go there, never a real user's (~/.config/LBCBot, ~/.cache).
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'lbcbot-e2e-home-'));
+const APP_ENV = { ...process.env, HOME, XDG_CONFIG_HOME: path.join(HOME, '.config'), XDG_CACHE_HOME: path.join(HOME, '.cache') };
+const APPS = path.join(HOME, 'Applications');
+fs.mkdirSync(APPS);
 const TARGET = path.join(APPS, 'LBCBot.AppImage');
-const USER_DATA = path.join(os.homedir(), '.config', 'LBCBot');
+const USER_DATA = path.join(HOME, '.config', 'LBCBot');
 const MARK = path.join(USER_DATA, 'update-pending.json');
 const TEMP_PREFIX = '.LBCBot.AppImage.update-';
 
@@ -66,7 +70,11 @@ function appProcs() {
     }
     return out;
 }
-const rendererUp = () => appProcs().some((p) => p.argv.includes('--type=renderer'));
+const mountOf = (p) => (/\/\.mount_LBCBot[^/]*/.exec(p.argv[0]) || [''])[0];
+/** A renderer is up (from a given mount, or any but one): the app's window, or the Updating window before it. */
+const rendererUp = ({ mount, notMount } = {}) => appProcs().some((p) => p.argv.includes('--type=renderer')
+    && (!mount || mountOf(p) === mount) && (!notMount || mountOf(p) !== notMount));
+const markState = (state) => { const m = readMark(); return m && m.state === state ? m : null; };
 const mainProc = () => appProcs()
     .filter((p) => !p.argv.some((a) => a.startsWith('--type=')) && !/crashpad/.test(path.basename(p.argv[0])))
     .sort((a, b) => a.pid - b.pid)[0];
@@ -75,7 +83,7 @@ let logN = 0;
 function launch() {
     logN += 1;
     const log = fs.openSync(path.join(OUT, `app-${logN}.log`), 'a');
-    const child = spawn(TARGET, [], { detached: true, stdio: ['ignore', log, log], env: { ...process.env } });
+    const child = spawn(TARGET, [], { detached: true, stdio: ['ignore', log, log], env: APP_ENV });
     child.unref();
     return { started: Date.now(), log: `app-${logN}.log` };
 }
@@ -120,8 +128,6 @@ async function main() {
     fs.chmodSync(TARGET, 0o755);
     const shaA = sha(TARGET);
     check('A and B differ', shaA !== shaB);
-    fs.rmSync(USER_DATA, { recursive: true, force: true });
-    fs.rmSync(path.join(os.homedir(), '.cache', 'lbcbot-desktop-updater'), { recursive: true, force: true });
     const feed = feedServer();
     await feed.start();
 
@@ -136,12 +142,15 @@ async function main() {
         sha(TARGET) === shaA && !reopened && (readMark() || {}).state === 'ready', { reopened: !!reopened, mark: readMark() });
     if (reopened) await closeAll('SIGKILL');
 
-    // 2. The feed down: A opens at once.
+    // 2. The feed down: A opens at once. The launch tries the ready mark first (the Updating window is a renderer too), so "opened"
+    // is the mark spent (written as the launch gives up and goes on to the app's window), then a renderer still up after it.
     await feed.stop();
     const t2 = launch();
-    const up2 = await waitFor(rendererUp, 90000);
+    const spent2 = await waitFor(() => markState('spent'), 90000);
     const secs2 = (Date.now() - t2.started) / 1000;
-    check('2. with the feed down A opens at once (under 15 s; LAUNCH_WAIT_MS is 20 s) and is still A', !!up2 && secs2 < 15 && sha(TARGET) === shaA, { seconds: secs2, mark: readMark() });
+    const up2 = spent2 && await waitFor(() => rendererUp(), 30000);
+    check('2. with the feed down A gives up on the update and opens at once (under 15 s; LAUNCH_WAIT_MS is 20 s), still A',
+        !!up2 && secs2 < 15 && sha(TARGET) === shaA, { seconds: secs2, mark: readMark() });
     await closeAll('SIGTERM');
 
     // 3. Killed part-way: A stays, and opens.
@@ -159,20 +168,25 @@ async function main() {
     check('3. the install was killed the moment its copy appeared', !!killedAt, killedAt);
     await waitFor(() => appProcs().length === 0, 30000);
     const left = fs.readdirSync(APPS).filter((n) => n.startsWith(TEMP_PREFIX));
-    check('3. a kill part-way leaves A: the file is still A', sha(TARGET) === shaA, { leftBehind: left });
+    check('3. killed during the copy (its hidden copy is left beside A), the file is still A', left.length > 0 && sha(TARGET) === shaA, { leftBehind: left });
     const t3 = launch();
-    const up3 = await waitFor(rendererUp, 90000);
-    check('3. and the next launch opens that A, without trying again', !!up3 && sha(TARGET) === shaA,
+    const spent3 = await waitFor(() => markState('spent'), 90000);
+    const up3 = spent3 && await waitFor(() => rendererUp(), 30000);
+    check('3. and the next launch opens that A, without trying again (the mark spent)', !!up3 && sha(TARGET) === shaA,
         { seconds: (Date.now() - t3.started) / 1000, mark: readMark() });
     await closeAll('SIGTERM');
 
     // 4. The next launch of A installs B.
     writeMark({ version: B, state: 'ready' });
     launch();
+    const aMain = await waitFor(() => mainProc(), 60000);
+    const aMount = aMain ? mountOf(aMain) : '';
     const swapped = await waitFor(() => { try { return sha(TARGET) === shaB; } catch (_) { return false; } }, 120000, 250);
     check(`4. the next launch of A installs ${B}: the file is B`, !!swapped);
     check('4. the half copy the kill left is gone, and nothing new is left', fs.readdirSync(APPS).filter((n) => n.startsWith(TEMP_PREFIX)).length === 0, fs.readdirSync(APPS));
-    check(`4. ${B} opens by itself`, !!(await waitFor(() => rendererUp() && sha(TARGET) === shaB, 90000)));
+    const aGone = await waitFor(() => !aMain || !fs.existsSync(`/proc/${aMain.pid}`), 60000);
+    const bUp = await waitFor(() => rendererUp({ notMount: aMount }), 90000);
+    check(`4. A quits and ${B} opens by itself, from the new file`, !!(aMain && aGone && bUp && sha(TARGET) === shaB), { aMount, aPid: aMain && aMain.pid });
     const forgot = await waitFor(() => { const m = readMark(); return !m || m.version !== B || m.state !== 'ready'; }, 30000, 250);
     check(`4. ${B} forgets the mark`, !!forgot, readMark());
     await closeAll('SIGTERM');
@@ -180,7 +194,7 @@ async function main() {
 
     await feed.stop();
     fs.writeFileSync(path.join(OUT, 'results.json'), JSON.stringify({ A: shaA.slice(0, 16), B: shaB.slice(0, 16), version: B, results }, null, 2));
-    fs.rmSync(APPS, { recursive: true, force: true });
+    fs.rmSync(HOME, { recursive: true, force: true });
     console.log(failed ? `FAILED: ${failed}` : `ALL PASS (${results.length} checks)`);
     process.exit(failed ? 1 : 0);
 }
