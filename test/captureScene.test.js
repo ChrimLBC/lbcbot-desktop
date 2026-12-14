@@ -185,6 +185,22 @@ test('the parts start at keyframes and warm up from a keyframe at least WARM_S b
     assert.equal(parts.reduce((a, p) => a + p.to - p.from, 0), 300);
 });
 
+test('--at: a window from the last keyframe at or before that session time, so it decodes from its first frame', () => {
+    const rows = Array.from({ length: 300 }, (_, i) => ({ n: i * 2, ts: i * 33333, inHand: 5000 + i * 33.3, key: i % 30 === 0, size: 10, dropped: 0 }));
+    assert.equal(L.rowsFrom(rows, 0)[0].n, 0);
+    const at = L.rowsFrom(rows, 4.5); // (4.5 s in: frame 135; keys every 30 frames, so 120)
+    assert.equal(at[0].n, 240);
+    assert.ok(at[0].key && at.length === 180 && at[at.length - 1] === rows[299]);
+    assert.equal(L.rowsFrom(rows, 3.996)[0].n, 240, 'a keyframe exactly at the time is the start');
+    assert.equal(L.rowsFrom(rows, 3.99)[0].n, 180);
+    assert.equal(L.rowsFrom(rows.slice(5), 0.1), null, 'no keyframe at or before it');
+    assert.equal(L.rowsFrom(rows, -1), null);
+    assert.equal(L.rowsFrom(rows, 9.95)[0].n, 540, 'the last frame\'s time is still in');
+    assert.equal(L.rowsFrom(rows, 9.96), null, 'past the camera\'s last frame');
+    assert.equal(L.rowsFrom(rows, Number('x')), null);
+    assert.equal(L.rowsFrom([], 0), null);
+});
+
 test('the bitrate check compares the joints both see and picks the lowest rate under the line on every source', () => {
     const rec = (dx) => {
         const p = new Float32Array(33 * 5 + 33 * 3);

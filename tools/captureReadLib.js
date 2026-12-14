@@ -108,6 +108,20 @@ function splitRows(rows, n, warmS = WARM_S) {
     });
 }
 
+/**
+ * The bitrate check's --at: a camera's rows (written frames, in order) from the last keyframe at or before `atS` seconds of session time
+ * after its first one (the index's in-hand ms), so a window can start anywhere in a long session and still decode from its first frame.
+ * null: no keyframe at or before that time, a time past the camera's last frame, or `atS` isn't a number 0 or more.
+ */
+function rowsFrom(rows, atS) {
+    if (!rows.length || !(atS >= 0)) return null;
+    const t = rows[0].inHand + atS * 1000;
+    if (t > rows[rows.length - 1].inHand) return null;
+    let at = -1;
+    for (let i = 0; i < rows.length && rows[i].inHand <= t; i += 1) if (rows[i].key) at = i;
+    return at < 0 ? null : rows.slice(at);
+}
+
 /* ---- Joints compared (the bitrate check, risk 5) ------------------------------------------------------------------------------------ */
 
 /** The pose points compared: the head, the arms and the hips (25-32, the legs, are off the picture at a desk). */
@@ -195,5 +209,5 @@ function pickBitrate(results, line = BITRATE_LINE) {
 
 module.exports = {
     READER_V, READ_KIND, MODEL_FILES, POSE_COMPARED, VIS_MIN, BITRATE_LINE, WARM_S,
-    readerId, splitRows, modelsShaOf, sessionTimes, makeReadDir, readHeader, jointsOf, jointsOfResults, jointDistances, quantile, pickBitrate,
+    readerId, splitRows, rowsFrom, modelsShaOf, sessionTimes, makeReadDir, readHeader, jointsOf, jointsOfResults, jointDistances, quantile, pickBitrate,
 };

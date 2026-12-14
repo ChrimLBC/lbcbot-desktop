@@ -18,13 +18,14 @@
  *     --pose-model <file>: read Pose with this .task file (an absolute path outside the repo, e.g. pose_landmarker_heavy.task) in place of
  *     the shipped lite one: offline truth only, never shipped. The models' sha then hashes that file (so the reader id differs), `reads` names
  *     it (lite / full / heavy, by the file's name), and read.json and each camera file's header record its name and sha256. Absent: unchanged.
- *   node tools/capture-read.js --bitrate <out.json> (--src <session dir>:<k> | --y4m <file>) [--rates 5,10,20] [--seconds 20] [--delegate CPU|GPU] [--video] [--bitrate-mode constant] [--latency quality] [--touch] [--dot <dots.json>]
+ *   node tools/capture-read.js --bitrate <out.json> (--src <session dir>:<k> | --y4m <file>) [--rates 5,10,20] [--seconds 20] [--at <s>] [--delegate CPU|GPU] [--video] [--bitrate-mode constant] [--latency quality] [--touch] [--dot <dots.json>]
  *       [--gate] [--hold <at s>:<s>[:<noise>]] [--codec h264|hevc]
  *     the bitrate check (risk 5): the same frames read before encoding and after encoding at each rate (Mbps) with the capture window's
  *     encoder settings, the joints' distances (px) as p50 / p99 a rate. Each frame is read on its own (the tracker's pose and hand models in
  *     IMAGE mode), so the distances are the picture's; --video reads as the reader does, where any change to a frame also moves where the
  *     tracker looks next. --touch also reads every other frame with -1, 0 or +1 of 255 added at random to each channel, against the
  *     same frame through the same canvas untouched: the models' own floor, a change no one can see, to set the compression's against.
+ *     --at 3600: a recorded camera's window starts at its last keyframe at or before 3600 s of session time after its first frame (CAP-S2).
  *     --gate: stream mode (CAP-S): the capture window's motion gate (src/renderer/vtuberCaptureGate.js) runs on the frames as it does live,
  *     and only the frames it keeps are encoded, read and compared (while still, one a second, a keyframe ten times less often); each rate
  *     also scores the frames kept while still apart, and splits its Mbps into moving and still. --hold 8:60: the source paused 8 s in
@@ -312,6 +313,12 @@ async function bitrateCheck() {
         const c = session.cameras.find((x) => x.k === Number(k));
         src = { kind: 'h264', dir: path.resolve(d), video: c.video, index: c.index, codec: c.codec, fps: c.got && c.got.frameRate };
         src.rows = parseIndex(fs.readFileSync(path.join(d, c.index), 'utf8')).filter((r) => !r.dropped && r.size > 0);
+        if (flag('at')) {
+            const from = L.rowsFrom(src.rows, Number(opt('at')));
+            if (!from) return fail('--at <s>: a number of seconds 0 or more, within the camera\'s frames, with a keyframe at or before it');
+            src.at = { s: Number(opt('at')), n: from[0].n, skippedS: Math.round((from[0].inHand - src.rows[0].inHand) / 10) / 100 };
+            src.rows = from;
+        }
     } else if (opt('y4m')) {
         const file = path.resolve(opt('y4m'));
         const fd = fs.openSync(file, 'r'), buf = Buffer.alloc(200);
@@ -322,6 +329,9 @@ async function bitrateCheck() {
         src = { kind: 'y4m', file, fps: F[0] / (F[1] || 1) };
     }
     else return fail('--src or --y4m');
+    if (flag('at') && src.kind !== 'h264') return fail('--at needs --src');
+    // (--hold's time is the source's own frame time, which --at moves: the two aren't taken together.)
+    if (flag('at') && opt('hold')) return fail('--at and --hold: one or the other');
     const build = trackerBuild(DELEGATE);
     const meter = cpuMeter();
     // (--dot: a made reel's known dot (tools/capture-calib.js dotreel), the wand's finder in place of the trackers.)
@@ -338,7 +348,7 @@ async function bitrateCheck() {
         latency: opt('latency') || null, dot: opt('dot') ? path.resolve(opt('dot')) : null, gate: flag('gate'), hold, codec,
     }, (m) => log(`  ${m.frames} frames`));
     const cores = meter.stop();
-    const doc = { kind: 'lbcbot-capture-bitrate', reader: build, src: { kind: src.kind, name: path.basename(src.file || src.dir) }, seconds, cores, ...r.result };
+    const doc = { kind: 'lbcbot-capture-bitrate', reader: build, src: { kind: src.kind, name: path.basename(src.file || src.dir), at: src.at || null }, seconds, cores, ...r.result };
     doc.encoder = { bitrateMode: opt('bitrate-mode') || 'variable', latency: opt('latency') || 'quality', codec, mode: flag('gate') ? 'stream' : 'moves', hold };
     doc.pick = opt('dot') ? null : L.pickBitrate(doc.results);
     fs.writeFileSync(outFile, JSON.stringify(doc, null, 1));
