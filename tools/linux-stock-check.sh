@@ -12,6 +12,8 @@ mkdir -p "$2" && out="$(cd "$2" && pwd)"
 fail() { echo "FAIL $*"; exit 1; }
 restricted="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
 echo "== $(lsb_release -ds), kernel $(uname -r), kernel.apparmor_restrict_unprivileged_userns: $restricted"
+# The runner image is what we think it is (ubuntu-24.04 restricts, 22.04 doesn't): a different image fails here, not later.
+if [ -n "${EXPECT_RESTRICTED:-}" ] && [ "$restricted" != "$EXPECT_RESTRICTED" ]; then fail "expected the restriction at $EXPECT_RESTRICTED, found $restricted"; fi
 
 export DISPLAY=:97
 Xvfb :97 -screen 0 1280x800x24 > /dev/null 2>&1 &

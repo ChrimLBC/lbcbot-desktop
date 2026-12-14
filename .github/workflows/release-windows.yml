@@ -205,7 +205,7 @@ jobs:
   linux:
     needs: windows
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     concurrency:
@@ -247,7 +247,9 @@ jobs:
       # and Debian: it installs an AppArmor profile for its own binary, so the sandbox runs where Ubuntu restricts user namespaces.
       # latest-linux.yml is written beside them and names both (url: the bare file names); the AppImage's blockmap rides inside it.
       - name: Build AppImage and .deb
-        run: npx electron-builder --linux --publish never
+        run: |
+          npx electron-builder --linux --publish never
+          node tools/linux-feed-order.js dist/latest-linux.yml
 
       - name: Check the packed app
         run: node tools/pack-verify.js dist/linux-unpacked
@@ -255,7 +257,7 @@ jobs:
       # Stock Ubuntu 24.04, as the site's Linux buttons hand it over (DP-2b): the .deb opens with its page in the sandbox; the AppImage,
       # which Ubuntu keeps from the sandbox, says why and loads no page.
       - name: Stock Ubuntu 24.04 (xvfb)
-        run: bash tools/linux-stock-check.sh dist "$RUNNER_TEMP/stock"
+        run: EXPECT_RESTRICTED=1 bash tools/linux-stock-check.sh dist "$RUNNER_TEMP/stock"
 
       - name: Keep the stock check's pictures
         if: always()
@@ -370,7 +372,7 @@ jobs:
           sudo apt-get install -y -qq xvfb fuse3 x11-utils imagemagick > /dev/null
 
       - name: Stock Ubuntu 22.04 (xvfb)
-        run: bash tools/linux-stock-check.sh dist "$RUNNER_TEMP/stock"
+        run: EXPECT_RESTRICTED=0 bash tools/linux-stock-check.sh dist "$RUNNER_TEMP/stock"
 
       - name: Keep the stock check's pictures
         if: always()
@@ -384,7 +386,7 @@ jobs:
   # then tools/update-e2e-linux.js under xvfb. UPD-1's pattern, as the Windows pair was run.
   update_e2e:
     if: github.event_name == 'workflow_dispatch' && inputs.update_e2e
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -400,7 +402,7 @@ jobs:
       - name: A screen nobody sees, and FUSE
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb fuse3 > /dev/null
+          sudo apt-get install -y -qq xvfb fuse3 x11-utils > /dev/null
 
       - name: Build A (1.0.1) and B (1.0.2) against a local feed
         run: |
@@ -416,6 +418,7 @@ jobs:
           rm -rf dist
           npm version 1.0.2 --no-git-tag-version --allow-same-version
           npx electron-builder --linux --publish never
+          node tools/linux-feed-order.js dist/latest-linux.yml
           cp dist/LBCBot.AppImage dist/LBCBot.deb dist/latest-linux.yml "$e2e/feed/linux/"
 
       # The .deb on the stock runner (user namespaces restricted, as Ubuntu 24.04 ships): A installed, B in the feed. It opens sandboxed and
@@ -432,13 +435,15 @@ jobs:
           ok=0
           for i in $(seq 1 60); do sleep 1; if grep -q 'Update 1.0.2 is out' "$e2e/deb-app.log"; then ok=1; break; fi; done
           r="$(pgrep -f -- '/opt/LBCBot/lbcbot-desktop.*--type=renderer' | head -1 || true)"
+          sec="$( [ -n "$r" ] && awk '/^Seccomp:/{print $2}' "/proc/$r/status" 2>/dev/null || true)"
           pkill -f /opt/LBCBot/lbcbot-desktop || true
           kill $srv || true
           cat "$e2e/deb-app.log"
           [ "$ok" = 1 ] || { echo "A (1.0.1) never said 1.0.2 is out"; exit 1; }
           [ -n "$r" ] || { echo "A opened no page"; exit 1; }
+          [ "$sec" = 2 ] || { echo "A's page runs without its seccomp sandbox (Seccomp: $sec)"; exit 1; }
           sudo apt-get remove -y -qq lbcbot-desktop > /dev/null
-          echo "PASS the .deb (1.0.1) opened and said 1.0.2 is out"
+          echo "PASS the .deb (1.0.1) opened sandboxed (seccomp $sec) and said 1.0.2 is out"
 
       # The AppImage's own swap (UPD-1, DP-1) as other Linux runs it: user namespaces open, so A and B start with their sandbox.
       - name: Open user namespaces, as other Linux has them

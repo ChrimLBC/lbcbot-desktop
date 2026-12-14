@@ -58,7 +58,13 @@ function showSandboxNotice(why, { app, dialog, shell }) {
         });
         if (response === 0) await shell.openExternal(DEB_URL).catch(() => {});
         app.exit(0);
-    }, () => app.exit(1));
+    }, () => app.exit(1)).catch(() => app.exit(1));
 }
 
-module.exports = { sandboxOff, showSandboxNotice, userNamespacesRestricted, DEB_URL, RESTRICT_FILE };
+/** Switches (and Electron's variable) that turn the sandbox off or weaken it; any one counts as starting without it. */
+const SANDBOX_OFF_SWITCHES = ['no-sandbox', 'disable-seccomp-filter-sandbox', 'disable-namespace-sandbox', 'no-zygote-sandbox'];
+function startedWithoutSandbox({ hasSwitch, argv, env }) {
+    return SANDBOX_OFF_SWITCHES.some((s) => hasSwitch(s) || argv.includes(`--${s}`)) || !!env.ELECTRON_DISABLE_SANDBOX;
+}
+
+module.exports = { sandboxOff, showSandboxNotice, userNamespacesRestricted, startedWithoutSandbox, SANDBOX_OFF_SWITCHES, DEB_URL, RESTRICT_FILE };

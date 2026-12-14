@@ -47,14 +47,22 @@ test('each system its feed: win/, linux/, and the Mac reads mac/latest-mac.yml',
 test('each system does what can work there: Windows and an AppImage install, the Mac only notifies, the rest is off', () => {
     const appImage = __filename; // (any file in a folder this user can write)
     assert.deepEqual(updateMode({ platform: 'win32', packaged: true, testMacFeed: '' }), { mode: 'install' });
-    assert.deepEqual(updateMode({ platform: 'linux', packaged: true, env: { APPIMAGE: appImage }, testMacFeed: '' }), { mode: 'install', target: appImage });
+    const mount = { APPIMAGE: appImage, APPDIR: '/tmp/.mount_LBCBotab12' };
+    assert.deepEqual(updateMode({ platform: 'linux', packaged: true, env: mount, testMacFeed: '', execPath: '/tmp/.mount_LBCBotab12/lbcbot-desktop' }),
+        { mode: 'install', target: appImage });
+    // An APPIMAGE inherited by something not running from that mount (or with no mount at all) installs nothing.
+    assert.equal(updateMode({ platform: 'linux', packaged: true, env: { APPIMAGE: appImage }, testMacFeed: '', execPath: '/home/u/x/lbcbot-desktop' }).mode, 'off');
+    assert.equal(updateMode({ platform: 'linux', packaged: true, env: mount, testMacFeed: '', execPath: '/tmp/.mount_LBCBotab12x/lbcbot-desktop' }).mode, 'off');
     assert.equal(updateMode({ platform: 'linux', packaged: true, env: {}, testMacFeed: '', execPath: '/home/u/lbcbot/lbcbot-desktop' }).mode, 'off');
     // The .deb (DP-2b): notify-only, its own feed and file; an AppImage's mount is never taken for it.
     assert.deepEqual(updateMode({ platform: 'linux', packaged: true, env: {}, testMacFeed: '', execPath: '/opt/LBCBot/lbcbot-desktop' }),
         { mode: 'notify', feed: LINUX_FEED_URL, kind: 'deb', download: DEB_DOWNLOAD_URL });
     assert.equal(LINUX_FEED_URL, 'https://download.lbcbot.com/linux/latest-linux.yml');
     assert.equal(DEB_DOWNLOAD_URL, 'https://download.lbcbot.com/linux/LBCBot.deb');
-    assert.equal(updateMode({ platform: 'linux', packaged: true, env: { APPIMAGE: '/opt/LBCBot/x' }, testMacFeed: '', execPath: '/opt/LBCBot/lbcbot-desktop' }).mode, 'off');
+    // The .deb with an inherited APPIMAGE (and even APPDIR) still only notifies: it never swaps a file.
+    for (const env of [{ APPIMAGE: appImage }, { APPIMAGE: appImage, APPDIR: '/opt/LBCBot' }]) {
+        assert.equal(updateMode({ platform: 'linux', packaged: true, env, testMacFeed: '', execPath: '/opt/LBCBot/lbcbot-desktop' }).kind, 'deb');
+    }
     assert.deepEqual(updateMode({ platform: 'darwin', packaged: true, testMacFeed: '' }), { mode: 'notify', feed: MAC_FEED_URL });
     assert.equal(updateMode({ platform: 'freebsd', packaged: true, testMacFeed: '' }).mode, 'off');
     assert.deepEqual(updateMode({ platform: 'win32', packaged: false, testMacFeed: '' }), { mode: 'off', why: 'source' });

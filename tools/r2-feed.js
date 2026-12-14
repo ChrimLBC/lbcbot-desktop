@@ -233,6 +233,14 @@ async function publish({ prefix, dir }) {
     const yaml = require('js-yaml');
     const feedFile = feedName(prefix);
     const builtYml = fs.readFileSync(path.join(dir, feedFile), 'utf8');
+    // Linux's feed names the AppImage and the .deb; the AppImages out there check files[0], so it must be the AppImage
+    // (tools/linux-feed-order.js puts it there after the build).
+    if (feedFile === FEEDS.linux) {
+        const raw = yaml.load(builtYml) || {};
+        if (raw.path !== 'LBCBot.AppImage' || !raw.files || String(raw.files[0].url) !== 'LBCBot.AppImage') {
+            throw new Error(`${feedFile} must name LBCBot.AppImage first (path ${raw.path}): run tools/linux-feed-order.js on it`);
+        }
+    }
     const feed = r2LatestYml(builtYml, yaml);
     const { version } = feed;
     // Each file the feed names, with its blockmap: Windows's differential download needs it beside the installer; an AppImage

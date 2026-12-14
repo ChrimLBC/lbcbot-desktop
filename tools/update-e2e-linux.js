@@ -21,7 +21,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const arg = (name, def) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : def; };
 const A_SRC = path.resolve(arg('a', ''));
@@ -87,6 +87,10 @@ const mountOf = (p) => (/\/\.mount_LBCBot[^/\s]*/.exec(p.argv.join(' ')) || ['']
 const rendererUp = ({ mount, notMount } = {}) => appProcs().some((p) => p.argv.includes('--type=renderer')
     && (!mount || mountOf(p) === mount) && (!notMount || mountOf(p) !== notMount));
 const rendererPids = () => appProcs().filter((p) => p.argv.includes('--type=renderer')).map((p) => p.pid);
+/** The app's own window is on the screen: titled "LBCBot" (the Updating window is "Updating LBCBot"). Needs xwininfo (x11-utils). */
+const appWindowUp = () => {
+    try { return /"LBCBot"/.test(execFileSync('xwininfo', ['-root', '-tree'], { encoding: 'utf8' })); } catch (_) { return false; }
+};
 const markState = (state) => { const m = readMark(); return m && m.state === state ? m : null; };
 const mainProc = () => appProcs()
     .filter((p) => !p.argv.some((a) => a.startsWith('--type=')) && !/crashpad/.test(path.basename(p.argv[0])))
@@ -161,9 +165,9 @@ async function main() {
     const t2 = launch();
     const spent2 = await waitFor(() => markState('spent'), 90000);
     const secs2 = (Date.now() - t2.started) / 1000;
-    // The Updating window stays up until the app's window loads, so the app's window is a renderer that wasn't there at `spent`.
-    const before2 = new Set(rendererPids());
-    const up2 = spent2 && await waitFor(() => rendererPids().some((pid) => !before2.has(pid)), 30000);
+    // The app's window by its title, with a renderer up: the Updating window is titled apart, so this can't be it. (A new renderer
+    // pid after `spent` raced: the app's window can get its renderer before the poll sees the mark.)
+    const up2 = spent2 && await waitFor(() => appWindowUp() && rendererUp(), 30000);
     check('2. with the feed down A gives up on the update and opens at once (under 15 s; LAUNCH_WAIT_MS is 20 s), still A',
         !!up2 && secs2 < 15 && sha(TARGET) === shaA, { seconds: secs2, mark: readMark() });
     await closeAll('SIGTERM');

@@ -136,9 +136,15 @@ async function readPendingCache(pendingDir) {
     }
 }
 
-/** The installer's sha512 and size as the feed names them. */
-function feedFile(info) {
-    const f = (info && Array.isArray(info.files) && info.files[0]) || {};
+/**
+ * The installer's sha512 and size as the feed names them. Linux's feed names the AppImage and the .deb (DP-2b), so the file is
+ * picked by its kind, never by its place in the list.
+ */
+const INSTALLER_EXT = { linux: '.AppImage', win32: '.exe' };
+function feedFile(info, platform = process.platform) {
+    const files = (info && Array.isArray(info.files)) ? info.files : [];
+    const ext = INSTALLER_EXT[platform];
+    const f = (ext && files.find((x) => x && String(x.url || '').endsWith(ext))) || files[0] || {};
     return { sha512: f.sha512 || (info && info.sha512) || null, size: typeof f.size === 'number' ? f.size : null };
 }
 

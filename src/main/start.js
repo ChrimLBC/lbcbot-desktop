@@ -5,12 +5,12 @@
  * start only explains why and links the .deb (sandboxNotice.js); index.js isn't loaded, so nothing it does runs unsandboxed.
  */
 const { app, dialog, shell } = require('electron');
-const { sandboxOff, showSandboxNotice, userNamespacesRestricted } = require('./sandboxNotice');
+const { sandboxOff, showSandboxNotice, userNamespacesRestricted, startedWithoutSandbox } = require('./sandboxNotice');
 
 const off = sandboxOff({
     platform: process.platform,
     packaged: app.isPackaged,
-    noSandbox: app.commandLine.hasSwitch('no-sandbox') || process.argv.includes('--no-sandbox'),
+    noSandbox: startedWithoutSandbox({ hasSwitch: (s) => app.commandLine.hasSwitch(s), argv: process.argv, env: process.env }),
     appImage: !!process.env.APPIMAGE,
     restricted: process.platform === 'linux' && userNamespacesRestricted(),
 });

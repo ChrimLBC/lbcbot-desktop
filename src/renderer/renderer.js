@@ -147,7 +147,7 @@ function applyUpdateStatus(status) {
             break;
         case 'available':
             line.textContent = status.kind === 'deb'
-                ? `Version ${status.version} is out. Download it, then open it and choose Install.`
+                ? `Version ${status.version} is out. Download it, quit LBCBot, then open it and choose Install.`
                 : `Version ${status.version} is out. Download it, then replace LBCBot in Applications.`;
             break;
         case 'unsupported':

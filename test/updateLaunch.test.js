@@ -312,3 +312,23 @@ test('autoInstallOnAppQuit is off and the feed is the fixed R2 one, at launch an
         Object.defineProperty(process, 'platform', platform);
     }
 });
+
+test("the installer is picked from the feed by its kind, not its place: Linux's feed names the .deb too (DP-2b)", () => {
+    const { feedFile } = require('../src/main/updateLaunch');
+    const deb = { url: 'LBCBot.deb', sha512: 'D', size: 1 };
+    const appImage = { url: 'LBCBot.AppImage', sha512: 'A', size: 2 };
+    assert.deepEqual(feedFile({ files: [deb, appImage], sha512: 'D' }, 'linux'), { sha512: 'A', size: 2 });
+    assert.deepEqual(feedFile({ files: [appImage, deb], sha512: 'A' }, 'linux'), { sha512: 'A', size: 2 });
+    const exe = { url: 'LBCBot-Setup.exe', sha512: 'E', size: 3 };
+    assert.deepEqual(feedFile({ files: [exe], sha512: 'E' }, 'win32'), { sha512: 'E', size: 3 });
+    assert.deepEqual(feedFile({ files: [], sha512: 'S' }, 'linux'), { sha512: 'S', size: null });
+});
+
+test("the built Linux feed is reordered so the AppImage is first and path names it (older AppImages read files[0])", () => {
+    const { appImageFirst } = require('../tools/linux-feed-order');
+    const deb = { url: 'LBCBot.deb', sha512: 'D', size: 1 };
+    const appImage = { url: 'LBCBot.AppImage', sha512: 'A', size: 2 };
+    const out = appImageFirst({ version: '1.3.28', files: [deb, appImage], path: 'LBCBot.deb', sha512: 'D', releaseDate: 'x' });
+    assert.deepEqual(out, { version: '1.3.28', files: [appImage, deb], path: 'LBCBot.AppImage', sha512: 'A', releaseDate: 'x' });
+    assert.throws(() => appImageFirst({ files: [deb] }), /no LBCBot.AppImage/);
+});

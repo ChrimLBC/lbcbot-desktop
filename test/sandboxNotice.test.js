@@ -31,3 +31,14 @@ test('the restriction reads as on only when the kernel says 1', () => {
     assert.equal(userNamespacesRestricted(() => '0\n'), false);
     assert.equal(userNamespacesRestricted(() => { throw new Error('ENOENT'); }), false);
 });
+
+test('every switch that turns the sandbox off or weakens it counts, and so does ELECTRON_DISABLE_SANDBOX', () => {
+    const { startedWithoutSandbox, SANDBOX_OFF_SWITCHES } = require('../src/main/sandboxNotice');
+    const none = { hasSwitch: () => false, argv: ['/opt/LBCBot/lbcbot-desktop'], env: {} };
+    assert.equal(startedWithoutSandbox(none), false);
+    for (const s of SANDBOX_OFF_SWITCHES) {
+        assert.equal(startedWithoutSandbox({ ...none, hasSwitch: (x) => x === s }), true, s);
+        assert.equal(startedWithoutSandbox({ ...none, argv: [...none.argv, `--${s}`] }), true, s);
+    }
+    assert.equal(startedWithoutSandbox({ ...none, env: { ELECTRON_DISABLE_SANDBOX: '1' } }), true);
+});

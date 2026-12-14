@@ -84,10 +84,13 @@ function updateMode({ platform = process.platform, packaged = app.isPackaged, en
     if (platform === 'win32') return { mode: 'install' };
     if (platform === 'darwin') return { mode: 'notify', feed: MAC_FEED_URL };
     if (platform === 'linux') {
+        // The .deb's own binary only notifies, whatever its environment says: an APPIMAGE inherited from a parent (a terminal
+        // opened from an AppImage) must never make it replace some other file.
+        if (String(execPath).startsWith(DEB_DIR)) return { mode: 'notify', feed: LINUX_FEED_URL, kind: 'deb', download: DEB_DOWNLOAD_URL };
+        // An AppImage swaps itself only while this process runs from that AppImage's mount (APPDIR, set by its runtime).
         const t = appImageTarget(env.APPIMAGE);
-        if (t.target) return { mode: 'install', target: t.target };
-        if (!env.APPIMAGE && String(execPath).startsWith(DEB_DIR)) return { mode: 'notify', feed: LINUX_FEED_URL, kind: 'deb', download: DEB_DOWNLOAD_URL };
-        return { mode: 'off', why: t.why };
+        if (t.target && env.APPDIR && String(execPath).startsWith(`${env.APPDIR}/`)) return { mode: 'install', target: t.target };
+        return { mode: 'off', why: t.target ? 'not running from its AppImage' : t.why };
     }
     return { mode: 'off', why: `no updates on ${platform}` };
 }
