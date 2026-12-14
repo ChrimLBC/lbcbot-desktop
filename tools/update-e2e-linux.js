@@ -74,6 +74,7 @@ const mountOf = (p) => (/\/\.mount_LBCBot[^/]*/.exec(p.argv[0]) || [''])[0];
 /** A renderer is up (from a given mount, or any but one): the app's window, or the Updating window before it. */
 const rendererUp = ({ mount, notMount } = {}) => appProcs().some((p) => p.argv.includes('--type=renderer')
     && (!mount || mountOf(p) === mount) && (!notMount || mountOf(p) !== notMount));
+const rendererPids = () => appProcs().filter((p) => p.argv.includes('--type=renderer')).map((p) => p.pid);
 const markState = (state) => { const m = readMark(); return m && m.state === state ? m : null; };
 const mainProc = () => appProcs()
     .filter((p) => !p.argv.some((a) => a.startsWith('--type=')) && !/crashpad/.test(path.basename(p.argv[0])))
@@ -148,7 +149,9 @@ async function main() {
     const t2 = launch();
     const spent2 = await waitFor(() => markState('spent'), 90000);
     const secs2 = (Date.now() - t2.started) / 1000;
-    const up2 = spent2 && await waitFor(() => rendererUp(), 30000);
+    // The Updating window stays up until the app's window loads, so the app's window is a renderer that wasn't there at `spent`.
+    const before2 = new Set(rendererPids());
+    const up2 = spent2 && await waitFor(() => rendererPids().some((pid) => !before2.has(pid)), 30000);
     check('2. with the feed down A gives up on the update and opens at once (under 15 s; LAUNCH_WAIT_MS is 20 s), still A',
         !!up2 && secs2 < 15 && sha(TARGET) === shaA, { seconds: secs2, mark: readMark() });
     await closeAll('SIGTERM');
