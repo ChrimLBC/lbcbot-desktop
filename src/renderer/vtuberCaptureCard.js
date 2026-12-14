@@ -209,7 +209,7 @@ async function addPhone() {
     paint();
     const r = await api.phoneAdd(last.id).catch(() => null);
     card.phone = { busy: false, done: 0, msg: '', bad: false };
-    if (r && r.ok) last.phone = { k: r.k, line: r.line };
+    if (r && r.ok) { last.phone = { k: r.k, line: r.line }; last.cameras = (Number(last.cameras) || 0) + 1; } // (CAP-7p2: the phone counts)
     else if (!(r && r.canceled)) { card.phone.msg = (r && r.why) || "Couldn't add that video."; card.phone.bad = true; }
     paint();
 }
@@ -217,8 +217,9 @@ async function addPhone() {
 async function removePhone() {
     const last = card.last;
     if (!last || !last.phone || card.phone.busy || busy()) return;
+    card.phone = { ...card.phone, busy: true }; // (CAP-7p2: a second press meanwhile does nothing)
     const r = await api.phoneRemove(last.id, last.phone.k).catch(() => null);
-    if (r && r.ok) { last.phone = null; card.phone = { busy: false, done: 0, msg: '', bad: false }; } else card.phone = { busy: false, done: 0, msg: (r && r.why) || "Couldn't take it out.", bad: true };
+    if (r && r.ok) { last.phone = null; last.cameras = Math.max(0, (Number(last.cameras) || 0) - 1); card.phone = { busy: false, done: 0, msg: '', bad: false }; } else card.phone = { busy: false, done: 0, msg: (r && r.why) || "Couldn't take it out.", bad: true };
     paint();
 }
 

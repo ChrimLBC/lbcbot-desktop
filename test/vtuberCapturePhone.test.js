@@ -208,10 +208,10 @@ test('a failure after the copy (session.json not written) takes the camera\'s fi
     const { buf } = made(120);
     const file = write(dir0, '20261214_150001.mp4', buf);
     const s = session(root, SESSION_START + 500, SESSION_START + 2500);
-    const real = fs.promises.writeFile;
-    fs.promises.writeFile = async (f, ...rest) => { if (String(f).endsWith('session.json.tmp')) throw Object.assign(new Error('EIO'), { code: 'EIO' }); return real(f, ...rest); };
+    const real = fs.promises.open; // (session.json goes through a handle since CAP-7p2: its open fails here)
+    fs.promises.open = async (f, ...rest) => { if (String(f).endsWith('session.json.tmp')) throw Object.assign(new Error('EIO'), { code: 'EIO' }); return real(f, ...rest); };
     let r;
-    try { r = await P.addPhoneVideo({ root, id: s.id, file }); } finally { fs.promises.writeFile = real; }
+    try { r = await P.addPhoneVideo({ root, id: s.id, file }); } finally { fs.promises.open = real; }
     assert.equal(r.ok, false);
     assert.equal(r.code, 'failed');
     assert.deepEqual(fs.readdirSync(s.dir).sort(), ['session.json']);
@@ -308,4 +308,213 @@ test('own clock maps compose, and the default sync never sees a window', () => {
     for (const t of [0, 3e5, 9e5]) assert.ok(Math.abs(C.clockAt(ab, t) - C.clockAt(b, C.clockAt(a, t))) < 1e-6);
     const [r, c] = clockScene({ offsetMs: 0, ppm: 0, minutes: 1 });
     assert.deepEqual(C.pairsWith(r, c, 0, {}), C.pairsWith(r, c, 0, { from: -Infinity, to: Infinity }));
+});
+
+/* ---- CAP-7p2: the security review's files ----------------------------------------------------------------------------------------- */
+
+const CAP = require('../src/main/vtuberCapture');
+const u32 = (x) => { const b = Buffer.alloc(4); b.writeUInt32BE(x); return b; };
+const hbox = (type, ...parts) => { const body = Buffer.concat(parts); return Buffer.concat([u32(body.length + 8), Buffer.from(type, 'latin1'), body]); };
+const hfull = (type, ...parts) => hbox(type, Buffer.alloc(4), ...parts);
+/**
+ * The reviewer's hostile MP4 (its probe, amp.js): n samples of `size` bytes, each one 1-byte-length NAL (an IDR slice), no stss (every
+ * sample a keyframe), `sps` + `pps` parameter sets of `psLen` bytes; `same`: every sample in a chunk of its own at one offset (overlapping).
+ * One second a sample, no date (placed at the session's start).
+ */
+function hostile({ n, sps = 1, pps = 1, psLen = 20, size = 2, same = false, fourcc = 'avc1', junk = null }) {
+    const sets = (count, first) => Array.from({ length: count }, () => { const b = Buffer.alloc(psLen); b[0] = first; return Buffer.concat([Buffer.from([psLen >> 8, psLen & 255]), b]); });
+    const avcC = hbox('avcC', Buffer.from([1, 0x42, 0, 0x1e, 0xfc, 0xe0 | sps]), ...sets(sps, 0x67), Buffer.from([pps]), ...sets(pps, 0x68));
+    const ve = Buffer.alloc(78); ve.writeUInt16BE(1, 6); ve.writeUInt16BE(1920, 24); ve.writeUInt16BE(1080, 26);
+    const build = (off) => {
+        const stsc = hfull('stsc', u32(1), u32(1), u32(same ? 1 : n), u32(1));
+        const stco = same ? hfull('stco', u32(n), Buffer.concat(Array.from({ length: n }, () => u32(off)))) : hfull('stco', u32(1), u32(off));
+        const stbl = hbox('stbl', hfull('stsd', u32(1), hbox(fourcc, ve, avcC)), hfull('stts', u32(1), u32(n), u32(1000)), stsc, hfull('stsz', u32(size), u32(n)), stco);
+        const mdia = hbox('mdia', hfull('mdhd', Buffer.alloc(8), u32(1000), Buffer.alloc(8)), hfull('hdlr', u32(0), Buffer.from('vide'), Buffer.alloc(13)), hbox('minf', stbl));
+        return Buffer.concat([hbox('ftyp', Buffer.from('isom'), u32(0), Buffer.from('isom')), hbox('moov', hfull('mvhd', Buffer.alloc(96)), hbox('trak', mdia), ...(junk ? [junk] : []))]);
+    };
+    const off = build(0).length + 8;
+    const unit = Buffer.alloc(size); unit[0] = size - 1; unit[1] = 0x65;
+    return Buffer.concat([build(off), hbox('mdat', same ? unit : Buffer.alloc(n * size, unit))]);
+}
+/** A finished 2-camera session long enough for a hostile file of n one-second samples. */
+const hostileSession = (root, n) => session(root, SESSION_START, SESSION_START + n * 1000);
+const only = (dir) => assert.deepEqual(fs.readdirSync(dir).sort(), ['session.json']);
+
+test('CAP-7p2: fat parameter sets refused (the probe\'s file: 31 SPS + 32 PPS of 64 KB); at most 4 + 4 of 1 KB; nothing written', async () => {
+    const root = tmp(), dir0 = tmp();
+    const probe = write(dir0, 'amp.mp4', hostile({ n: 40, sps: 31, pps: 32, psLen: 65535 }));
+    assert.equal(await code(probe), 'notVideo');
+    const s = hostileSession(root, 40), said = [];
+    const r = await P.addPhoneVideo({ root, id: s.id, file: probe, log: (x) => said.push(x) });
+    assert.equal(r.code, 'notVideo');
+    assert.equal(r.why, P.WHY.notVideo());
+    only(s.dir);
+    assert.equal(await code(write(dir0, '5sps.mp4', hostile({ n: 40, sps: 5 }))), 'notVideo');
+    assert.equal(await code(write(dir0, '5pps.mp4', hostile({ n: 40, pps: 5 }))), 'notVideo');
+    assert.equal(await code(write(dir0, '1025.mp4', hostile({ n: 40, psLen: 1025 }))), 'notVideo');
+    // At the ceilings: read, and taken in (its parameter sets before every keyframe, inside the count).
+    const edge = write(dir0, 'edge.mp4', hostile({ n: 40, sps: 4, pps: 4, psLen: 1024 }));
+    assert.equal(await code(edge), 'ok');
+    const ok = await P.addPhoneVideo({ root, id: s.id, file: edge });
+    assert.equal(ok.ok, true, ok.why);
+    const wrote = fs.statSync(path.join(s.dir, `cam-${ok.k}.h264`)).size + fs.statSync(path.join(s.dir, `cam-${ok.k}.idx`)).size;
+    assert.equal(fs.statSync(path.join(s.dir, `cam-${ok.k}.h264`)).size, 40 * (8 * (4 + 1024) + 4 + 1));
+    assert.ok(wrote <= P.outBound((await P.readMp4(edge)).video).bytes);
+    fs.rmSync(root, { recursive: true }); fs.rmSync(dir0, { recursive: true });
+});
+
+test('CAP-7p2: the 4M-sample file (2-byte samples, all keyframes) refused before any byte is written', { timeout: 120000 }, async () => {
+    const root = tmp(), dir0 = tmp(), n = P.LIMIT.samples;
+    const file = write(dir0, 'many.mp4', hostile({ n, sps: 4, pps: 4, psLen: 1024 }));
+    const s = hostileSession(root, n);
+    let asked = 0;
+    const r = await P.addPhoneVideo({ root, id: s.id, file, freeBytes: async () => { asked += 1; return 1e15; } });
+    assert.equal(r.code, 'notVideo');
+    assert.equal(asked, 0, 'refused before the free space is asked');
+    only(s.dir);
+    fs.rmSync(root, { recursive: true }); fs.rmSync(dir0, { recursive: true });
+});
+
+test('CAP-7p2: samples that overlap (one sample\'s bytes named 40 times) refused: they add up past the file', async () => {
+    const root = tmp(), dir0 = tmp();
+    const file = write(dir0, 'same.mp4', hostile({ n: 40, size: 200, same: true }));
+    assert.equal(await code(file), 'notVideo');
+    const s = hostileSession(root, 40);
+    assert.equal((await P.addPhoneVideo({ root, id: s.id, file })).code, 'notVideo');
+    only(s.dir);
+    fs.rmSync(root, { recursive: true }); fs.rmSync(dir0, { recursive: true });
+});
+
+test('CAP-7p2: the free space is checked against what is really written; the copy stops past its count and leaves nothing', async () => {
+    const root = tmp(), dir0 = tmp();
+    const { buf } = made(120);
+    const file = write(dir0, '20261214_150001.mp4', buf);
+    const s = session(root, SESSION_START + 500, SESSION_START + 2500);
+    const v = (await P.readMp4(file)).video, most = P.outBound(v);
+    assert.ok(most.bytes > v.samples.bytes);
+    // Room for the samples alone (the old check passed it): refused.
+    assert.equal((await P.addPhoneVideo({ root, id: s.id, file, freeBytes: async () => v.samples.bytes * 1.05 + 64 * 1024 * 1024 + 1 })).code, 'full');
+    only(s.dir);
+    // The copy's own guard: past its count, stopped and refused, its .part files gone.
+    const r = await P.addPhoneVideo({ root, id: s.id, file, writeCap: 2000 });
+    assert.equal(r.code, 'notVideo');
+    only(s.dir);
+    const ok = await P.addPhoneVideo({ root, id: s.id, file, freeBytes: async () => most.bytes * 1.05 + 64 * 1024 * 1024 + 1 });
+    assert.equal(ok.ok, true);
+    const wrote = fs.statSync(path.join(s.dir, 'cam-2.h264')).size + fs.statSync(path.join(s.dir, 'cam-2.idx')).size;
+    assert.ok(wrote <= most.bytes, `${wrote} <= ${most.bytes}`);
+    fs.rmSync(root, { recursive: true }); fs.rmSync(dir0, { recursive: true });
+});
+
+test('CAP-7p2: a named pipe is refused before it is opened, never waited on', { skip: process.platform === 'win32', timeout: 10000 }, async () => {
+    const root = tmp(), dir0 = tmp(), fifo = path.join(dir0, 'pipe.mp4');
+    require('child_process').execFileSync('mkfifo', [fifo]);
+    const s = session(root, SESSION_START, SESSION_START + 1000);
+    assert.equal((await P.addPhoneVideo({ root, id: s.id, file: fifo })).code, 'notVideo');
+    assert.equal(await code(fifo), 'notVideo');
+    only(s.dir);
+    fs.rmSync(root, { recursive: true }); fs.rmSync(dir0, { recursive: true });
+});
+
+test('CAP-7p2: a file that changes between the passes (its size, or only its date) is refused; nothing left', async () => {
+    const root = tmp(), dir0 = tmp();
+    const { buf } = made(120);
+    const file = write(dir0, '20261214_150001.mp4', buf);
+    const s = session(root, SESSION_START + 500, SESSION_START + 2500);
+    const during = (fn) => (p) => { if (p.phase === 'hash' && p.done === 0) fn(); };
+    const grew = await P.addPhoneVideo({ root, id: s.id, file, onProgress: during(() => fs.appendFileSync(file, Buffer.alloc(16))) });
+    assert.equal(grew.code, 'cut');
+    only(s.dir);
+    fs.writeFileSync(file, buf);
+    const touched = await P.addPhoneVideo({ root, id: s.id, file, onProgress: during(() => fs.utimesSync(file, new Date(), new Date(Date.now() + 60000))) });
+    assert.equal(touched.code, 'cut');
+    only(s.dir);
+    assert.equal((await P.addPhoneVideo({ root, id: s.id, file })).ok, true, 'left alone, it goes in');
+    fs.rmSync(root, { recursive: true }); fs.rmSync(dir0, { recursive: true });
+});
+
+test('CAP-7p2: Undo pressed twice: the second is turned away, the first takes the video out; the camera count 2 → 3 → 2', async () => {
+    const root = tmp(), dir0 = tmp();
+    const { buf } = made(120);
+    const file = write(dir0, '20261214_150001.mp4', buf);
+    const s = session(root, SESSION_START + 500, SESSION_START + 2500);
+    assert.equal((await P.lastSession(root)).cameras, 2);
+    const r = await P.addPhoneVideo({ root, id: s.id, file });
+    assert.equal(r.ok, true);
+    assert.equal((await P.lastSession(root)).cameras, 3, 'the phone counts');
+    const both = await Promise.all([P.removePhoneVideo({ root, id: s.id, k: r.k }), P.removePhoneVideo({ root, id: s.id, k: r.k })]);
+    assert.deepEqual(both.map((x) => x.ok), [true, false]);
+    assert.equal(both[1].code, 'busy');
+    only(s.dir);
+    assert.equal((await P.lastSession(root)).cameras, 2);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(s.dir, 'session.json'), 'utf8')).cameras.length, 2);
+    fs.rmSync(root, { recursive: true }); fs.rmSync(dir0, { recursive: true });
+});
+
+test('CAP-7p2: the recording guard: a start is claimed before its first wait, so a second start (or a phone add) is turned away', async () => {
+    const root = path.join(tmp(), CAP.CAPTURE_DIR);
+    const cap = new CAP.VtuberCapture({ root, app: { name: 'test', version: '0' }, statfs: async () => ({ bavail: 1, bsize: 1e9 }), BrowserWindow: null, MessageChannelMain: null });
+    assert.equal(cap.active(), false);
+    const first = cap.start({ cameras: [{ deviceId: 'a' }] });
+    assert.ok(!cap.s, 'no session yet');
+    assert.equal(cap.active(), true, 'claimed at once');
+    assert.deepEqual(await cap.start({ cameras: [{ deviceId: 'a' }] }), { ok: false, why: 'A session is running.' });
+    assert.match((await first).why, /room/);
+    assert.equal(cap.active(), false);
+});
+
+test('CAP-7p2: stray .part files at startup: only cam-<k>.{h264,idx}.part files, only in session folders', async () => {
+    const root = tmp(), outside = tmp();
+    const good = path.join(root, '20261214-150000-abc123'), bad = path.join(root, 'not-a-session');
+    for (const d of [good, bad]) fs.mkdirSync(d);
+    const keep = ['session.json', 'cam-2.h264', 'cam-x.h264.part', 'notes.part', 'cam-2.h264.part.keep', 'cam-99.h264.part'];
+    for (const f of [...keep, 'cam-2.h264.part', 'cam-2.idx.part']) fs.writeFileSync(path.join(good, f), 'x');
+    fs.mkdirSync(path.join(good, 'cam-3.h264.part'));
+    fs.writeFileSync(path.join(bad, 'cam-2.h264.part'), 'x');
+    fs.writeFileSync(path.join(outside, 'cam-1.h264.part'), 'x');
+    const links = process.platform !== 'win32';
+    if (links) {
+        fs.symlinkSync(path.join(outside, 'cam-1.h264.part'), path.join(good, 'cam-4.h264.part'));
+        fs.symlinkSync(outside, path.join(root, '20261214-150000-def456'));
+    }
+    const said = [];
+    assert.equal(await P.sweepParts(root, (x) => said.push(x)), 2);
+    assert.deepEqual(fs.readdirSync(good).sort(), [...keep, 'cam-3.h264.part', ...(links ? ['cam-4.h264.part'] : [])].sort());
+    assert.deepEqual(fs.readdirSync(bad), ['cam-2.h264.part']);
+    assert.deepEqual(fs.readdirSync(outside), ['cam-1.h264.part']);
+    assert.deepEqual(said, ['removed 2 unfinished phone video files']);
+    assert.equal(await P.sweepParts(path.join(root, 'nowhere')), 0);
+    fs.rmSync(root, { recursive: true }); fs.rmSync(outside, { recursive: true });
+});
+
+test('CAP-7p2: session.json is on the disk (fsync) before its rename', async () => {
+    const dir = tmp(), calls = [];
+    const fsp = {
+        rm: async (...a) => { calls.push('rm'); return fs.promises.rm(...a); },
+        open: async (...a) => {
+            calls.push('open');
+            const fh = await fs.promises.open(...a);
+            return { writeFile: async (...b) => { calls.push('write'); return fh.writeFile(...b); }, sync: async () => { calls.push('sync'); return fh.sync(); }, close: async () => { calls.push('close'); return fh.close(); } };
+        },
+        rename: async (...a) => { calls.push('rename'); return fs.promises.rename(...a); },
+    };
+    await CAP.writeSessionJson(dir, { a: 1 }, { fsp });
+    assert.deepEqual(calls, ['rm', 'open', 'write', 'sync', 'close', 'rename']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'session.json'), 'utf8')), { a: 1 });
+    assert.deepEqual(fs.readdirSync(dir), ['session.json']);
+    fs.rmSync(dir, { recursive: true });
+});
+
+test('CAP-7p2: box types and fourccs reach the log as printable characters', async () => {
+    const root = tmp(), dir0 = tmp(), said = [];
+    const s = hostileSession(root, 40);
+    const junk = Buffer.concat([u32(0xffff), Buffer.from('\x1b[2J', 'latin1')]);
+    assert.equal((await P.addPhoneVideo({ root, id: s.id, file: write(dir0, 'a.mp4', hostile({ n: 40, junk })), log: (x) => said.push(x) })).code, 'bad');
+    assert.equal((await P.addPhoneVideo({ root, id: s.id, file: write(dir0, 'b.mp4', hostile({ n: 40, fourcc: 'x\x07\n\x1b' })), log: (x) => said.push(x) })).code, 'codec');
+    assert.equal(said.length, 2);
+    for (const line of said) assert.match(line, /^[\x20-\x7e]*$/, line);
+    assert.match(said[0], /\\x1b\[2J runs past its parent/);
+    assert.match(said[1], /codec \(x\\x07\\x0a\\x1b\)/);
+    only(s.dir);
+    fs.rmSync(root, { recursive: true }); fs.rmSync(dir0, { recursive: true });
 });

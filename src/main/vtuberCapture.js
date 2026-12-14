@@ -473,7 +473,9 @@ async function writeSessionJson(dir, doc, { fsp = fs.promises } = {}) {
     const file = path.join(dir, 'session.json'), tmp = `${file}.tmp`;
     // (A new file each time: 'wx' never follows a link left at its name.)
     await fsp.rm(tmp, { force: true });
-    await fsp.writeFile(tmp, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    // (CAP-7p2: on the disk before the rename: a phone video's add or Undo rewrites a finished session's file.)
+    const fh = await fsp.open(tmp, 'wx', 0o600);
+    try { await fh.writeFile(`${JSON.stringify(doc, null, 2)}\n`); await fh.sync(); } finally { await fh.close(); }
     await fsp.rename(tmp, file);
 }
 
@@ -622,8 +624,20 @@ class VtuberCapture {
         return freeBytes(this.deps.statfs, this.deps.root);
     }
 
-    /** Start a session: { ok: true, id, dir, cameras } once every camera opened or failed, or { ok: false, why }. */
+    /**
+     * Start a session: { ok: true, id, dir, cameras } once every camera opened or failed, or { ok: false, why }. CAP-7p2: claimed before
+     * its first wait (`starting`), so nothing else starts, and no phone video is added, while it checks the disk and the encoders.
+     */
     async start(opts) {
+        if (this.s || this.starting) return { ok: false, why: 'A session is running.' };
+        this.starting = true;
+        try { return await this.begin(opts); } finally { this.starting = false; }
+    }
+
+    /** A session running, or one starting. */
+    active() { return !!(this.s || this.starting); }
+
+    async begin(opts) {
         if (this.s) return { ok: false, why: 'A session is running.' };
         const clean = cleanStart(opts, { allowStandins: this.deps.allowStandins });
         if (clean.why) return { ok: false, why: clean.why };

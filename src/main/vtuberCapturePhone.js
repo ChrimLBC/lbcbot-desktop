@@ -22,7 +22,15 @@ const { MAX_CAMERAS, INDEX_COLUMNS, sessionDir, indexRow, writeSessionJson } = r
 
 /** Seconds from 1904 (MP4's epoch) to 1970. */
 const MP4_EPOCH_S = 2082844800;
-const LIMIT = Object.freeze({ depth: 12, boxes: 500000, top: 100000, moov: 64 * 1024 * 1024, samples: 4000000, sample: 64 * 1024 * 1024, paramSets: 32 });
+/**
+ * The reader's ceilings. CAP-7p2: at most 4 SPS and 4 PPS of 1 KB each (a phone writes one SPS of about 20 bytes and one PPS of about 5),
+ * since each goes before every keyframe that lacks its own; and what the copy adds to the samples themselves (those parameter sets, the
+ * index's rows) at most the file's own size plus `overhead`, so a small file never writes a big one.
+ */
+const LIMIT = Object.freeze({ depth: 12, boxes: 500000, top: 100000, moov: 64 * 1024 * 1024, samples: 4000000, sample: 64 * 1024 * 1024, sps: 4, pps: 4, paramSet: 1024, overhead: 64 * 1024 * 1024 });
+/** An index row's most bytes (11 columns; its widest numbers are about 25 characters). */
+const ROW_MAX = 256;
+const INDEX_HEAD = `# lbcbot-capture index v1 (a phone's own file, remuxed: ts_us its own presentation time; in_hand_ms its placing + ts)\n${INDEX_COLUMNS.join('\t')}\n`;
 /** A video shorter than this share of the session can't be its phone camera. */
 const SHORT_SHARE = 0.5;
 /** The file's dates against the session's: this much slack for a phone clock or a start a little before or after. */
@@ -63,6 +71,8 @@ const WHY = Object.freeze({
 /* ---- The MP4's boxes ------------------------------------------------------------------------------------------------------------------- */
 
 const printable = (type) => /^[\x20-\x7e]{4}$/.test(type);
+/** Text kept printable for a log line (CAP-7p2): a box type or a fourcc is any 4 bytes. */
+const esc = (x) => String(x).replace(/[^\x20-\x7e]/g, (c) => { const n = c.charCodeAt(0); return n < 256 ? `\\x${n.toString(16).padStart(2, '0')}` : `\\u${n.toString(16).padStart(4, '0')}`; });
 
 /** A box's children in buf[s, e): [{ type, s (payload), e }]. Each must fit its parent, so a walk always ends. */
 function children(buf, s, e, count) {
@@ -75,10 +85,10 @@ function children(buf, s, e, count) {
         if (len === 1) {
             if (e - p < 16) throw new PhoneError('bad', `a large box header cut short at ${p}`);
             const big = buf.readBigUInt64BE(p + 8);
-            if (big > BigInt(e - p)) throw new PhoneError('bad', `${type} runs past its parent`);
+            if (big > BigInt(e - p)) throw new PhoneError('bad', `${esc(type)} runs past its parent`);
             len = Number(big); hdr = 16;
         } else if (len === 0) len = e - p;
-        if (len < hdr || p + len > e) throw new PhoneError('bad', `${type} runs past its parent (${len} at ${p})`);
+        if (len < hdr || p + len > e) throw new PhoneError('bad', `${esc(type)} runs past its parent (${len} at ${p})`);
         if ((count.n += 1) > LIMIT.boxes) throw new PhoneError('bad', 'too many boxes');
         out.push({ type, s: p + hdr, e: p + len });
         p += len;
@@ -136,14 +146,17 @@ function parseAvcC(buf, box) {
             if (p + 2 > b.length) throw new PhoneError('bad', 'avcC: a parameter set cut short');
             const len = b.readUInt16BE(p); p += 2;
             if (!len || p + len > b.length) throw new PhoneError('bad', 'avcC: a parameter set past its box');
+            if (len > LIMIT.paramSet) throw new PhoneError('notVideo', `avcC: a parameter set of ${len} bytes`);
             list.push(Buffer.from(b.subarray(p, p + len))); p += len;
         }
         return list;
     };
-    const sps = sets(b[p++] & 31);
+    const nSps = b[p++] & 31;
+    if (nSps > LIMIT.sps) throw new PhoneError('notVideo', `avcC: ${nSps} SPS`);
+    const sps = sets(nSps);
     if (p >= b.length) throw new PhoneError('bad', 'avcC: no PPS count');
     const nPps = b[p++];
-    if (nPps > LIMIT.paramSets) throw new PhoneError('bad', 'avcC: too many PPS');
+    if (nPps > LIMIT.pps) throw new PhoneError('notVideo', `avcC: ${nPps} PPS`);
     const pps = sets(nPps);
     if (!sps.length || !pps.length) throw new PhoneError('bad', 'avcC: no SPS or no PPS');
     const hex = (x) => x.toString(16).padStart(2, '0');
@@ -244,12 +257,13 @@ function samplesOf(buf, stbl, count, fileSize) {
         const ss = full(buf, stss, 4), kn = table(stss, ss.p + 4, buf.readUInt32BE(ss.p), 4, 'stss');
         for (let r = 0; r < kn; r += 1) { const x = buf.readUInt32BE(ss.p + 4 + r * 4); if (x >= 1 && x <= n) key[x - 1] = 1; }
     } else key.fill(1);
-    let past = 0;
+    let past = 0, bytes = 0;
     for (let j = 0; j < n; j += 1) {
         if (size[j] > LIMIT.sample) throw new PhoneError('bad', `sample ${j}: ${size[j]} bytes`);
         if (!(offset[j] + size[j] <= fileSize)) past += 1;
+        bytes += size[j];
     }
-    return { n, offset, size, key, dts, pts, lastDelta, past };
+    return { n, offset, size, key, dts, pts, lastDelta, past, bytes };
 }
 
 /**
@@ -258,96 +272,119 @@ function samplesOf(buf, stbl, count, fileSize) {
  * their headers, then the moov alone.
  */
 async function readMp4(file) {
-    const fh = await fs.promises.open(file, 'r');
+    const { fh, st } = await openFile(file);
+    try { return await readFrom(fh, st.size); } finally { await fh.close(); }
+}
+
+/**
+ * The picked file opened for reading, once (CAP-7p2): looked at first, and anything but a regular file refused before it's opened (a named
+ * pipe would hang the read); opened without blocking, and refused unless the handle is the very file looked at. { fh, st }.
+ */
+async function openFile(file) {
+    const first = await fs.promises.stat(file);
+    if (!first.isFile()) throw new PhoneError('notVideo', 'not a regular file');
+    const fh = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
     try {
         const st = await fh.stat();
-        if (!st.isFile()) throw new PhoneError('notVideo', 'not a file');
-        const size = st.size;
-        const top = await topBoxes(fh, size);
-        const known = top.filter((b) => b.type);
-        if (!known.length || !['ftyp', 'moov', 'mdat', 'free', 'skip', 'wide'].includes(known[0].type)) throw new PhoneError('notVideo', 'no ftyp');
-        if (!known.some((b) => b.type === 'ftyp' || b.type === 'moov')) throw new PhoneError('notVideo', 'no ftyp or moov');
-        const moovBox = top.find((b) => b.type === 'moov');
-        if (!moovBox || moovBox.cut) {
-            if (top.some((b) => b.cut) || known.some((b) => b.type === 'mdat')) throw new PhoneError('cut', moovBox ? 'moov cut short' : 'no moov');
-            throw new PhoneError('notVideo', 'no moov');
-        }
-        if (moovBox.len > LIMIT.moov) throw new PhoneError('bad', `moov of ${moovBox.len} bytes`);
-        const ftyp = top.find((b) => b.type === 'ftyp' && !b.cut);
-        let brands = [];
-        if (ftyp && ftyp.len >= 16 && ftyp.len <= 4096) {
-            const fb = Buffer.alloc(ftyp.len - ftyp.hdr);
-            await fh.read(fb, 0, fb.length, ftyp.start + ftyp.hdr);
-            for (let p = 0; p + 4 <= fb.length; p += 4) if (p !== 4) brands.push(fb.toString('latin1', p, p + 4));
-            brands = brands.filter(printable);
-        }
-        const buf = Buffer.alloc(moovBox.len);
-        const { bytesRead } = await fh.read(buf, 0, moovBox.len, moovBox.start);
-        if (bytesRead !== moovBox.len) throw new PhoneError('cut', 'moov read short');
-        const count = { n: 0 };
-        const moov = { type: 'moov', s: moovBox.hdr, e: moovBox.len };
-        // The movie's date.
-        let created = null;
-        const mvhd = kid(buf, moov, 'mvhd', count);
-        if (mvhd) {
-            const { v, p } = full(buf, mvhd, v8(buf, mvhd) ? 28 : 16);
-            const sec = v === 1 ? Number(buf.readBigUInt64BE(p)) : buf.readUInt32BE(p);
-            created = dateOf(sec);
-        }
-        // The video track (the first; any sound or data tracks are left as they are).
-        let video = null, other = null;
-        for (const trak of kids(buf, moov, 'trak', count)) {
-            const mdia = kid(buf, trak, 'mdia', count), hdlr = mdia && kid(buf, mdia, 'hdlr', count);
-            if (!hdlr) continue;
-            const handler = buf.toString('latin1', full(buf, hdlr, 8).p + 4, full(buf, hdlr, 8).p + 8);
-            if (handler !== 'vide') continue;
-            const minf = kid(buf, mdia, 'minf', count), stbl = minf && kid(buf, minf, 'stbl', count), stsd = stbl && kid(buf, stbl, 'stsd', count);
-            const mdhd = kid(buf, mdia, 'mdhd', count);
-            if (!stsd || !mdhd) throw new PhoneError('bad', 'a video track with no stsd or mdhd');
-            const sd = full(buf, stsd, 4);
-            const entries = children(buf, sd.p + 4, stsd.e, count);
-            if (!entries.length) throw new PhoneError('bad', 'stsd has no entry');
-            const ent = entries[0], fourcc = ent.type;
-            if (['hvc1', 'hev1', 'dvh1', 'dvhe'].includes(fourcc)) throw new PhoneError('hevc', fourcc);
-            if (!['avc1', 'avc3'].includes(fourcc)) { other = fourcc; continue; }
-            if (ent.e - ent.s < 78) throw new PhoneError('bad', 'avc1 entry too short');
-            const ew = buf.readUInt16BE(ent.s + 24), eh = buf.readUInt16BE(ent.s + 26);
-            const avcCBox = children(buf, ent.s + 78, ent.e, count).find((b) => b.type === 'avcC');
-            if (!avcCBox) throw new PhoneError('bad', 'no avcC');
-            const avc = parseAvcC(buf, avcCBox);
-            const md = full(buf, mdhd, v8(buf, mdhd) ? 28 : 16);
-            const timescale = buf.readUInt32BE(md.p + (md.v === 1 ? 16 : 8));
-            if (!timescale) throw new PhoneError('bad', 'mdhd timescale 0');
-            const tk = kid(buf, trak, 'tkhd', count);
-            const turn = tk ? tkhdOf(buf, tk).turn : 0;
-            const s = samplesOf(buf, stbl, count, size);
-            if (s.past) throw new PhoneError('cut', `${s.past} of ${s.n} samples past the end`);
-            video = { fourcc, codec: avc.codec, avc, w: ew, h: eh, turn, timescale, samples: s };
-            break;
-        }
-        if (!video) {
-            if (other) throw new PhoneError('codec', other);
-            throw new PhoneError('notVideo', 'no video track');
-        }
-        if (video.turn === 90 || video.turn === 270) throw new PhoneError('rotated', `turned ${video.turn}°`);
-        if (!(video.w > 0 && video.h > 0)) throw new PhoneError('bad', 'no picture size');
-        // Its times: microseconds of presentation, each sample's own; the rate from the middle gap.
-        const s = video.samples, us = new Float64Array(s.n);
-        for (let i = 0; i < s.n; i += 1) us[i] = Math.round((s.pts[i] * 1e6) / video.timescale);
-        const sorted = Float64Array.from(us).sort();
-        for (let i = 1; i < s.n; i += 1) if (sorted[i] === sorted[i - 1]) throw new PhoneError('bad', 'two samples at one time');
-        const gaps = [];
-        for (let i = 1; i < s.n; i += 1) gaps.push(sorted[i] - sorted[i - 1]);
-        gaps.sort((a, b) => a - b);
-        const mid = gaps.length ? gaps[gaps.length >> 1] : 1e6 / 30;
-        const fps = Math.round((1e6 / mid) * 100) / 100;
-        const vfr = gaps.length ? gaps.filter((g) => Math.abs(g - mid) > 0.02 * mid).length / gaps.length : 0;
-        const durationMs = (sorted[s.n - 1] - sorted[0] + ((s.lastDelta * 1e6) / video.timescale || mid)) / 1000;
-        let keys = 0;
-        for (let i = 0; i < s.n; i += 1) keys += s.key[i];
-        Object.assign(video, { us, fps, vfr: Math.round(vfr * 1000) / 1000, durationMs, keys, first: sorted[0] });
-        return { size, brands, created, video };
-    } finally { await fh.close(); }
+        if (!st.isFile() || st.dev !== first.dev || st.ino !== first.ino) throw new PhoneError('notVideo', 'not the file looked at');
+        return { fh, st };
+    } catch (e) { await fh.close().catch(() => {}); throw e; }
+}
+
+/** Refuses a file whose size or date moved since it was opened: still being copied in, or changed between the passes (CAP-7p2). */
+async function unchanged(fh, st, when) {
+    const now = await fh.stat();
+    if (now.size !== st.size || now.mtimeMs !== st.mtimeMs) throw new PhoneError('cut', `the file changed ${when}`);
+}
+
+/** readMp4's reading, of a file already open; `size` is its size when it was opened. */
+async function readFrom(fh, size) {
+    const top = await topBoxes(fh, size);
+    const known = top.filter((b) => b.type);
+    if (!known.length || !['ftyp', 'moov', 'mdat', 'free', 'skip', 'wide'].includes(known[0].type)) throw new PhoneError('notVideo', 'no ftyp');
+    if (!known.some((b) => b.type === 'ftyp' || b.type === 'moov')) throw new PhoneError('notVideo', 'no ftyp or moov');
+    const moovBox = top.find((b) => b.type === 'moov');
+    if (!moovBox || moovBox.cut) {
+        if (top.some((b) => b.cut) || known.some((b) => b.type === 'mdat')) throw new PhoneError('cut', moovBox ? 'moov cut short' : 'no moov');
+        throw new PhoneError('notVideo', 'no moov');
+    }
+    if (moovBox.len > LIMIT.moov) throw new PhoneError('bad', `moov of ${moovBox.len} bytes`);
+    const ftyp = top.find((b) => b.type === 'ftyp' && !b.cut);
+    let brands = [];
+    if (ftyp && ftyp.len >= 16 && ftyp.len <= 4096) {
+        const fb = Buffer.alloc(ftyp.len - ftyp.hdr);
+        await fh.read(fb, 0, fb.length, ftyp.start + ftyp.hdr);
+        for (let p = 0; p + 4 <= fb.length; p += 4) if (p !== 4) brands.push(fb.toString('latin1', p, p + 4));
+        brands = brands.filter(printable);
+    }
+    const buf = Buffer.alloc(moovBox.len);
+    const { bytesRead } = await fh.read(buf, 0, moovBox.len, moovBox.start);
+    if (bytesRead !== moovBox.len) throw new PhoneError('cut', 'moov read short');
+    const count = { n: 0 };
+    const moov = { type: 'moov', s: moovBox.hdr, e: moovBox.len };
+    // The movie's date.
+    let created = null;
+    const mvhd = kid(buf, moov, 'mvhd', count);
+    if (mvhd) {
+        const { v, p } = full(buf, mvhd, v8(buf, mvhd) ? 28 : 16);
+        const sec = v === 1 ? Number(buf.readBigUInt64BE(p)) : buf.readUInt32BE(p);
+        created = dateOf(sec);
+    }
+    // The video track (the first; any sound or data tracks are left as they are).
+    let video = null, other = null;
+    for (const trak of kids(buf, moov, 'trak', count)) {
+        const mdia = kid(buf, trak, 'mdia', count), hdlr = mdia && kid(buf, mdia, 'hdlr', count);
+        if (!hdlr) continue;
+        const handler = buf.toString('latin1', full(buf, hdlr, 8).p + 4, full(buf, hdlr, 8).p + 8);
+        if (handler !== 'vide') continue;
+        const minf = kid(buf, mdia, 'minf', count), stbl = minf && kid(buf, minf, 'stbl', count), stsd = stbl && kid(buf, stbl, 'stsd', count);
+        const mdhd = kid(buf, mdia, 'mdhd', count);
+        if (!stsd || !mdhd) throw new PhoneError('bad', 'a video track with no stsd or mdhd');
+        const sd = full(buf, stsd, 4);
+        const entries = children(buf, sd.p + 4, stsd.e, count);
+        if (!entries.length) throw new PhoneError('bad', 'stsd has no entry');
+        const ent = entries[0], fourcc = ent.type;
+        if (['hvc1', 'hev1', 'dvh1', 'dvhe'].includes(fourcc)) throw new PhoneError('hevc', fourcc);
+        if (!['avc1', 'avc3'].includes(fourcc)) { other = esc(fourcc); continue; }
+        if (ent.e - ent.s < 78) throw new PhoneError('bad', 'avc1 entry too short');
+        const ew = buf.readUInt16BE(ent.s + 24), eh = buf.readUInt16BE(ent.s + 26);
+        const avcCBox = children(buf, ent.s + 78, ent.e, count).find((b) => b.type === 'avcC');
+        if (!avcCBox) throw new PhoneError('bad', 'no avcC');
+        const avc = parseAvcC(buf, avcCBox);
+        const md = full(buf, mdhd, v8(buf, mdhd) ? 28 : 16);
+        const timescale = buf.readUInt32BE(md.p + (md.v === 1 ? 16 : 8));
+        if (!timescale) throw new PhoneError('bad', 'mdhd timescale 0');
+        const tk = kid(buf, trak, 'tkhd', count);
+        const turn = tk ? tkhdOf(buf, tk).turn : 0;
+        const s = samplesOf(buf, stbl, count, size);
+        if (s.past) throw new PhoneError('cut', `${s.past} of ${s.n} samples past the end`);
+        // (CAP-7p2: samples that overlap, or name the same bytes again, would copy more than the file holds.)
+        if (s.bytes > size) throw new PhoneError('notVideo', `its samples add up to ${s.bytes} bytes, past the file's ${size}`);
+        video = { fourcc, codec: avc.codec, avc, w: ew, h: eh, turn, timescale, samples: s };
+        break;
+    }
+    if (!video) {
+        if (other) throw new PhoneError('codec', other);
+        throw new PhoneError('notVideo', 'no video track');
+    }
+    if (video.turn === 90 || video.turn === 270) throw new PhoneError('rotated', `turned ${video.turn}°`);
+    if (!(video.w > 0 && video.h > 0)) throw new PhoneError('bad', 'no picture size');
+    // Its times: microseconds of presentation, each sample's own; the rate from the middle gap.
+    const s = video.samples, us = new Float64Array(s.n);
+    for (let i = 0; i < s.n; i += 1) us[i] = Math.round((s.pts[i] * 1e6) / video.timescale);
+    const sorted = Float64Array.from(us).sort();
+    for (let i = 1; i < s.n; i += 1) if (sorted[i] === sorted[i - 1]) throw new PhoneError('bad', 'two samples at one time');
+    const gaps = [];
+    for (let i = 1; i < s.n; i += 1) gaps.push(sorted[i] - sorted[i - 1]);
+    gaps.sort((a, b) => a - b);
+    const mid = gaps.length ? gaps[gaps.length >> 1] : 1e6 / 30;
+    const fps = Math.round((1e6 / mid) * 100) / 100;
+    const vfr = gaps.length ? gaps.filter((g) => Math.abs(g - mid) > 0.02 * mid).length / gaps.length : 0;
+    const durationMs = (sorted[s.n - 1] - sorted[0] + ((s.lastDelta * 1e6) / video.timescale || mid)) / 1000;
+    let keys = 0;
+    for (let i = 0; i < s.n; i += 1) keys += s.key[i];
+    Object.assign(video, { us, fps, vfr: Math.round(vfr * 1000) / 1000, durationMs, keys, first: sorted[0] });
+    return { size, brands, created, video };
 }
 /** Whether a full box is version 1 (64-bit times). */
 function v8(buf, box) { return box.e - box.s >= 1 && buf[box.s] === 1; }
@@ -440,22 +477,19 @@ function annexB(data, lenSize, key, paramSets) {
     return Buffer.concat(parts);
 }
 
-/** sha256 of the whole file, read in blocks, with progress. */
-async function hashFile(file, onBytes, signal) {
-    const fh = await fs.promises.open(file, 'r');
-    try {
-        const h = crypto.createHash('sha256'), buf = Buffer.allocUnsafe(COPY_BLOCK);
-        let pos = 0;
-        for (;;) {
-            if (signal && signal.aborted) throw new PhoneError('failed', 'stopped');
-            const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
-            if (!bytesRead) break;
-            h.update(buf.subarray(0, bytesRead));
-            pos += bytesRead;
-            onBytes(bytesRead);
-        }
-        return h.digest('hex');
-    } finally { await fh.close(); }
+/** sha256 of the open file's first `size` bytes (its size when opened), read in blocks, with progress. */
+async function hashFile(fh, size, onBytes, signal) {
+    const h = crypto.createHash('sha256'), buf = Buffer.allocUnsafe(COPY_BLOCK);
+    let pos = 0;
+    while (pos < size) {
+        if (signal && signal.aborted) throw new PhoneError('failed', 'stopped');
+        const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, size - pos), pos);
+        if (!bytesRead) throw new PhoneError('cut', 'the file ended early');
+        h.update(buf.subarray(0, bytesRead));
+        pos += bytesRead;
+        onBytes(bytesRead);
+    }
+    return h.digest('hex');
 }
 
 /** The lowest camera number free in the session (not named and no files of its own). */
@@ -472,41 +506,58 @@ async function freeCamera(dir, doc) {
 const busy = new Set();
 
 /**
+ * What the copy writes at most (CAP-7p2), counted before it starts: { bytes, overhead }. Each NAL's length field becomes a 4-byte start
+ * code, so a sample grows at most 5 / (lenSize + 1) times (all its NAL units of one byte; never with 4-byte lengths, a phone's); every
+ * keyframe may get every parameter set; one index row a sample. `overhead` is what isn't the samples: the parameter sets and the index.
+ */
+function outBound(v) {
+    const s = v.samples;
+    const ps = [...v.avc.sps, ...v.avc.pps].reduce((a, x) => a + START_CODE.length + x.length, 0);
+    const overhead = v.keys * ps + INDEX_HEAD.length + s.n * ROW_MAX;
+    return { overhead, bytes: Math.ceil((s.bytes * 5) / (v.avc.lenSize + 1)) + overhead };
+}
+
+/**
  * Adds the phone's MP4 to finished session `id` under `root` as one more camera: checks it, copies its samples (cam-<k>.h264 + .idx,
  * written as .part and renamed when whole), then names it in session.json with its own clock. onProgress({ phase, done (0-1) }).
  * Returns { ok: true, k, camera, line } or { ok: false, code, why }.
  */
-async function addPhoneVideo({ root, id, file, onProgress = () => {}, signal = null, log = () => {}, running = false, freeBytes = null }) {
+async function addPhoneVideo({ root, id, file, onProgress = () => {}, signal = null, log = () => {}, running = false, freeBytes = null, writeCap = null }) {
     if (running) return refuse('running');
     if (busy.has(id)) return refuse('busy');
     busy.add(id);
-    let dir, parts = [];
+    let dir, parts = [], fh = null;
     try {
         try { dir = sessionDir(root, id); } catch { return refuse('session'); }
         const doc = await readDoc(dir);
         if (!doc || !doc.stop) return refuse('session');
         if ((doc.cameras || []).some((c) => c.clock === 'own')) return refuse('has');
         const name = path.basename(String(file || ''));
-        let info;
-        try { info = await readMp4(file); } catch (e) {
-            if (e instanceof PhoneError) { log(`phone video refused: ${e.code} (${e.detail})`); return refuse(e.code, e.detail); }
-            if (e && (e.code === 'ENOENT' || e.code === 'EISDIR' || e.code === 'EACCES')) return refuse('notVideo', e.code);
+        // (CAP-7p2: one handle for the parse, the hash and the copy; the file's size and date checked unchanged after each.)
+        let info, st;
+        try { ({ fh, st } = await openFile(file)); info = await readFrom(fh, st.size); } catch (e) {
+            if (e instanceof PhoneError) { log(`phone video refused: ${e.code} (${esc(e.detail)})`); return refuse(e.code, e.detail); }
+            if (e && ['ENOENT', 'EISDIR', 'EACCES', 'ENOTDIR', 'ELOOP'].includes(e.code)) return refuse('notVideo', e.code);
             throw e;
         }
         let place;
         try { place = checkFits(info, doc, name); } catch (e) {
-            if (e instanceof PhoneError) { log(`phone video refused: ${e.code} (${e.detail})`); return refuse(e.code, e.detail); }
+            if (e instanceof PhoneError) { log(`phone video refused: ${e.code} (${esc(e.detail)})`); return refuse(e.code, e.detail); }
             throw e;
         }
+        await unchanged(fh, st, 'after it was read');
         const v = info.video, s = v.samples;
         // (A recorded session's clock is ms since 1970; a render scene's starts at 0, its clock.origin the wall at 0: the placing in its terms.)
         const base = doc.scene && doc.clock && Number.isFinite(doc.clock.origin) ? doc.clock.origin : 0;
-        let videoBytes = 0;
-        for (let i = 0; i < s.n; i += 1) videoBytes += s.size[i];
-        if (freeBytes != null) { const free = await freeBytes(dir); if (Number.isFinite(free) && free < videoBytes * 1.05 + 64 * 1024 * 1024) return refuse('full'); }
+        // (CAP-7p2: the free space is checked against what the copy really writes; the copy stops past that count; and what it adds to the
+        // samples is held to the file's own size.)
+        const most = outBound(v);
+        if (most.overhead > info.size + LIMIT.overhead) throw new PhoneError('notVideo', `the copy would add ${most.overhead} bytes to a file of ${info.size}`);
+        if (freeBytes != null) { const free = await freeBytes(dir); if (Number.isFinite(free) && free < most.bytes * 1.05 + 64 * 1024 * 1024) return refuse('full'); }
+        const cap = Number.isFinite(writeCap) ? writeCap : most.bytes; // (writeCap: tests only, the guard's own check)
         const k = await freeCamera(dir, doc);
         if (k == null) return refuse('has', 'no camera number free');
-        const total = info.size + videoBytes;
+        const total = info.size + s.bytes;
         let done = 0, lastSaid = 0;
         const tick = (phase, bytes) => {
             done += bytes;
@@ -514,18 +565,21 @@ async function addPhoneVideo({ root, id, file, onProgress = () => {}, signal = n
             if (now - lastSaid >= 200) { lastSaid = now; onProgress({ phase, done: Math.min(1, done / total) }); }
         };
         onProgress({ phase: 'hash', done: 0 });
-        const sha256 = await hashFile(file, (b) => tick('hash', b), signal);
+        const sha256 = await hashFile(fh, st.size, (b) => tick('hash', b), signal);
+        await unchanged(fh, st, 'while it was hashed');
         // The copy: decode order, each sample's bytes read where the table says.
         const videoFile = path.join(dir, `cam-${k}.h264`), indexFile = path.join(dir, `cam-${k}.idx`);
         parts = [`${videoFile}.part`, `${indexFile}.part`];
         await Promise.all(parts.map((p) => fs.promises.rm(p, { force: true })));
-        let src = null, out = null, idx = null, written = 0;
+        let out = null, idx = null, written = 0;
         try {
-            src = await fs.promises.open(file, 'r');
             out = await fs.promises.open(parts[0], 'wx', 0o600);
             idx = await fs.promises.open(parts[1], 'wx', 0o600);
             const params = [...v.avc.sps, ...v.avc.pps];
-            let pend = [], pendBytes = 0, rows = `# lbcbot-capture index v1 (a phone's own file, remuxed: ts_us its own presentation time; in_hand_ms its placing + ts)\n${INDEX_COLUMNS.join('\t')}\n`;
+            let pend = [], pendBytes = 0, rows = INDEX_HEAD, idxBytes = INDEX_HEAD.length;
+            // (Past its count the copy stops and is refused; its .part files are removed below.)
+            const room = (more) => { if (written + idxBytes + more > cap) throw new PhoneError('notVideo', `the copy ran past its count of ${cap} bytes`); };
+            room(0);
             const flush = async () => {
                 if (pendBytes) { await out.write(Buffer.concat(pend, pendBytes)); pend = []; pendBytes = 0; }
                 if (rows) { await idx.write(rows); rows = ''; }
@@ -534,18 +588,25 @@ async function addPhoneVideo({ root, id, file, onProgress = () => {}, signal = n
             for (let i = 0; i < s.n; i += 1) {
                 if (signal && signal.aborted) throw new PhoneError('failed', 'stopped');
                 const ts = v.us[i], at = place.at - base + (ts - v.first) / 1000;
-                if (!s.size[i]) { rows += indexRow({ n: i, offset: -1, size: 0, key: false, ts, inHand: at, capture: null, wall: at, w: v.w, h: v.h, dropped: 2 }); continue; }
-                const { bytesRead } = await src.read(buf, 0, s.size[i], s.offset[i]);
+                if (!s.size[i]) {
+                    const row = indexRow({ n: i, offset: -1, size: 0, key: false, ts, inHand: at, capture: null, wall: at, w: v.w, h: v.h, dropped: 2 });
+                    room(row.length); rows += row; idxBytes += row.length;
+                    continue;
+                }
+                const { bytesRead } = await fh.read(buf, 0, s.size[i], s.offset[i]);
                 if (bytesRead !== s.size[i]) throw new PhoneError('cut', `sample ${i} read short`);
                 const chunk = annexB(buf.subarray(0, s.size[i]), v.avc.lenSize, !!s.key[i], params);
-                rows += indexRow({ n: i, offset: written, size: chunk.length, key: !!s.key[i], ts, inHand: at, capture: null, wall: at, w: v.w, h: v.h, dropped: 0 });
+                const row = indexRow({ n: i, offset: written, size: chunk.length, key: !!s.key[i], ts, inHand: at, capture: null, wall: at, w: v.w, h: v.h, dropped: 0 });
+                room(chunk.length + row.length);
+                rows += row; idxBytes += row.length;
                 pend.push(chunk); pendBytes += chunk.length; written += chunk.length;
                 tick('copy', s.size[i]);
                 if (pendBytes >= COPY_BLOCK) await flush();
             }
             await flush();
             await out.sync(); await idx.sync();
-        } finally { await Promise.all([src, out, idx].map((h) => (h ? h.close().catch(() => {}) : null))); }
+        } finally { await Promise.all([out, idx].map((h) => (h ? h.close().catch(() => {}) : null))); }
+        await unchanged(fh, st, 'while it was copied');
         // Named in session.json only once both files are whole (read again: the latest doc).
         const now = await readDoc(dir);
         if (!now || (now.cameras || []).some((c) => c.clock === 'own' || c.k === k)) return refuse('has');
@@ -576,11 +637,12 @@ async function addPhoneVideo({ root, id, file, onProgress = () => {}, signal = n
         onProgress({ phase: 'done', done: 1 });
         return { ok: true, k, camera, line: addedLine(camera) };
     } catch (e) {
-        if (e instanceof PhoneError) { log(`phone video refused: ${e.code} (${e.detail})`); return refuse(e.code, e.detail); }
-        log(`phone video failed: ${e && e.code === 'ENOSPC' ? 'disk full' : e && e.message}`);
+        if (e instanceof PhoneError) { log(`phone video refused: ${e.code} (${esc(e.detail)})`); return refuse(e.code, e.detail); }
+        log(`phone video failed: ${e && e.code === 'ENOSPC' ? 'disk full' : esc(e && e.message)}`);
         return refuse(e && e.code === 'ENOSPC' ? 'full' : 'failed');
     } finally {
         await Promise.all(parts.map((p) => fs.promises.rm(p, { force: true }).catch(() => {})));
+        if (fh) await fh.close().catch(() => {});
         busy.delete(id);
     }
 }
@@ -603,15 +665,49 @@ async function readDoc(dir) {
 async function removePhoneVideo({ root, id, k, log = () => {} }) {
     let dir;
     try { dir = sessionDir(root, id); } catch { return refuse('session'); }
+    // (CAP-7p2: Undo takes the add's busy mark, claimed before its first wait: a second press while the first runs is turned away.)
     if (busy.has(id)) return refuse('busy');
-    const doc = await readDoc(dir);
-    const cam = doc && (doc.cameras || []).find((c) => c.k === k && c.clock === 'own');
-    if (!cam) return refuse('session');
-    await writeSessionJson(dir, { ...doc, cameras: doc.cameras.filter((c) => c !== cam) });
-    await Promise.all(['h264', 'idx'].map((x) => fs.promises.rm(path.join(dir, `cam-${k}.${x}`), { force: true })));
-    log(`phone video removed from ${id} (camera ${k})`);
-    return { ok: true };
+    busy.add(id);
+    try {
+        const doc = await readDoc(dir);
+        const cam = doc && (doc.cameras || []).find((c) => c.k === k && c.clock === 'own');
+        if (!cam) return refuse('session');
+        await writeSessionJson(dir, { ...doc, cameras: doc.cameras.filter((c) => c !== cam) });
+        await Promise.all(['h264', 'idx'].map((x) => fs.promises.rm(path.join(dir, `cam-${k}.${x}`), { force: true })));
+        log(`phone video removed from ${id} (camera ${k})`);
+        return { ok: true };
+    } finally { busy.delete(id); }
 }
+
+/**
+ * At startup (CAP-7p2): the .part files an add left when the app closed mid-copy (cam-<k>.h264.part, cam-<k>.idx.part), removed. Only
+ * regular files of exactly that name, only in folders straight under root whose names pass sessionDir's id check (never a link to one),
+ * and never in a session an add is working on. Returns how many.
+ */
+async function sweepParts(root, log = () => {}) {
+    let ids;
+    try { ids = (await fs.promises.readdir(root)).filter((x) => SESSION_ID.test(x)); } catch { return 0; }
+    let n = 0;
+    for (const id of ids) {
+        if (busy.has(id)) continue;
+        let dir;
+        try { dir = sessionDir(root, id); } catch { continue; }
+        const ds = await fs.promises.lstat(dir).catch(() => null);
+        if (!ds || !ds.isDirectory()) continue;
+        const names = await fs.promises.readdir(dir).catch(() => []);
+        for (const name of names) {
+            const m = PART_RE.exec(name);
+            if (!m || Number(m[1]) >= MAX_CAMERAS) continue;
+            const f = path.join(dir, name), fst = await fs.promises.lstat(f).catch(() => null);
+            if (!fst || !fst.isFile()) continue;
+            await fs.promises.rm(f, { force: true }).then(() => { n += 1; }, () => {});
+        }
+    }
+    if (n) log(`removed ${n} unfinished phone video file${n === 1 ? '' : 's'}`);
+    return n;
+}
+const SESSION_ID = /^\d{8}-\d{6}-[0-9a-f]{6}$/;
+const PART_RE = /^cam-(\d{1,2})\.(?:h264|idx)\.part$/;
 
 /** The newest finished session (by its id, which is its start), for the card's row: { id, startMs, ms, cameras, phone } or null. */
 async function lastSession(root, runningId = null) {
@@ -623,11 +719,11 @@ async function lastSession(root, runningId = null) {
         if (!span) continue;
         const phone = (doc.cameras || []).find((c) => c.clock === 'own' && c.phone);
         return {
-            id, startMs: span.start, ms: span.stop - span.start, cameras: (doc.cameras || []).filter((c) => c.clock !== 'own' && c.kept > 0).length,
+            id, startMs: span.start, ms: span.stop - span.start, cameras: (doc.cameras || []).filter((c) => c.kept > 0).length, // (CAP-7p2: the phone counts)
             phone: phone ? { k: phone.k, line: addedLine(phone) } : null,
         };
     }
     return null;
 }
 
-module.exports = { PhoneError, WHY, LIMIT, SHORT_SHARE, APART_SLACK_MS, readMp4, parseAvcC, annexB, nameStart, placeFile, checkFits, addPhoneVideo, removePhoneVideo, lastSession, addedLine, fmtLen, dateOf };
+module.exports = { PhoneError, WHY, LIMIT, SHORT_SHARE, APART_SLACK_MS, readMp4, parseAvcC, annexB, nameStart, placeFile, checkFits, addPhoneVideo, removePhoneVideo, lastSession, addedLine, fmtLen, dateOf, outBound, sweepParts };
