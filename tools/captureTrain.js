@@ -486,11 +486,12 @@ function streamsOf(src, opts) {
             const fr = frames.get(n), tau = exp ? exp.get(n) : fr.at;
             if (tau == null || !fr.pose) continue;
             const T = truthAt(k, tau), w = fr.w || cam.w, h = fr.h || cam.h;
-            if (!T || !T.pose) continue;
             // (A knocked camera (--bump) reads from its new place after the knock.)
             const view = cam.bump && tau >= cam.bump.atMs ? { ...cam, R: cam.bump.R, t: cam.bump.t } : cam;
             const rd = paper ? lowerOffPicture({ pose: { img: fr.pose.img.map((p) => p.slice()), world: fr.pose.world }, hands: fr.hands }, R) : fr;
-            const x = fz(rd, w, h, tau, wz), t = targetsOf(truthInCamera(view, T));
+            // (CAP-9b1b: every read frame is featurized, as live sees it, truth or not; a frame with no truth is a row with every target
+            // masked, so the featurizer's history and a window's frames are the reader's, never thinned by where truth happens to exist.)
+            const x = fz(rd, w, h, tau, wz), t = T && T.pose ? targetsOf(truthInCamera(view, T)) : { y: new Float32Array(T_N), m: new Uint8Array(T_N) };
             if (x && t) rows.push({ x, y: t.y, m: t.m, n, tMs: tau });
         }
         const role = src.role === 'train' && inBand(cam.yawDeg, opts.heldYaw) ? 'heldcam' : src.role;
