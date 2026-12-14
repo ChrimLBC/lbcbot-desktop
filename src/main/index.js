@@ -2122,10 +2122,12 @@ function registerIpc() {
         store.saveCapture(r.patch);
         return { ok: true, prefs: prefsOut(store.capture()) };
     });
+    let phoneBusy = false; // (a phone video being added: no new recording meanwhile)
     ipcMain.handle('vtuber-capture-start', async (event, raw) => {
         if (!fromCardPage(event)) return { ok: false, why: 'Not allowed.' };
         // (Only from a window on screen, where the recording shows: never from one hidden or tucked away.)
         if (!TEST.hidden && !(mainWindow.isVisible() && !mainWindow.isMinimized())) return { ok: false, why: 'Not allowed.' };
+        if (phoneBusy) return { ok: false, why: 'A phone video is being added: wait for it to finish.' };
         const card = cleanCardStart(raw, capture.offered);
         if (card.why) return { ok: false, why: card.why };
         if (card.cameras.some((c) => c.deviceId)) {
@@ -2143,7 +2145,6 @@ function registerIpc() {
      * CAP-7p: his phone's own MP4 added to a finished session as one more camera (main/vtuberCapturePhone.js reads, checks and copies it).
      * The page names only the session; main asks for the file in its own dialog. One at a time; never while a session records.
      */
-    let phoneBusy = false;
     const SESSION_ID = /^\d{8}-\d{6}-[0-9a-f]{6}$/;
     ipcMain.handle('vtuber-capture-phone-add', async (event, id) => {
         if (!fromCardPage(event) || typeof id !== 'string' || !SESSION_ID.test(id)) return { ok: false, why: 'Not allowed.' };

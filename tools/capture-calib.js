@@ -139,11 +139,12 @@ function solve(sessionDir, readId) {
     if (settings.stated === 'truth') { const s = stated(sessionDir, ks); place = s.place; if (settings.focal === 'known') fov = s.fov; }
     const focal = settings.focal === 'known' ? fov.map((deg, i) => (deg ? C.focalOfFov(L.cams[i].w, deg) : null)) : [];
     // (CAP-7p) A camera that keeps its own clock (a phone's file, session.json clock 'own'): its offset and rate by motion, its track
-    // re-timed to a constant offset, then the solve as for any camera; after it, what's left of the line by the epipolar geometry, the
+    // re-timed onto the front's clock, then the solve as for any camera; after it, what's left of the line by the epipolar geometry, the
     // track re-timed again and the solve refined. Cameras on the session's clock are untouched.
     const clocks = ks.map((k, c) => {
         const sc = session.cameras.find((x) => x.k === k);
-        if (c === 0 || !sc || sc.clock !== 'own') return null;
+        if (!sc || sc.clock !== 'own') return null;
+        if (c === 0) { console.warn(`camera ${k} keeps its own clock but is the front camera: its clock is the one the others are fitted to, so it is not fitted (put a session-clock camera first)`); return null; }
         const spanMs = L.person[0].at[L.person[0].n - 1] - L.person[0].at[0];
         const fit = C.clockFit(L.person, c, { searchMs: sc.phone && sc.phone.placedBy === 'none' ? spanMs : 30000 });
         const map = C.clockOfLine(fit.d0, fit.rate, fit.pivot);

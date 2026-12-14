@@ -187,6 +187,38 @@ test('a keyframe that carries its own SPS gets no second one', () => {
     const out = M.splitAnnexB(P.annexB(M.avccOf([sps, pps, idr]), 4, true, [sps, pps]));
     assert.deepEqual(out.map((n) => n[0]), [0x67, 0x68, 0x65]);
     assert.throws(() => P.annexB(Buffer.from([0, 0, 0, 9, 1, 2]), 4, false, []), /past its sample/);
+    // One with its SPS but not its PPS gets the PPS alone.
+    assert.deepEqual(M.splitAnnexB(P.annexB(M.avccOf([sps, idr]), 4, true, [sps, pps])).map((n) => n[0]), [0x68, 0x67, 0x65]);
+});
+
+test('dates past 2100 are no date; a negative composition offset in a version-0 ctts is read signed', async () => {
+    assert.equal(P.dateOf(M.mp4Date(Date.UTC(2150, 0, 1))), null);
+    assert.equal(P.dateOf(Number.MAX_SAFE_INTEGER), null);
+    assert.equal(P.dateOf(M.mp4Date(SESSION_START)), SESSION_START);
+    const dir0 = tmp(), { buf } = made(20, { cto: (i) => (i % 2 ? -1500 : 1500) });
+    const v = (await P.readMp4(write(dir0, 'neg.mp4', buf))).video;
+    const pts = Array.from(v.samples.pts);
+    assert.ok(Math.max(...pts) - Math.min(...pts) < 40 * 1500, 'no offset read as 4 billion ticks');
+    fs.rmSync(dir0, { recursive: true });
+});
+
+test('a failure after the copy (session.json not written) takes the camera\'s files back out; a retry then works', async () => {
+    const root = tmp(), dir0 = tmp();
+    const { buf } = made(120);
+    const file = write(dir0, '20261214_150001.mp4', buf);
+    const s = session(root, SESSION_START + 500, SESSION_START + 2500);
+    const real = fs.promises.writeFile;
+    fs.promises.writeFile = async (f, ...rest) => { if (String(f).endsWith('session.json.tmp')) throw Object.assign(new Error('EIO'), { code: 'EIO' }); return real(f, ...rest); };
+    let r;
+    try { r = await P.addPhoneVideo({ root, id: s.id, file }); } finally { fs.promises.writeFile = real; }
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'failed');
+    assert.deepEqual(fs.readdirSync(s.dir).sort(), ['session.json']);
+    const again = await P.addPhoneVideo({ root, id: s.id, file });
+    assert.equal(again.ok, true);
+    assert.equal(again.k, 2);
+    assert.deepEqual(fs.readdirSync(s.dir).sort(), ['cam-2.h264', 'cam-2.idx', 'session.json']);
+    fs.rmSync(root, { recursive: true }); fs.rmSync(dir0, { recursive: true });
 });
 
 test('refused against the session: much shorter, another day; a NAL past its sample leaves nothing behind', async () => {

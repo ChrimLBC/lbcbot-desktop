@@ -22,7 +22,7 @@ const { MAX_CAMERAS, INDEX_COLUMNS, sessionDir, indexRow, writeSessionJson } = r
 
 /** Seconds from 1904 (MP4's epoch) to 1970. */
 const MP4_EPOCH_S = 2082844800;
-const LIMIT = Object.freeze({ depth: 12, boxes: 500000, top: 100000, moov: 256 * 1024 * 1024, samples: 4000000, sample: 64 * 1024 * 1024, paramSets: 32 });
+const LIMIT = Object.freeze({ depth: 12, boxes: 500000, top: 100000, moov: 64 * 1024 * 1024, samples: 4000000, sample: 64 * 1024 * 1024, paramSets: 32 });
 /** A video shorter than this share of the session can't be its phone camera. */
 const SHORT_SHARE = 0.5;
 /** The file's dates against the session's: this much slack for a phone clock or a start a little before or after. */
@@ -189,10 +189,12 @@ function samplesOf(buf, stbl, count, fileSize) {
     if (stco) {
         const { p } = full(buf, stco, 4);
         const m = table(stco, p + 4, buf.readUInt32BE(p), 4, 'stco');
+        if (m > LIMIT.samples) throw new PhoneError('bad', `${m} chunks`);
         chunks = Float64Array.from({ length: m }, (_, i) => buf.readUInt32BE(p + 4 + i * 4));
     } else if (co64) {
         const { p } = full(buf, co64, 4);
         const m = table(co64, p + 4, buf.readUInt32BE(p), 8, 'co64');
+        if (m > LIMIT.samples) throw new PhoneError('bad', `${m} chunks`);
         chunks = Float64Array.from({ length: m }, (_, i) => { const x = buf.readBigUInt64BE(p + 4 + i * 8); return x > BigInt(fileSize) ? Infinity : Number(x); });
     } else throw new PhoneError('bad', 'no chunk offsets');
     // Samples to chunks.
@@ -231,7 +233,7 @@ function samplesOf(buf, stbl, count, fileSize) {
         const ct = full(buf, ctts, 4), cn = table(ctts, ct.p + 4, buf.readUInt32BE(ct.p), 8, 'ctts');
         i = 0;
         for (let r = 0; r < cn && i < n; r += 1) {
-            const cnt = buf.readUInt32BE(ct.p + 4 + r * 8), off = ct.v === 1 ? buf.readInt32BE(ct.p + 8 + r * 8) : buf.readUInt32BE(ct.p + 8 + r * 8);
+            const cnt = buf.readUInt32BE(ct.p + 4 + r * 8), off = buf.readInt32BE(ct.p + 8 + r * 8); // (signed in v0 too: muxers write negative offsets there)
             for (let k = 0; k < cnt && i < n; k += 1) { pts[i] += off; i += 1; }
         }
     }
@@ -349,13 +351,14 @@ async function readMp4(file) {
 }
 /** Whether a full box is version 1 (64-bit times). */
 function v8(buf, box) { return box.e - box.s >= 1 && buf[box.s] === 1; }
-/** An MP4 date (seconds since 1904) as ms since 1970; a phone that wrote seconds since 1970 is read as such; 0 is no date. */
+/** An MP4 date (seconds since 1904) as ms since 1970; a phone that wrote seconds since 1970 is read as such; 0, or past 2100, is no date. */
 function dateOf(sec) {
     if (!(sec > 0) || !Number.isFinite(sec)) return null;
     const ms = (sec - MP4_EPOCH_S) * 1000;
-    if (ms > Date.UTC(2000, 0, 1)) return ms;
+    const fair = (x) => x > Date.UTC(2000, 0, 1) && x < Date.UTC(2100, 0, 1);
+    if (fair(ms)) return ms;
     const unix = sec * 1000; // (some muxers wrote 1970's seconds)
-    return unix > Date.UTC(2000, 0, 1) ? unix : null;
+    return fair(unix) ? unix : null;
 }
 
 /* ---- Where the file sits on the session's clock ------------------------------------------------------------------------------------ */
@@ -412,7 +415,7 @@ function checkFits(info, doc, name) {
  */
 function annexB(data, lenSize, key, paramSets) {
     const nals = [];
-    let p = 0, hasSps = false;
+    let p = 0, hasSps = false, hasPps = false;
     while (p < data.length) {
         if (p + lenSize > data.length) throw new PhoneError('bad', 'a NAL length cut short');
         const len = data.readUIntBE(p, lenSize);
@@ -420,11 +423,12 @@ function annexB(data, lenSize, key, paramSets) {
         if (!len || p + len > data.length) throw new PhoneError('bad', 'a NAL past its sample');
         const nal = data.subarray(p, p + len);
         if ((nal[0] & 31) === 7) hasSps = true;
+        if ((nal[0] & 31) === 8) hasPps = true;
         nals.push(nal);
         p += len;
     }
     const parts = [];
-    if (key && !hasSps) for (const ps of paramSets) parts.push(START_CODE, ps);
+    if (key) for (const ps of paramSets) if (((ps[0] & 31) === 7 && !hasSps) || ((ps[0] & 31) === 8 && !hasPps)) parts.push(START_CODE, ps);
     for (const nal of nals) parts.push(START_CODE, nal);
     return Buffer.concat(parts);
 }
@@ -508,10 +512,11 @@ async function addPhoneVideo({ root, id, file, onProgress = () => {}, signal = n
         const videoFile = path.join(dir, `cam-${k}.h264`), indexFile = path.join(dir, `cam-${k}.idx`);
         parts = [`${videoFile}.part`, `${indexFile}.part`];
         await Promise.all(parts.map((p) => fs.promises.rm(p, { force: true })));
-        const src = await fs.promises.open(file, 'r');
-        const out = await fs.promises.open(parts[0], 'wx', 0o600), idx = await fs.promises.open(parts[1], 'wx', 0o600);
-        let written = 0;
+        let src = null, out = null, idx = null, written = 0;
         try {
+            src = await fs.promises.open(file, 'r');
+            out = await fs.promises.open(parts[0], 'wx', 0o600);
+            idx = await fs.promises.open(parts[1], 'wx', 0o600);
             const params = [...v.avc.sps, ...v.avc.pps];
             let pend = [], pendBytes = 0, rows = `# lbcbot-capture index v1 (a phone's own file, remuxed: ts_us its own presentation time; in_hand_ms its placing + ts)\n${INDEX_COLUMNS.join('\t')}\n`;
             const flush = async () => {
@@ -533,13 +538,10 @@ async function addPhoneVideo({ root, id, file, onProgress = () => {}, signal = n
             }
             await flush();
             await out.sync(); await idx.sync();
-        } finally { await Promise.all([src.close(), out.close(), idx.close()]); }
+        } finally { await Promise.all([src, out, idx].map((h) => (h ? h.close().catch(() => {}) : null))); }
         // Named in session.json only once both files are whole (read again: the latest doc).
         const now = await readDoc(dir);
         if (!now || (now.cameras || []).some((c) => c.clock === 'own' || c.k === k)) return refuse('has');
-        await fs.promises.rename(parts[0], videoFile);
-        await fs.promises.rename(parts[1], indexFile);
-        parts = [];
         const fps = v.fps;
         const camera = {
             k, label: 'Phone video', asked: null, got: { width: v.w, height: v.h, frameRate: Math.round(fps) }, codec: v.codec, hardware: null, state: 'on', why: null,
@@ -553,7 +555,16 @@ async function addPhoneVideo({ root, id, file, onProgress = () => {}, signal = n
                 note: 'keeps its own clock: its index times are the file\'s (ts_us), placed at placedAt (ms since 1970, a guess from the file\'s name or date, seconds off); the offline sync fits its offset and rate',
             },
         };
-        await writeSessionJson(dir, { ...now, cameras: [...now.cameras, camera] });
+        // The files take their names, then session.json names them; a failure in between takes both back out (a retry starts clean).
+        try {
+            await fs.promises.rename(parts[0], videoFile);
+            await fs.promises.rename(parts[1], indexFile);
+            await writeSessionJson(dir, { ...now, cameras: [...now.cameras, camera] });
+            parts = [];
+        } catch (e) {
+            parts = [videoFile, indexFile, `${videoFile}.part`, `${indexFile}.part`]; // (free before: freeCamera found no file of k's)
+            throw e;
+        }
         log(`phone video added to ${id} as camera ${k}: ${v.w}x${v.h} ${fps} fps, ${s.n} frames, ${Math.round(v.durationMs)} ms, placed by ${place.by}`);
         onProgress({ phase: 'done', done: 1 });
         return { ok: true, k, camera, line: addedLine(camera) };

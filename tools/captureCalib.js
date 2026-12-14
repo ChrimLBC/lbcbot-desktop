@@ -419,9 +419,9 @@ function motionSync(tracks, { ref = 0, maxLagMs = 600, g = 4, smoothMs = 40, sig
  * A phone's own video is placed on the session clock by its file's date (seconds off), and its clock runs at its own rate (about 50 ppm,
  * ~45 ms over 15 minutes). Its offset against the front is then a line in time, d(a) = d0 + rate·(a - pivot) (a: front session ms), not
  * a constant. The fit: a wide coarse search over the whole session, the offset in windows along it (motion, then again within ±60 ms of
- * the first line), and a robust line through them; the camera's track is then re-timed so its offset is the constant d0, and the solve
- * runs as for any camera. After the solve, the same windows by the epipolar geometry (sharper) fit what's left of the line, and the track
- * is re-timed once more. Cameras on the session's own clock never pass through here: their sync is CAP-4's, unchanged.
+ * the first line), and a robust line through them; the camera's track is then re-timed onto the front's clock (the line taken out; the motion
+ * rate only when its standard error is small), and the solve runs as for any camera. After the solve, two passes by the epipolar geometry
+ * (sharper; 120 ms then 30 ms windows) fit what's left of the line, the track re-timed and the solve refined after each. Cameras on the session's own clock never pass through here: their sync is CAP-4's, unchanged.
  */
 const SYNC_JOINTS = [0, 13, 14, 15, 16, HAND_BASE.l, HAND_BASE.r];
 

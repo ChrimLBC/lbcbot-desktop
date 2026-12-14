@@ -304,7 +304,7 @@ function closePreview(c) {
 
 /** `mode`: 'moves' (the prompter's list) or 'stream' (quiet, while he streams). */
 async function record(mode = 'moves') {
-    if (!included().length || card.running || card.starting) return;
+    if (!included().length || card.running || card.starting || card.phone.busy) return;
     card.mode = mode === 'stream' ? 'stream' : 'moves';
     card.reportId = null; card.report = null;
     if (card.disk && card.disk[card.mode] && card.disk[card.mode].canStart === false) return;
@@ -550,11 +550,11 @@ function paint() {
     rec.classList.toggle('is-running', card.running);
     rec.title = card.running ? 'Stop' : 'Record';
     rec.setAttribute('aria-label', rec.title);
-    rec.disabled = card.starting || card.ending || (!card.running && (!included().length || low));
+    rec.disabled = card.starting || card.ending || (!card.running && card.phone.busy) || (!card.running && (!included().length || low));
     // Stream mode: its own button to start; Stop is the one Stop.
     const sb = $('vt-cap-stream');
     sb.hidden = card.running || card.starting;
-    sb.disabled = card.starting || card.ending || (!card.running && (!included().length || lowStream));
+    sb.disabled = card.starting || card.ending || (!card.running && card.phone.busy) || (!card.running && (!included().length || lowStream));
     $('vt-cap-time').hidden = !card.running;
     ['vt-cap-back', 'vt-cap-pause', 'vt-cap-next-btn'].forEach((id) => { $(id).hidden = !card.running; });
     $('vt-cap-pause').setAttribute('aria-pressed', String(card.p.paused));
