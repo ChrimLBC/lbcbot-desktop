@@ -1382,6 +1382,7 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tile-color) 75%, transparent);
     border-radius: 2px;
 }
+.dash-list__meta.is-note { color: var(--text); }
 .dash-list__meta.is-bad { color: var(--bad); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .ovl-add {

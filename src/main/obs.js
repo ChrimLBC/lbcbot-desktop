@@ -676,20 +676,15 @@ class ObsBridge {
      */
     async createBrowserSource({ sceneName, inputName, url, width, height }) {
         const targetScene = sceneName || this.currentScene;
-        const settings = {
-            url,
-            width: width || 1920,
-            height: height || 1080,
-            // An overlay that keeps rendering while hidden burns GPU for nothing; OBS reloads it when shown.
-            shutdown: true,
-            restart_when_active: false,
-        };
+        const settings = sourceSettings(url, width, height);
 
         // OBS allows one source of a name across the whole collection, whatever scene it is in. So this overlay's source
         // is looked for everywhere: found, it is refreshed (new key, new size) and put in the scene if it isn't there yet.
-        const { inputs = [] } = await this.obs.call('GetInputList');
-        const kinds = new Map(inputs.map((i) => [i.inputName, i.unversionedInputKind || i.inputKind]));
-        let name = inputName;
+        const kinds = await this.inputKinds();
+        // An overlay that was added in halves, and has no background any more: its front half draws all of it, so that is its source.
+        const front = (await this.overlaySources(kinds, url)).find((s) => s.half === 'front');
+        if (front) settings.url = halfUrl(url, 'front');
+        let name = front ? front.name : inputName;
         for (let n = 2; kinds.has(name) && !(await this.showsOverlay(name, kinds.get(name), url)); n += 1) {
             name = `${inputName} (${n})`; // the name is something else's: another overlay named the same, or not a page
         }
@@ -711,6 +706,159 @@ class ObsBridge {
             sceneItemEnabled: true,
         });
         return { created: true, sceneName: targetScene, inputName: name };
+    }
+
+    /**
+     * An overlay with a background, as two browser sources with the game between them: its background behind the game, everything else in front
+     * (the page draws and plays only its own half, by `half` in the URL's packed data).
+     *
+     * A source that shows the whole overlay already becomes the front half: only its page changes, so its name (OBS actions go by it), its place,
+     * its size and its filters stay. The back half goes into every scene that source is in, and first, so an OBS that stops answering midway leaves the
+     * overlay as it was, or with its background twice, never without it; pressing again finishes it.
+     *
+     * Answers createBrowserSource's `{ created, sceneName, inputName }` for the front half, and `behindName`; `game`, whether the scene has a
+     * game to go round; and `leftover`, a source still showing the whole overlay in that scene, which is the streamer's to remove.
+     */
+    async createOverlayHalves({ sceneName, inputName, url, width, height }) {
+        const targetScene = sceneName || this.currentScene;
+        const kinds = await this.inputKinds();
+        const mine = await this.overlaySources(kinds, url);
+        const wholes = mine.filter((s) => s.half == null).map((s) => s.name);
+        const places = await this.placesOf(targetScene, mine.map((s) => s.name));
+        const at = (half) => (mine.find((s) => s.half === half) || {}).name;
+        // Of several that show all of it, the one in this scene.
+        const whole = at('front') ? null : wholes.find((name) => places.get(targetScene).has(name)) || wholes[0];
+        const front = at('front') || whole;
+        const size = (whole && mine.find((s) => s.name === whole).settings) || { width, height };
+        const settings = (half) => sourceSettings(halfUrl(url, half), size.width, size.height);
+        const named = (half) => {
+            const wanted = `${inputName} (${half === 'behind' ? 'behind' : 'in front of'} the game)`;
+            let name = wanted;
+            for (let n = 2; kinds.has(name); n += 1) name = `${wanted} (${n})`;
+            return name;
+        };
+
+        const behindName = at('behind') || named('behind');
+        const scenes = [targetScene, ...[...places].filter(([scene, names]) => scene !== targetScene && whole && names.has(whole)).map(([scene]) => scene)];
+        if (at('behind')) await this.obs.call('SetInputSettings', { inputName: behindName, inputSettings: settings('behind'), overlay: true });
+        let made = Boolean(at('behind'));
+        let game = false;
+        for (const scene of scenes) {
+            if (!places.get(scene).has(behindName)) {
+                const partner = (await this.sceneItems(scene)).find((i) => i.sourceName === front);
+                const shown = !partner || partner.sceneItemEnabled !== false;
+                const { sceneItemId } = made
+                    ? await this.obs.call('CreateSceneItem', { sceneName: scene, sourceName: behindName, sceneItemEnabled: shown })
+                    : await this.obs.call('CreateInput', { sceneName: scene, inputName: behindName, inputKind: 'browser_source', inputSettings: settings('behind'), sceneItemEnabled: shown });
+                made = true;
+                if (partner) await this.placeLike(scene, partner.sceneItemId, sceneItemId);
+            }
+            const found = await this.goBehindGame(scene, behindName);
+            if (scene === targetScene) game = found;
+        }
+
+        const frontName = front || named('front');
+        if (front) {
+            if (!places.get(targetScene).has(front)) {
+                await this.obs.call('CreateSceneItem', { sceneName: targetScene, sourceName: front, sceneItemEnabled: true });
+            }
+            await this.obs.call('SetInputSettings', { inputName: front, inputSettings: settings('front'), overlay: true });
+        } else {
+            await this.obs.call('CreateInput', { sceneName: targetScene, inputName: frontName, inputKind: 'browser_source', inputSettings: settings('front'), sceneItemEnabled: true });
+        }
+        for (const scene of scenes) await this.goInFrontOfGame(scene, frontName);
+
+        const leftover = wholes.find((name) => name !== frontName && places.get(targetScene).has(name)) || null;
+        return { created: !front, sceneName: targetScene, inputName: frontName, behindName, game, leftover };
+    }
+
+    async inputKinds() {
+        const { inputs = [] } = await this.obs.call('GetInputList');
+        return new Map(inputs.map((i) => [i.inputName, i.unversionedInputKind || i.inputKind]));
+    }
+
+    /** The browser sources that show the overlay `url` does: `[{ name, half, settings }]`, `half` null for the whole of it. */
+    async overlaySources(kinds, url) {
+        const wanted = overlayIdOf(url);
+        const found = [];
+        for (const [name, kind] of kinds) {
+            if (kind !== 'browser_source') continue;
+            const { inputSettings } = await this.obs.call('GetInputSettings', { inputName: name });
+            const page = pageOf(inputSettings && inputSettings.url);
+            if (wanted != null && page && page.overlayId === wanted) found.push({ name, half: page.half, settings: inputSettings });
+        }
+        return found;
+    }
+
+    /** A scene's items, bottom first. */
+    async sceneItems(sceneName, request = 'GetSceneItemList') {
+        const { sceneItems = [] } = await this.obs.call(request, { sceneName });
+        return [...sceneItems].sort((a, b) => (a.sceneItemIndex || 0) - (b.sceneItemIndex || 0));
+    }
+
+    /** What is inside a group or a scene shown in a scene: one level, which is where people put a game with its border. */
+    async inside(item) {
+        if (item.isGroup) return this.sceneItems(item.sourceName, 'GetGroupSceneItemList');
+        return item.sourceType === 'OBS_SOURCE_TYPE_SCENE' ? this.sceneItems(item.sourceName) : [];
+    }
+
+    /** Which of `names` each scene has, itself or in a group: a Map of scene to Set, `sceneName` always in it. */
+    async placesOf(sceneName, names) {
+        const places = new Map([[sceneName, new Set()]]);
+        if (!names.length) return places;
+        const { scenes = [] } = await this.obs.call('GetSceneList');
+        for (const scene of new Set([sceneName, ...scenes.map((s) => s.sceneName)])) {
+            const has = new Set();
+            for (const item of await this.sceneItems(scene)) {
+                [item, ...(item.isGroup ? await this.inside(item) : [])].forEach((i) => { if (names.includes(i.sourceName)) has.add(i.sourceName); });
+            }
+            places.set(scene, has);
+        }
+        return places;
+    }
+
+    /** A scene's items with what each captures: 0 a game, 1 a window, a screen or another PC, 2 a camera or a capture card, null anything else. */
+    async withCaptures(sceneName) {
+        const items = await this.sceneItems(sceneName);
+        const out = [];
+        for (const item of items) {
+            const tiers = [item, ...await this.inside(item)].map((i) => captureTier(i.inputKind)).filter((t) => t != null);
+            out.push({ ...item, tier: tiers.length ? Math.min(...tiers) : null });
+        }
+        return out;
+    }
+
+    /** Move a source below everything the scene captures, or to the bottom when it captures nothing. Answers whether it captures something. */
+    async goBehindGame(sceneName, sourceName) {
+        const items = await this.withCaptures(sceneName);
+        const now = items.findIndex((i) => i.sourceName === sourceName);
+        const lowest = items.findIndex((i) => i.tier != null);
+        const to = Math.max(0, lowest);
+        if (now > to) await this.obs.call('SetSceneItemIndex', { sceneName, sceneItemId: items[now].sceneItemId, sceneItemIndex: to });
+        return lowest >= 0;
+    }
+
+    /** Move a source above the game: the topmost game capture, or window or screen, or camera, the first of those the scene has. */
+    async goInFrontOfGame(sceneName, sourceName) {
+        const items = await this.withCaptures(sceneName);
+        const now = items.findIndex((i) => i.sourceName === sourceName);
+        const best = Math.min(...items.map((i) => (i.tier == null ? Infinity : i.tier)));
+        const highest = items.reduce((top, i, n) => (i.tier === best ? n : top), -1);
+        if (now >= 0 && now < highest) await this.obs.call('SetSceneItemIndex', { sceneName, sceneItemId: items[now].sceneItemId, sceneItemIndex: highest });
+    }
+
+    /** Put a new item where another is (moved, scaled, cropped). Only looks: OBS refusing it is no reason to stop. */
+    async placeLike(sceneName, fromId, toId) {
+        try {
+            const { sceneItemTransform: t } = await this.obs.call('GetSceneItemTransform', { sceneName, sceneItemId: fromId });
+            const keys = ['positionX', 'positionY', 'rotation', 'scaleX', 'scaleY', 'alignment', 'cropLeft', 'cropTop', 'cropRight', 'cropBottom'];
+            // (OBS refuses bounds of no size, which is what an item without any reports.)
+            if (t.boundsType && t.boundsType !== 'OBS_BOUNDS_NONE') keys.push('boundsType', 'boundsAlignment', 'boundsWidth', 'boundsHeight');
+            const sceneItemTransform = Object.fromEntries(keys.filter((k) => t[k] != null).map((k) => [k, t[k]]));
+            await this.obs.call('SetSceneItemTransform', { sceneName, sceneItemId: toId, sceneItemTransform });
+        } catch (error) {
+            this.onLog(`Could not place the background like the overlay in "${sceneName}": ${error.message}`);
+        }
     }
 
     /** Whether the input is a browser source of the overlay `url` shows. One whose page can't be read as an overlay's isn't ours to change. */
@@ -743,14 +891,66 @@ class ObsBridge {
     }
 }
 
-/** The overlay a component-view URL shows, from its packed `data`; null for any other page. */
-function overlayIdOf(url) {
+/** What a component-view URL packs in its `data` (put in the URL as it is, so a '+' in it is a '+'), or null for any other page. */
+function packedIn(url) {
     try {
-        const data = JSON.parse(Buffer.from(new URL(url).searchParams.get('data'), 'base64').toString());
-        return data.overlayId == null ? null : String(data.overlayId);
+        const data = JSON.parse(Buffer.from(new URL(url).searchParams.get('data').replace(/ /g, '+'), 'base64').toString());
+        return data && typeof data === 'object' ? data : null;
     } catch {
         return null;
     }
+}
+
+/** The overlay a URL shows and which half of it (`behind`, `front`, or null for the whole), or null for any other page. */
+function pageOf(url) {
+    const data = packedIn(url);
+    if (!data || data.overlayId == null) return null;
+    return { overlayId: String(data.overlayId), half: data.half === 'behind' || data.half === 'front' ? data.half : null };
+}
+
+function overlayIdOf(url) {
+    const page = pageOf(url);
+    return page && page.overlayId;
+}
+
+/** An overlay's URL for one half of it. */
+function halfUrl(url, half) {
+    const data = Buffer.from(JSON.stringify({ ...packedIn(url), half })).toString('base64');
+    return url.replace(/([?&]data=)[^&#]*/, (_, key) => key + encodeURIComponent(data));
+}
+
+function sourceSettings(url, width, height) {
+    return {
+        url,
+        width: width || 1920,
+        height: height || 1080,
+        // An overlay that keeps rendering while hidden burns GPU for nothing; OBS reloads it when shown.
+        shutdown: true,
+        restart_when_active: false,
+    };
+}
+
+/** OBS's kinds of capture, likeliest to be the game first. (Whole names' starts: `wasapi_process_output_capture` is sound.) */
+const CAPTURES = [
+    /^(game_capture|syphon-input)/,
+    /^(window_capture|monitor_capture|display_capture|screen_capture|xcomposite_input|xshm_input|pipewire-(desktop|screen|window)-capture|ndi_source)/,
+    /^(dshow_input|v4l2_input|av_capture_input|macos-avcapture|decklink-input)/,
+];
+function captureTier(kind) {
+    const tier = CAPTURES.findIndex((k) => k.test(kind || ''));
+    return tier < 0 ? null : tier;
+}
+
+/** Whether an overlay (as GET /users/overlay has it) has a Background or a 3D Scene, hidden ones too: then it goes in as two halves. */
+function hasBackground(widgets) {
+    return (Array.isArray(widgets) ? widgets : []).some((w) => {
+        try {
+            const { background } = JSON.parse(w.effectConfig);
+            return w.widgetType === 'FRAME' && Boolean(background) && typeof background === 'object';
+        } catch {
+            return false;
+        }
+    });
 }
 
 function round(value, places) {
@@ -770,4 +970,4 @@ function watchSpan(seconds) {
     return Math.min(Number.isFinite(asked) && asked > 0 ? asked : WATCH_DEFAULT_SECONDS, WATCH_MAX_SECONDS);
 }
 
-module.exports = { ObsBridge, retryDelay, watchSpan, STREAM_STATES, STATS_EVERY_MS };
+module.exports = { ObsBridge, hasBackground, retryDelay, watchSpan, STREAM_STATES, STATS_EVERY_MS };

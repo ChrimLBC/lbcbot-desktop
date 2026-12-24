@@ -262,6 +262,9 @@ test("a source's overlay from its URL ('+' in the base64 kept); anything else no
     const plus = Buffer.from(JSON.stringify({ key: '~~~', overlayId: '5' })).toString('base64');
     assert.ok(plus.includes('+'));
     assert.equal(overlayIdOf(`https://lbcbot.com/component-view?componentType=OVERLAY&data=${plus}`), '5');
+    // One in two halves round the game: the avatar is in the front one, so the back one never has frames sent for it.
+    const half = (h) => `https://lbcbot.com/component-view?componentType=OVERLAY&data=${encodeURIComponent(Buffer.from(JSON.stringify({ key: 'k', overlayId: 7, half: h })).toString('base64'))}`;
+    assert.deepEqual([overlayIdOf(half('front')), overlayIdOf(half('behind'))], ['7', null]);
     for (const bad of ['', 'https://twitch.tv', 'https://lbcbot.com/component-view?componentType=CHAT&data=e30=', urlOf({ evil: 1 }), 'not a url', null]) {
         assert.equal(overlayIdOf(bad), null);
     }

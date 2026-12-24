@@ -2178,9 +2178,9 @@ function registerIpc() {
 
     /**
      * One-click overlay setup: mint a scoped overlay key, build the component-view URL, and hand it straight to OBS.
-     * The URL is never shown or copied anywhere.
+     * The URL is never shown or copied anywhere. An overlay with a background goes in as two sources, round the game.
      */
-    ipcMain.handle('add-overlay-to-obs', async (_event, { overlayId, overlayName, sceneName, width, height }) => {
+    ipcMain.handle('add-overlay-to-obs', async (_event, { overlayId, overlayName, sceneName, width, height, widgets }) => {
         const target = obs.first;
         if (!target || !target.connected) {
             return { ok: false, error: 'Not connected to OBS.' };
@@ -2196,14 +2196,15 @@ function registerIpc() {
         const url = `${siteUrl}/component-view?isComponentView=true&componentType=OVERLAY&data=${payload}`;
 
         try {
-            const result = await target.createBrowserSource({
+            const halves = hasBackground(widgets);
+            const result = await target[halves ? 'createOverlayHalves' : 'createBrowserSource']({
                 sceneName,
                 inputName: `LBCBot - ${overlayName || overlayId}`,
                 url,
                 width,
                 height,
             });
-            log(`${result.created ? 'Created' : 'Reused'} browser source "${result.inputName}" in "${result.sceneName}".`);
+            log(`${result.created ? 'Created' : 'Reused'} browser source "${result.inputName}" in "${result.sceneName}"${halves ? `, with "${result.behindName}" behind the game` : ''}.`);
             return { ok: true, ...result };
         } catch (error) {
             return { ok: false, error: error.message };

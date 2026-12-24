@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { ObsBridge, retryDelay } = require('../src/main/obs');
+const { ObsBridge, hasBackground, retryDelay } = require('../src/main/obs');
 const discovery = require('../src/main/obsdiscovery');
 
 /** An obs-websocket-js stand-in: `connectResults` are what each connect() does in turn ('ok', or an error). */
@@ -554,4 +554,136 @@ test('a name taken by another overlay or another kind of source is left alone', 
     assert.equal((await add()).inputName, 'LBCBot - Main (3)');
     assert.deepEqual([(await add()).created, client.scenes.Chat], [false, ['LBCBot - Main (3)']]);
     assert.equal(client.inputs.get('LBCBot - Main').settings.url, overlayUrl('a1', 'k1'));
+});
+
+/** That OBS with an order to its scenes, as the real one has: items bottom first, each with its place, and groups. */
+class LayersClient extends FakeClient {
+    constructor(scenes, inputs = {}) {
+        super();
+        this.next = 1;
+        this.inputs = new Map(Object.entries(inputs));
+        this.scenes = Object.fromEntries(Object.entries(scenes).map(([scene, names]) => [scene, names.map((n) => this.item(n))]));
+        this.sent = [];
+    }
+
+    item(sourceName) { return { sourceName, sceneItemId: this.next++, sceneItemEnabled: true, transform: { positionX: 0, scaleX: 1, boundsType: 'OBS_BOUNDS_NONE', boundsWidth: 0 } }; }
+
+    listed(scene) {
+        return this.scenes[scene].map((i, sceneItemIndex) => ({
+            sceneItemId: i.sceneItemId, sceneItemEnabled: i.sceneItemEnabled, sourceName: i.sourceName, sceneItemIndex,
+            inputKind: this.inputs.has(i.sourceName) ? this.inputs.get(i.sourceName).kind : null,
+            sourceType: this.scenes[i.sourceName] ? 'OBS_SOURCE_TYPE_SCENE' : 'OBS_SOURCE_TYPE_INPUT', isGroup: /^Group/.test(i.sourceName),
+        })).reverse(); // (whatever order OBS lists them in, sceneItemIndex says)
+    }
+
+    async call(name, req = {}) {
+        this.sent.push([name, req]);
+        if (this.fail && this.fail(name, req)) throw new Error('OBS went away');
+        const scene = this.scenes[req.sceneName];
+        const found = scene && scene.find((i) => i.sceneItemId === req.sceneItemId);
+        if (name === 'GetInputList') return { inputs: [...this.inputs].map(([inputName, i]) => ({ inputName, inputKind: i.kind })) };
+        if (name === 'GetInputSettings') return { inputSettings: this.inputs.get(req.inputName).settings };
+        if (name === 'GetSceneList') return { scenes: Object.keys(this.scenes).filter((s) => !/^Group/.test(s)).map((sceneName) => ({ sceneName })) };
+        if (name === 'GetSceneItemList' || name === 'GetGroupSceneItemList') {
+            if (/^Group/.test(req.sceneName) !== (name === 'GetGroupSceneItemList')) throw new Error('The specified source is not a scene.');
+            return { sceneItems: this.listed(req.sceneName) };
+        }
+        if (name === 'GetSceneItemTransform') return { sceneItemTransform: found.transform };
+        if (name === 'SetSceneItemTransform') Object.assign(found.transform, req.sceneItemTransform);
+        if (name === 'SetSceneItemIndex') { scene.splice(scene.indexOf(found), 1); scene.splice(req.sceneItemIndex, 0, found); }
+        if (name === 'SetInputSettings') Object.assign(this.inputs.get(req.inputName).settings, req.inputSettings);
+        if (name === 'CreateInput' || name === 'CreateSceneItem') {
+            if (name === 'CreateInput') {
+                if (this.inputs.has(req.inputName)) throw new Error('A source already exists by that input name.');
+                this.inputs.set(req.inputName, { kind: req.inputKind, settings: { ...req.inputSettings } });
+            }
+            const item = { ...this.item(req.inputName || req.sourceName), sceneItemEnabled: req.sceneItemEnabled };
+            scene.push(item);
+            return { sceneItemId: item.sceneItemId };
+        }
+        return {};
+    }
+
+    names(scene) { return this.scenes[scene].map((i) => i.sourceName); }
+
+    page(name) { return JSON.parse(Buffer.from(new URL(this.inputs.get(name).settings.url).searchParams.get('data'), 'base64').toString()); }
+}
+const BACK = 'LBCBot - Main (behind the game)';
+const FRONT = 'LBCBot - Main (in front of the game)';
+const kind = (k) => ({ kind: k, settings: {} });
+const shows = (overlayId, more = {}) => ({ kind: 'browser_source', settings: { url: overlayUrl(overlayId, 'old'), ...more } });
+const inHalves = (client, sceneName = 'Game') => makeBridge(client).bridge.createOverlayHalves({ sceneName, inputName: 'LBCBot - Main', url: overlayUrl('a1', 'new'), width: 1920, height: 1080 });
+
+test('an overlay with a Background or a 3D Scene goes in as two halves; no other does', () => {
+    const frame = (cfg) => ({ widgetType: 'FRAME', effectConfig: JSON.stringify(cfg) });
+    assert.equal(hasBackground([{ widgetType: 'CHAT' }, { ...frame({ background: {} }), visible: false }]), true);
+    assert.equal(hasBackground([frame({ type: 'FIRE' }), { widgetType: 'FRAME', effectConfig: '{not json' }, { ...frame({ background: {} }), widgetType: 'TEXT' }, null]), false);
+    assert.equal(hasBackground(undefined), false);
+});
+
+test('two halves go round the game: the background just below it, the rest above it, each with its own page', async () => {
+    const client = new LayersClient({ Game: ['Wallpaper', 'Elden Ring', 'Webcam'] }, { Wallpaper: kind('image_source'), 'Elden Ring': kind('game_capture'), Webcam: kind('dshow_input') });
+    const result = await inHalves(client);
+    assert.deepEqual(client.names('Game'), ['Wallpaper', BACK, 'Elden Ring', 'Webcam', FRONT]);
+    assert.deepEqual([client.page(BACK), client.page(FRONT)], [{ key: 'new', overlayId: 'a1', half: 'behind' }, { key: 'new', overlayId: 'a1', half: 'front' }]);
+    assert.deepEqual(result, { created: true, sceneName: 'Game', inputName: FRONT, behindName: BACK, game: true, leftover: null });
+    // Again, moved by hand meanwhile but still round the game: nothing is added and nothing moves.
+    client.scenes.Game.reverse();
+    client.scenes.Game = [client.scenes.Game[3], client.scenes.Game[4], client.scenes.Game[2], client.scenes.Game[0], client.scenes.Game[1]];
+    const as = client.names('Game');
+    assert.equal((await inHalves(client)).created, false);
+    assert.deepEqual([client.names('Game'), client.inputs.size], [as, 5]);
+});
+
+test('a source showing the whole overlay becomes the front half, and its background joins it wherever it is', async () => {
+    const client = new LayersClient({ Game: ['Alerts', 'Cap'], Chat: ['Window', 'Group 1', 'Alerts'], Other: ['Cap'], 'Group 1': ['Cap'] },
+        { Alerts: shows('a1', { width: 1280, height: 720, css: 'mine' }), Cap: kind('game_capture'), Window: kind('window_capture') });
+    client.scenes.Chat[2].transform = { positionX: 40, scaleX: 0.5, boundsType: 'OBS_BOUNDS_NONE', boundsWidth: 0 };
+    client.scenes.Chat[2].sceneItemEnabled = false;
+    const result = await inHalves(client);
+    assert.deepEqual([result.inputName, result.created, result.leftover], ['Alerts', false, null]);
+    assert.deepEqual([client.names('Game'), client.names('Chat'), client.names('Other')], [[BACK, 'Cap', 'Alerts'], [BACK, 'Window', 'Group 1', 'Alerts'], ['Cap']]);
+    const { css, width } = client.inputs.get('Alerts').settings;
+    assert.deepEqual([client.page('Alerts').half, css, width, client.inputs.get(BACK).settings.width], ['front', 'mine', 1280, 1280]);
+    // Where the overlay was put, and hidden where it's hidden. (OBS refuses the no-size bounds it reports itself.)
+    const back = client.scenes.Chat[0];
+    assert.deepEqual([back.transform.positionX, back.transform.scaleX, back.sceneItemEnabled], [40, 0.5, false]);
+    assert.ok(client.sent.filter(([n]) => n === 'SetSceneItemTransform').every(([, r]) => !('boundsWidth' in r.sceneItemTransform)));
+});
+
+test('an OBS that stops midway leaves the whole overlay showing, and pressing again finishes', async () => {
+    const client = new LayersClient({ Game: ['Cap', 'LBCBot - Main'] }, { 'LBCBot - Main': shows('a1'), Cap: kind('monitor_capture') });
+    client.fail = (name, req) => name === 'SetInputSettings' && req.inputName === 'LBCBot - Main';
+    await assert.rejects(inHalves(client), /went away/);
+    assert.equal(client.page('LBCBot - Main').half, undefined);
+    client.fail = null;
+    await inHalves(client);
+    assert.deepEqual([client.names('Game'), client.page('LBCBot - Main').half], [[BACK, 'Cap', 'LBCBot - Main'], 'front']);
+});
+
+test('no game in the scene, one inside a group, and a second source of the whole overlay are each told', async () => {
+    const none = new LayersClient({ Game: ['Mic', 'Logo'] }, { Mic: kind('wasapi_process_output_capture'), Logo: kind('image_source') });
+    assert.equal((await inHalves(none)).game, false);
+    assert.deepEqual(none.names('Game'), [BACK, 'Mic', 'Logo', FRONT]);
+    const grouped = new LayersClient({ Game: ['Logo', 'Group 1'], 'Group 1': ['Border', 'Cap'] }, { Logo: kind('image_source'), Border: kind('image_source'), Cap: kind('game_capture') });
+    assert.equal((await inHalves(grouped)).game, true);
+    assert.deepEqual(grouped.names('Game'), ['Logo', BACK, 'Group 1', FRONT]);
+    const twice = new LayersClient({ Game: ['Cap', 'One', 'Two'] }, { One: shows('a1'), Two: shows('a1'), Cap: kind('game_capture') });
+    const result = await inHalves(twice);
+    assert.deepEqual([result.inputName, result.leftover, twice.page('Two').half], ['One', 'Two', undefined]);
+});
+
+test('an overlay inside a group is not added to that scene again', async () => {
+    const client = new LayersClient({ Game: ['Cap', 'Group 1'], 'Group 1': ['Alerts'] }, { Alerts: shows('a1'), Cap: kind('game_capture') });
+    await inHalves(client);
+    await inHalves(client);
+    assert.deepEqual([client.names('Game'), client.names('Group 1'), client.page('Alerts').half], [[BACK, 'Cap', 'Group 1'], ['Alerts'], 'front']);
+});
+
+test('an overlay whose background was taken away keeps its front half, which shows all of it', async () => {
+    const client = new LayersClient({ Game: ['Cap'] }, { Cap: kind('game_capture') });
+    await inHalves(client);
+    const { bridge } = makeBridge(client);
+    const result = await bridge.createBrowserSource({ sceneName: 'Game', inputName: 'LBCBot - Main', url: overlayUrl('a1', 'newer') });
+    assert.deepEqual([result.inputName, client.page(FRONT), client.inputs.size], [FRONT, { key: 'newer', overlayId: 'a1', half: 'front' }, 3]);
 });

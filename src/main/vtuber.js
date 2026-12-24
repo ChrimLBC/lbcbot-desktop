@@ -141,7 +141,7 @@ function makeMoods({ easeMs = MOOD_EASE_MS, now = Date.now } = {}) {
 
 /**
  * The overlay a browser source shows, from its URL (index.js's add-overlay-to-obs: component-view, `data` = base64 JSON with overlayId, put in
- * the URL as it is, so a '+' in it is a '+'), or null. The URL carries the overlay's key: only the id is kept, nothing else is logged or sent.
+ * the URL as it is, so a '+' in it is a '+'), or null. (The half behind the game has no avatar, so it shows none.) The URL carries the overlay's key: only the id is kept, nothing else is logged or sent.
  */
 const overlayIdOf = (url) => {
     try {
@@ -149,7 +149,8 @@ const overlayIdOf = (url) => {
         if (u.length > 8192 || !/[?&]componentType=OVERLAY(?:&|#|$)/.test(u)) return null;
         const m = /[?&]data=([^&#]*)/.exec(u);
         if (!m || !m[1]) return null;
-        const id = JSON.parse(Buffer.from(decodeURIComponent(m[1]).replace(/ /g, '+'), 'base64').toString('utf8')).overlayId;
+        const { overlayId: id, half } = JSON.parse(Buffer.from(decodeURIComponent(m[1]).replace(/ /g, '+'), 'base64').toString('utf8'));
+        if (half === 'behind') return null;
         return (typeof id === 'string' && id.length <= 64) || Number.isSafeInteger(id) ? String(id) : null;
     } catch {
         return null;

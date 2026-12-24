@@ -1432,6 +1432,13 @@ async function openSceneMenu(button, onScene, fromKeyboard) {
     if (first && fromKeyboard) first.focus();
 }
 
+/** What to say under an overlay added in halves (obs.js createOverlayHalves), or null for one added whole. */
+function halvesNote({ behindName, game, leftover }) {
+    if (!behindName) return null;
+    if (leftover) return `Added in two parts. Remove “${leftover}” from this scene, or it shows and sounds twice.`;
+    return game ? 'Its background is behind the game, the rest in front.' : 'No game in this scene yet. Put the game between the two new sources.';
+}
+
 /** One overlay card: its widgets in miniature, name and size, and Add to scene. */
 function overlayCard(overlay) {
     const name = overlay.name || `Overlay ${overlay.overlayId}`;
@@ -1500,17 +1507,24 @@ function overlayCard(overlay) {
         clearTimeout(resetTimer);
         add.disabled = true;
         add.querySelector('span').textContent = 'Adding…';
+        let note = null;
         const result = await window.lbcbot.addOverlayToObs({
             overlayId: overlay.overlayId,
             overlayName: overlay.name,
             sceneName,
             width: overlay.canvasWidth,
             height: overlay.canvasHeight,
+            widgets: (Array.isArray(overlay.widgets) ? overlay.widgets : []).map((w) => ({ widgetType: w && w.widgetType, effectConfig: w && w.effectConfig })),
         });
         // Feedback on the button pressed; a failure's reason on the card's own second line, where it is seen.
         if (result && result.ok) {
             add.innerHTML = `${TICK_SVG}<span>Added</span>`;
             add.classList.add('is-done');
+            note = halvesNote(result);
+            if (note) {
+                meta.textContent = note;
+                meta.classList.add('is-note');
+            }
         } else {
             const why = (result && result.error) || 'unknown error';
             add.querySelector('span').textContent = 'Failed';
@@ -1523,9 +1537,9 @@ function overlayCard(overlay) {
         resetTimer = setTimeout(() => {
             idle();
             meta.textContent = metaText;
-            meta.classList.remove('is-bad');
+            meta.classList.remove('is-bad', 'is-note');
             meta.title = '';
-        }, result && result.ok ? 2000 : 5000);
+        }, result && result.ok && !note ? 2000 : note ? 10000 : 5000);
     }, event.detail === 0));
 
     foot.append(titles, add);
