@@ -42,7 +42,7 @@
         const period = 1e6 / fps;
         let t0 = null, last = 0, n = 0, onTime = 0, skip = true, tries = 0, able = true, said = null, run = 0, sum = 0;
         // `before`: the pace that made it set, until judged; `kept`: the pace it was left at, once it helped.
-        let before = 0, kept = 0;
+        let before = 0, kept = 0, helped = false;
         const again = (ts) => { t0 = ts; last = ts; n = 0; onTime = 0; };
         return {
             set(ok) { if (!ok) { able = false; before = 0; } },
@@ -62,7 +62,11 @@
                 if (Math.abs(run) < PACE.windows) return null;
                 const slow = run < 0, pace = sum / Math.abs(run);
                 let act = null;
-                if (before && slow && pace < PACE.gain * before) { act = 'back'; able = false; } else if (before) kept = pace;
+                if (before && slow && pace < PACE.gain * before) {
+                    // (Once it has helped, a slow spell after is something else: the short exposure stays.)
+                    able = false;
+                    if (!helped) act = 'back';
+                } else if (before) { kept = pace; helped = true; }
                 else if (slow && !lost && able && tries < PACE.tries && (!kept || pace * PACE.gain < kept)) act = 'set';
                 before = 0;
                 if (act === 'set') { before = pace; kept = 0; tries += 1; }

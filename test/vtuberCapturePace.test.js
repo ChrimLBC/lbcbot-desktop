@@ -56,6 +56,13 @@ test('timestamps in steps of 16 ms, as his C920 gives them, read as slow', () =>
     assert.strictEqual(acts[0], 'set');
 });
 
+test('once it has helped, a slow spell later never puts the old exposure back', () => {
+    const r = drive(60, (cam, t) => (t > 20 && t < 30 ? 15 : cam.set ? 30 : 17.9));
+    assert.ok(!r.acts.includes('back'));
+    assert.strictEqual(r.cam.set, true);
+    assert.strictEqual(r.said.at(-1).slow, false);
+});
+
 test('faster but not yet at its rate: the short exposure stays', () => {
     const r = drive(60, (cam) => (cam.set ? 24 : 17));
     assert.deepStrictEqual(r.acts, ['set']);
