@@ -751,6 +751,28 @@ test('OBS stuck with frames in flight, or a sleep: the ones it was stuck on are 
     v.stop();
 });
 
+test('an OBS that slows down until every answer is over 2 s old: the figure from when it was quick goes', async () => {
+    const { v, client, flush, tick } = setup({ obsOptions: { hold: true } });
+    await v.start();
+    await flush();
+    let n = 0;
+    const send = () => { n += 1; assert.equal(v.frame(FACE, readAt(n, v.now(), 20)), 'sent'); };
+    for (let k = 0; k < 20; k += 1) { send(); tick(6); client.answer(); await flush(); tick(40); }
+    assert.deepEqual([v.timing().medianMs, v.timing().agedMs], [6, 20]);
+    // (Slower bit by bit, or the times would be read afresh by themselves: answered after 0.85 s, 1.7 s, then 2.55 s each, and never 2 s without one.)
+    const oldest = async () => { client.held.splice(0, 1)[0]({}); await flush(); };
+    send(); tick(850); send(); await oldest(); tick(850); send(); tick(850); await oldest();
+    assert.equal(v.timing().agedMs, 20, 'slower, and still known');
+    send(); tick(850); send(); tick(850);
+    for (let k = 0; k < 6; k += 1) { await oldest(); send(); tick(850); }
+    assert.equal(v.timing().agedMs, null);
+    // Quick again: read afresh.
+    client.answer(); await flush();
+    for (let k = 0; k < 3; k += 1) { send(); tick(9); client.answer(); await flush(); tick(40); }
+    assert.deepEqual([v.timing().medianMs, v.timing().agedMs], [9, 20]);
+    v.stop();
+});
+
 test('a frame no OBS had room for says no age in the record: it never went', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vt-record-'));
     const { v, flush, tick } = setup({ record: { dir, app: {} }, obsOptions: { hold: true } });

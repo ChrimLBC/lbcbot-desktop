@@ -618,13 +618,14 @@ class Vtuber {
 
     /**
      * An OBS answered a frame sent at `t0` (mono: the computer's clock may be set meanwhile), `ag` ms old as it went (`times`: that OBS's). After
-     * a quiet spell they're read afresh: its network may be another. The frames it was stuck on, or the computer slept on, say nothing of the next.
+     * a quiet spell they're read afresh: its network may be another. The frames it was stuck on, or the computer slept on, say nothing of the next,
+     * and aren't an OBS that answers: slowed down past that, how long frames take isn't known any more, whatever it was before.
      */
     note(times, t0, ag) {
         const at = this.mono();
         if (at - times.answeredAt > QUIET_MS) { times.rtts = []; times.ages = []; }
-        times.answeredAt = at;
         if (at - t0 > QUIET_MS) return;
+        times.answeredAt = at;
         for (const [list, ms] of [[times.rtts, at - t0], [times.ages, ag]]) {
             if (ms === undefined) continue;
             list.push(ms);
