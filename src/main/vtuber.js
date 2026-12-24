@@ -4,6 +4,7 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const { performance } = require('perf_hooks');
 const { makeRecordRing, cleanReading, cleanNames, writeRecord } = require('./vtuberRecord');
+const { OtherTracker, cleanOther } = require('./vtuberOther');
 
 /**
  * The VTuber page's main half (HANDOFF-vtuber step 4 part 2, VT-9): the frames the page's face tracker makes go out to OBS, to the overlays
@@ -27,6 +28,9 @@ const { makeRecordRing, cleanReading, cleanNames, writeRecord } = require('./vtu
  *
  * <p>The record (VT-25c, vtuberRecord.js): while it tracks, the last two minutes of frames are kept here, each with the reading the page made
  * it from and what became of it; "Save the last 2 minutes" (the page's button, or its own hotkey) writes them to the app's data folder.
+ *
+ * <p>Another tracker (VT-36, vtuberOther.js): with its switch on, another app's face, head or arms take the webcam's place in the frame. Off,
+ * there is no socket, no timer and nothing of it in the way.
  */
 
 const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
@@ -90,6 +94,8 @@ const cleanSettings = (raw, readCalibration) => {
         smile: r.smile === true,
         arms: typeof r.arms === 'boolean' ? r.arms : ARMS_DEFAULT,
         hands: typeof r.hands === 'boolean' ? r.hands : HANDS_DEFAULT,
+        // (Another tracker's, VT-36: only once it's been set.)
+        ...(r.other ? { other: cleanOther(r.other) } : {}),
     };
 };
 
@@ -327,7 +333,7 @@ class ShownWatch {
 class Vtuber {
     constructor({ bridges, readFollowing, shortcuts, load = () => ({}), save = () => {}, onStatus = () => {}, onLog = () => {},
         now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, importShared = defaultImport, record = null, onRecord = () => {},
-        mono = () => performance.now() }) {
+        mono = () => performance.now(), other = {} }) {
         Object.assign(this, { bridges, readFollowing, shortcuts, load, save, onStatus, onLog, now, setTimer, clearTimer, importShared, record, onRecord, mono });
         /** The last two minutes' frames, while tracking (the record); the save writing now, if one is. */
         this.ring = makeRecordRing();
@@ -351,6 +357,11 @@ class Vtuber {
         this.shared = null;
         this.sent = 0;
         this.rtts = [];
+        // (Another tracker, VT-36. `other`: a test's own door. Its own frames go out only while tracking, and only with no webcam frame to go with.)
+        this.other = new OtherTracker({
+            now, setTimer, clearTimer, onLog, ...other, shared: () => this.shared, onStatus: () => this.publish(),
+            onFrame: () => { const f = this.tracking && this.shared && this.other.alone(); if (f) this.send(f); },
+        });
     }
 
     /** The web app's frame format and calibration check (src/shared), loaded once. */
@@ -379,8 +390,10 @@ class Vtuber {
             ...(typeof p.arms === 'boolean' ? { arms: p.arms } : {}),
             ...(typeof p.hands === 'boolean' ? { hands: p.hands } : {}),
             hotkeys: { ...now.hotkeys, ...(p.hotkeys && typeof p.hotkeys === 'object' ? p.hotkeys : {}) },
+            other: p.other && typeof p.other === 'object' ? { ...(now.other || {}), ...p.other } : now.other,
         }, readCalibration);
         this.save(next);
+        if (p.other && next.other) this.other.set(next.other);
         if (this.tracking && ['calibration', 'smile', 'arms', 'hands'].some((k) => Object.prototype.hasOwnProperty.call(p, k))) {
             this.ring.event('settings', settingsOf(next), this.mono());
             this.tapEvent('settings', settingsOf(next));
@@ -388,6 +401,26 @@ class Vtuber {
         if (this.tracking && p.hotkeys) this.registerHotkeys(next.hotkeys);
         this.publish();
         return next;
+    }
+
+    /** The page is there: another tracker's door opens, if its switch is on. */
+    async otherHere() {
+        const { other } = await this.settings();
+        if (other) this.other.set(other);
+        this.other.here(true);
+        return this.status;
+    }
+
+    /** The other tracker's head as it is now is straight ahead. Answers the settings, or null: no head is coming from it. */
+    async lookAhead() {
+        const zero = this.other.ahead();
+        return zero ? this.update({ other: { zero } }) : null;
+    }
+
+    /** The page is gone (closed, crashed, or the app quitting): as Stop, and the other tracker's door shuts. */
+    gone() {
+        this.other.here(false);
+        return this.stop();
     }
 
     /** Start, unless a Stop came after `gen` was read (index.js reads it before asking the system for the camera). */
@@ -498,7 +531,7 @@ class Vtuber {
         const r = reading === undefined ? null : cleanReading(reading);
         if (r && reading.names !== undefined) { const names = cleanNames(reading.names); if (names) this.ring.names = names; }
         const kept = r ? { ...r, at: this.mono(), result: '', frame: null, rtt: null } : null;
-        const result = this.send(raw, kept);
+        const result = this.send(this.other.on ? this.other.withWebcam(raw) : raw, kept);
         if (kept) {
             kept.result = result;
             this.ring.push(kept);
@@ -628,6 +661,7 @@ class Vtuber {
             shown: [...this.watches].filter(([, w]) => w.shown.length).map(([bridge, w]) => ({ obs: (bridge.name && bridge.name()) || bridge.status.host || 'OBS', sources: w.shown })),
             mood: this.moods.on,
             hotkeys: { ...this.registered },
+            other: this.other.status,
         };
     }
 

@@ -102,6 +102,12 @@ contextBridge.exposeInMainWorld('lbcbot', {
                 return () => ipcRenderer.removeListener('vtuber-capture-thumb', listener);
             },
         },
+        // Another tracker (VT-36): the page is there; try its port again; its head as it is now is straight ahead. Its settings go by `update`.
+        other: {
+            here: () => ipcRenderer.invoke('vtuber-other-here'),
+            again: () => ipcRenderer.invoke('vtuber-other-again'),
+            ahead: () => ipcRenderer.invoke('vtuber-other-ahead'),
+        },
         showRecord: () => ipcRenderer.invoke('vtuber-show-record'),
         testRunDone: (result) => ipcRenderer.invoke('vtuber-test-run-done', result),
         onStatus: (handler) => {
