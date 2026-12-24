@@ -60,8 +60,9 @@ export function initOther({ api, state, paint, fitWebcam }) {
             $('vto-swap').checked = o.swap;
             for (const n of document.querySelectorAll('#vto input[type="radio"]')) n.checked = o[n.dataset.key] === n.value;
             // (Said before the network is ever picked: the question is the system's own, and comes the moment the port opens to it.)
-            const asks = windows || mac ? ` The first time, ${windows ? 'Windows asks' : 'your Mac may ask'} if LBCBot may use it: choose Allow.` : '';
-            $('vto-ask').textContent = net ? `While this is on and LBCBot is open, anyone on that network could move your avatar.${asks}` : `For a phone or another PC, pick your network.${asks}`;
+            const when = windows ? 'when Windows asks' : 'if your Mac asks', asks = windows || mac;
+            $('vto-ask').textContent = net ? `${asks ? `Choose Allow ${when}. ` : ''}While this is on and LBCBot is open, anyone on that network could move your avatar.`
+                : `For a phone or another PC, pick your network${asks ? `, and choose Allow ${when}` : ''}.`;
 
             const line = lineOf(o), port = $('vto-port');
             $('vto-dot').className = `dot dot--${line.dot}`;

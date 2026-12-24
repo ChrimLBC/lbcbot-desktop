@@ -115,8 +115,12 @@ function play(args) {
         const cameras = () => page.evaluate(() => window.opened.filter((s) => s.getTracks().some((t) => t.readyState === 'live')).length);
         const shot = async (name) => {
             await page.mouse.move(1, 1);
-            await page.evaluate(() => { document.activeElement.blur(); return new Promise((r) => setTimeout(r, 250)); });
-            const png = await app.evaluate(async ({ BrowserWindow }) => (await BrowserWindow.getAllWindows()[0].webContents.capturePage()).toPNG().toString('base64'));
+            // (Drawn twice since the last change, and a picture thrown away: a window that's never shown can hand over the one before.)
+            await page.evaluate(() => { document.activeElement.blur(); return new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 300))); }); });
+            const take = () => app.evaluate(async ({ BrowserWindow }) => (await BrowserWindow.getAllWindows()[0].webContents.capturePage()).toPNG().toString('base64'));
+            await take();
+            await wait(200);
+            const png = await take();
             fs.writeFileSync(path.join(OUT, `${name}.png`), Buffer.from(png, 'base64'));
         };
         const text = (id) => page.textContent(`#${id}`);
@@ -147,9 +151,10 @@ function play(args) {
         check('Start: the webcam opens (its arms are wanted)', await until(async () => await phase() === 'on' && await cameras() === 1, 30000), { cameras: await cameras() });
         let p = play(['--parts', 'face,head', '--seconds', '60', '--face', 'iphone']);
         const arriving = await says('vto-text', /^Arriving: face and head\.$/);
-        await wait(600);
-        const some = obs.frames.slice(-10).map((x) => x.f);
-        check('arriving: "Arriving: face and head.", and frames reach OBS', arriving && some.length === 10 && some.some((f) => f.hy !== 0 || f.hp !== 0), { light: await text('vto-text'), last: some.at(-1) });
+        const from = performance.now(), had = obs.frames.length;
+        await until(async () => obs.frames.length >= had + 10, 6000);
+        const some = obs.frames.slice(-10).map((x) => x.f), took = Math.round(performance.now() - from);
+        check('arriving: "Arriving: face and head.", and frames reach OBS', arriving && some.length === 10 && some.some((f) => f.hy !== 0 || f.hp !== 0), { light: await text('vto-text'), tenIn: took, last: some.at(-1) });
         await shot('3-arriving-face-and-head');
 
         // All of it: the webcam is let go, and comes back when it's asked for.
