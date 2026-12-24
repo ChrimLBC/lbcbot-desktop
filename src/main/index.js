@@ -19,7 +19,7 @@ const { launchUpdate, markStore, readPendingCache } = require('./updateLaunch');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
-const { needsWebcam } = require('./vtuberOther');
+const { needsWebcam, usesOther } = require('./vtuberOther');
 const { RECORD_DIR } = require('./vtuberRecord');
 const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage, cleanPrefs, prefsOut } = require('./vtuberCapture');
 const { CaptureReport } = require('./vtuberCaptureReport');
@@ -2067,9 +2067,9 @@ function registerIpc() {
         if (!fromOwnWindow(event)) return { ok: false };
         // (A Stop while the system asks about the camera, or the window closed, and this Start lands nowhere.)
         const gen = vtuber.gen;
-        // (Another tracker doing all of it: no camera, so nothing to ask.)
-        const camera = needsWebcam(await vtuber.settings()) ? await cameraAllowed() : { ok: true };
-        if (!camera.ok) return camera;
+        // (Another tracker doing all of it: no camera, so nothing to ask. Doing some of it: it goes on when the camera isn't allowed, and the page says so.)
+        const settings = await vtuber.settings(), camera = needsWebcam(settings) ? await cameraAllowed() : { ok: true };
+        if (!camera.ok && !usesOther(settings)) return camera;
         if (gen !== vtuber.gen || !fromOwnWindow(event)) return { ok: false, stopped: true };
         // (Tracking goes on behind OBS, the window covered or minimized: Chromium would otherwise slow its timers.)
         mainWindow.webContents.setBackgroundThrottling(false);
@@ -2080,7 +2080,7 @@ function registerIpc() {
         }
         // (A capture session that stopped while this started throttled the page before tracking was on: not now it is.)
         if (fromOwnWindow(event)) mainWindow.webContents.setBackgroundThrottling(false);
-        return { ok: true, status };
+        return { ok: true, status, ...(camera.ok ? {} : { noCamera: true, blocked: !!camera.blocked }) };
     });
     ipcMain.handle('vtuber-stop', async (event) => {
         if (!fromOwnWindow(event)) return null;

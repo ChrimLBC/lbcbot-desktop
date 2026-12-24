@@ -10,46 +10,51 @@
  * nothing coming there's no frame: the overlay eases to the avatar's own idle by itself.
  */
 
-const FRESH_MS = 300, OUT_MS = 800, IN_MS = 200;
+/** `STEP_MS`: the most easing one frame does, however long since the last. */
+const FRESH_MS = 300, OUT_MS = 800, IN_MS = 200, STEP_MS = 100;
 const HEAD_KEYS = ['hy', 'hp', 'hr', 'lx', 'ly', 'lz'];
 const FACE_KEYS = ['ex', 'ey', 'bl', 'br', 'mo', 'aa', 'ih', 'ou', 'ee', 'oh', 'bu', 'bd', 'ha', 'an', 'sa', 're', 'su'];
 /** What the frame's parts are chosen by: both arms go by one choice. */
 const CHOICES = ['face', 'head', 'hands'];
 
-const makePart = () => ({ v: null, at: -Infinity, since: -Infinity, from: 0 });
+const makePart = () => ({ v: null, at: -Infinity });
 /** A source's parts: the face, the head and each arm. */
 const makeParts = () => ({ face: makePart(), head: makePart(), l: makePart(), r: makePart() });
+/** How much of the face and of the head the last frame with either showed (0..1), and when that was; null: none yet. */
+const makeShown = () => ({ face: 0, head: 0, at: null });
 
 const fresh = (part, now) => part.v !== null && now - part.at <= FRESH_MS;
 
-/** How much of a part shows now, 0..1. */
-function weightOf(part, now) {
-    if (!part.v) return 0;
-    const until = Math.min(now, part.at + FRESH_MS), full = Math.min(1, part.from + (until - part.since) / IN_MS);
-    return now <= until ? full : Math.max(0, full * (1 - (now - until) / OUT_MS));
-}
-
 /** A part has come. */
-function see(part, v, now) {
-    if (!fresh(part, now)) { part.from = weightOf(part, now); part.since = now; }
-    part.v = v; part.at = now;
-}
+function see(part, v, now) { part.v = v; part.at = now; }
 
-/** The frame now from the two sources' parts (makeParts') and `choice`, each of CHOICES 'webcam' or 'other'; null when nothing is coming. */
-function mix(webcam, other, choice, now) {
+/**
+ * The frame now from the two sources' parts (makeParts') and `choice`, each of CHOICES 'webcam' or 'other'; null when nothing is coming. `shown`
+ * (makeShown's, kept from frame to frame): the easing goes on from what the overlay was last sent, never from what it wasn't. While no face and no head
+ * comes it holds the last by itself and eases it out, so on their return they're sent as they were left.
+ */
+function mix(webcam, other, choice, now, shown = makeShown()) {
     const from = (what) => (choice[what] === 'other' ? other : webcam);
-    const face = from('face').face, head = from('head').head, arms = from('hands');
+    const parts = { head: from('head').head, face: from('face').face }, arms = from('hands');
     const out = { v: 2 };
     let any = false;
     for (const s of ['l', 'r']) if (fresh(arms[s], now)) { Object.assign(out, arms[s].v); any = true; }
-    const someone = fresh(face, now) || fresh(head, now);
+    const someone = fresh(parts.face, now) || fresh(parts.head, now);
     if (!someone && !any) return null;
-    for (const [part, keys] of [[head, HEAD_KEYS], [face, FACE_KEYS]]) {
-        const w = weightOf(part, now);
-        for (const k of keys) out[k] = w ? (part.v[k] || 0) * w : 0;
+    if (someone) {
+        const ms = shown.at === null ? null : Math.min(STEP_MS, now - shown.at);
+        for (const k of ['head', 'face']) {
+            const to = fresh(parts[k], now) ? 1 : 0;
+            shown[k] = ms === null ? to : to ? Math.min(1, shown[k] + ms / IN_MS) : Math.max(0, shown[k] - ms / OUT_MS);
+        }
+        shown.at = now;
+    } else {
+        out.fl = 1;
     }
-    if (!someone) out.fl = 1;
+    for (const [part, keys, w] of [[parts.head, HEAD_KEYS, shown.head], [parts.face, FACE_KEYS, shown.face]]) {
+        for (const k of keys) out[k] = w && part.v ? (part.v[k] || 0) * w : 0;
+    }
     return out;
 }
 
-module.exports = { mix, makeParts, see, weightOf, CHOICES, HEAD_KEYS, FACE_KEYS, FRESH_MS, OUT_MS, IN_MS };
+module.exports = { mix, makeParts, makeShown, see, CHOICES, HEAD_KEYS, FACE_KEYS, FRESH_MS, OUT_MS, IN_MS };

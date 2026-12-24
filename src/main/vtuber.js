@@ -351,17 +351,17 @@ class Vtuber {
         this.readSeq = 0;
         this.rate = makeRate({ now });
         this.moods = makeMoods({ now });
+        // (Another tracker, VT-36. `other`: a test's own door. Its own frames go out only while tracking, and only with no webcam frame to go with.)
+        this.other = new OtherTracker({
+            now: mono, setTimer, clearTimer, onLog, ...other, shared: () => this.shared, onStatus: () => this.publish(),
+            onFrame: () => { const f = this.tracking && this.shared && this.other.alone(); if (f) this.send(f); },
+        });
         this.registered = {}; // mood -> 'ok' | 'taken' | 'off'
         this.held = []; // the accelerators registered
         this.scratch = {};
         this.shared = null;
         this.sent = 0;
         this.rtts = [];
-        // (Another tracker, VT-36. `other`: a test's own door. Its own frames go out only while tracking, and only with no webcam frame to go with.)
-        this.other = new OtherTracker({
-            now, setTimer, clearTimer, onLog, ...other, shared: () => this.shared, onStatus: () => this.publish(),
-            onFrame: () => { const f = this.tracking && this.shared && this.other.alone(); if (f) this.send(f); },
-        });
     }
 
     /** The web app's frame format and calibration check (src/shared), loaded once. */
@@ -394,7 +394,7 @@ class Vtuber {
         }, readCalibration);
         this.save(next);
         if (p.other && next.other) this.other.set(next.other);
-        if (this.tracking && ['calibration', 'smile', 'arms', 'hands'].some((k) => Object.prototype.hasOwnProperty.call(p, k))) {
+        if (this.tracking && ['calibration', 'smile', 'arms', 'hands', 'other'].some((k) => Object.prototype.hasOwnProperty.call(p, k))) {
             this.ring.event('settings', settingsOf(next), this.mono());
             this.tapEvent('settings', settingsOf(next));
         }
@@ -405,7 +405,8 @@ class Vtuber {
 
     /** The page is there: another tracker's door opens, if its switch is on. */
     async otherHere() {
-        const { other } = await this.settings();
+        const { left } = this.other, { other } = await this.settings();
+        if (left !== this.other.left) return this.status; // (gone again meanwhile)
         if (other) this.other.set(other);
         this.other.here(true);
         return this.status;
@@ -671,7 +672,10 @@ class Vtuber {
 }
 
 /** The settings a record notes: what changes how a frame is made. */
-const settingsOf = (s) => ({ arms: s.arms, hands: s.hands, smile: s.smile, calibration: s.calibration });
+const settingsOf = (s) => ({
+    arms: s.arms, hands: s.hands, smile: s.smile, calibration: s.calibration,
+    ...(s.other && s.other.on ? { other: { face: s.other.face, head: s.other.head, hands: s.other.hands, swap: s.other.swap } } : {}),
+});
 
 /** src/shared: the web app's trackFrame and faceFrame (ES modules: tools/sync-tracker.sh copies them). */
 async function defaultImport() {

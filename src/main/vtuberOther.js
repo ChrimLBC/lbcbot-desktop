@@ -3,7 +3,7 @@
 const os = require('os');
 const { VmcIn } = require('./vmcIn');
 const { partsOf } = require('./vmcFrame');
-const { mix, makeParts, see, CHOICES, HEAD_KEYS, FACE_KEYS } = require('./vmcMix');
+const { mix, makeParts, makeShown, see, CHOICES, HEAD_KEYS, FACE_KEYS } = require('./vmcMix');
 
 /**
  * "Other tracker" on the VTuber page (VT-36): another app's face, head and arms, over VMC (vmcIn.js), in place of the webcam's where the person chose
@@ -41,6 +41,9 @@ function cleanOther(raw) {
 /** Whether the webcam has anything to do, from the page's settings: not with another tracker on for all of it, or for all but arms that are off. */
 const needsWebcam = ({ other, arms }) => !other || !other.on || other.face === 'webcam' || other.head === 'webcam' || (other.hands === 'webcam' && arms);
 
+/** Whether another tracker moves any of the avatar: it goes on when the webcam can't. */
+const usesOther = ({ other }) => !!other && other.on && CHOICES.some((c) => other[c] === 'other');
+
 /** This PC's addresses on its own networks, the likeliest a phone can reach first: a home network's, then the rest; at most three. */
 function addressesOf(interfaces) {
     const rank = (a) => (a.startsWith('192.168.') ? 0 : a.startsWith('10.') ? 1 : /^172\.(?:1[6-9]|2\d|3[01])\./.test(a) ? 2 : 3);
@@ -54,16 +57,18 @@ function addressesOf(interfaces) {
 
 class OtherTracker {
     /** `shared()`: src/shared once it's loaded; `onFrame()`: it has a frame of its own to send (alone()); `onStatus()`: what the page shows changed. */
-    constructor({ shared, onFrame = () => {}, onStatus = () => {}, onLog = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
+    constructor({ shared, onFrame = () => {}, onStatus = () => {}, onLog = () => {}, now = () => performance.now(), setTimer = setTimeout, clearTimer = clearTimeout,
         interfaces = () => os.networkInterfaces(), ...door }) {
         Object.assign(this, { shared, onFrame, onStatus, onLog, now, setTimer, clearTimer, interfaces });
         this.settings = cleanOther(null);
         this.page = false;
+        this.left = 0; // how many times the page has gone
         this.wanted = ''; // the door as it was last asked for
         this.timer = null;
         this.shown = '';
         this.webcam = makeParts();
         this.other = makeParts();
+        this.faded = makeShown();
         this.webcamAt = -Infinity;
         /** Which arrival of each part was last taken from the door. */
         this.tookAt = {};
@@ -82,7 +87,7 @@ class OtherTracker {
     }
 
     /** The page is there (or gone): the door is never open without it. */
-    here(on) { this.page = on; this.fit(); }
+    here(on) { this.page = on; if (!on) this.left += 1; this.fit(); }
 
     /** The door asked for again: another app may have let the port go. */
     again() { this.wanted = ''; this.fit(); }
@@ -93,6 +98,7 @@ class OtherTracker {
         this.wanted = want;
         this.webcam = makeParts();
         this.other = makeParts();
+        this.faded = makeShown();
         this.webcamAt = -Infinity;
         if (!want) { this.stopLooking(); this.door.close().then(() => this.look()); return; }
         this.door.open({ port, net }).then((state) => {
@@ -120,7 +126,7 @@ class OtherTracker {
     }
 
     /** The frame now with no webcam's to go with, or null: nothing is coming. */
-    alone() { return mix(this.webcam, this.other, this.settings, this.now()); }
+    alone() { return mix(this.webcam, this.other, this.settings, this.now(), this.faded); }
 
     /** A webcam frame with the other tracker's parts in it: what goes to OBS. One with nothing in it (null, or not a frame) is as it was. */
     withWebcam(raw) {
@@ -141,16 +147,16 @@ class OtherTracker {
 
     get status() {
         const { on, port, net, face, head, hands, swap, zero } = this.settings, { door } = this, open = door.state === 'open';
-        const lately = (part) => open && door.came(part, ARRIVING_MS);
+        const lately = (part) => open && door.came(part, ARRIVING_MS), arm = (side) => lately(side) && door.limb(side, ARRIVING_MS);
         return {
             on, port, net, face, head, hands, swap, ahead: !!zero,
             /** 'closed' | 'opening' | 'open' | 'taken' */
             door: door.state,
             free: door.free,
             /** Somebody is sending; and somebody else is too, turned away. */
-            heard: open && this.now() - door.heardAt <= ARRIVING_MS,
+            heard: open && this.now() - door.helloAt <= ARRIVING_MS,
             others: open && this.now() - door.othersAt <= ARRIVING_MS,
-            arriving: { face: lately('face'), head: lately('head'), hands: lately('l') || lately('r') },
+            arriving: { face: lately('face'), head: lately('head'), hands: arm('l') || arm('r') },
             addresses: on && net === 'network' ? this.addresses() : [],
         };
     }
@@ -179,4 +185,4 @@ class OtherTracker {
     stopLooking() { if (this.timer) this.clearTimer(this.timer); this.timer = null; }
 }
 
-module.exports = { OtherTracker, cleanOther, needsWebcam, addressesOf, DEFAULTS, PORT };
+module.exports = { OtherTracker, cleanOther, needsWebcam, usesOther, addressesOf, DEFAULTS, PORT };

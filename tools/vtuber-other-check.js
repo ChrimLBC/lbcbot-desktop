@@ -131,7 +131,7 @@ function play(args) {
         // Off: nothing is open, and the page has already said what Windows will ask.
         const ask = await text('vto-ask');
         check('off: no port, the choices put away, and what the system will ask said beforehand', (await asked()).length === 0 && await page.isHidden('#vto-body')
-            && (process.platform === 'linux' || (/Choose Allow/.test(ask) && await page.isVisible('#vto-ask'))) && saved().other === undefined, ask);
+            && /pick your network/.test(ask) && (process.platform === 'linux' || /choose Allow/.test(ask)) && await page.isVisible('#vto-ask') && saved().other === undefined, ask);
 
         // On: this computer alone, quiet.
         await page.evaluate(() => window.lbcbot.vtuber.update({ other: { port: 4231 } }));
@@ -164,6 +164,16 @@ function play(args) {
         check(`all of it from the other tracker: the webcam is let go, still running, ${hz.toFixed(1)} frames a second to OBS`, let1 && all && await phase() === 'on' && /webcam is off/.test(await text('vt-why')) && hz <= 31 && hz >= 14,
             { light: await text('vto-text'), corner: await text('vt-state'), last: obs.frames.at(-1).f });
         await shot('4-all-of-it');
+        // (Another camera picked from the list meanwhile: saved for when it's wanted, not opened.)
+        const opened = await page.evaluate(() => {
+            const n = window.opened.length, s = document.getElementById('vt-camera');
+            s.append(new Option('Another', 'another')); s.value = 'another';
+            s.dispatchEvent(new Event('change'));
+            return n;
+        });
+        await until(async () => saved().cameraId === 'another', 3000);
+        await wait(700);
+        check('another camera picked while the webcam is off: saved, not opened', saved().cameraId === 'another' && await cameras() === 0 && await page.evaluate(() => window.opened.length) === opened && await phase() === 'on');
         await page.click('#vto-ahead');
         check('"Look straight ahead now" is taken and saved', await until(async () => Array.isArray(saved().other.zero), 3000));
         await page.click('#vto-swap');
@@ -176,6 +186,29 @@ function play(args) {
         await page.click('#vt-go');
         check('Stop: nothing more goes to OBS, the light goes on saying what arrives', await until(async () => await phase() === 'off', 3000) && await (async () => { await wait(150); const n = obs.frames.length; await wait(500); return obs.frames.length === n; })()
             && /Arriving/.test(await text('vto-text')));
+
+        // The webcam that stops, and one that can't be had: the phone's face goes on, and the page says why there is no webcam.
+        await pick('hands', 'webcam');
+        await page.click('#vt-go');
+        await until(async () => await phase() === 'on' && await cameras() === 1, 30000);
+        await page.evaluate(() => { window.opened.at(-1).getTracks()[0].stop(); });
+        const goesOn = async () => { const n = obs.frames.length; await wait(700); return obs.frames.length - n > 8; };
+        const stopped = await says('vt-why', /The camera stopped\. The other tracker goes on without it\./);
+        check('the webcam stops: the other tracker goes on, and the page says so', stopped && await phase() === 'on' && await goesOn(), { why: await text('vt-why') });
+        await page.click('#vt-go');
+        await until(async () => await phase() === 'off', 3000);
+        await page.evaluate(() => { const m = navigator.mediaDevices; window.realCamera = m.getUserMedia; m.getUserMedia = async () => { throw new DOMException('none', 'NotFoundError'); }; });
+        await page.click('#vt-go');
+        const none = await says('vt-why', /No camera found\. The other tracker goes on without it\./);
+        check('no webcam at all: Start still starts, with the other tracker alone', none && await phase() === 'on' && await goesOn(), { why: await text('vt-why') });
+        await shot('7-no-webcam');
+        await page.evaluate(() => { navigator.mediaDevices.getUserMedia = window.realCamera; });
+        await page.click('#vto-on');
+        check('switched off then: the webcam is asked for again, and has it all', await until(async () => await phase() === 'on' && await cameras() === 1, 30000) && !/goes on/.test(await text('vt-why')));
+        await page.click('#vt-go');
+        await until(async () => await phase() === 'off', 3000);
+        await page.click('#vto-on');
+        await says('vto-text', /^Arriving/);
         await p.stop();
         check('it stops: the light says so', await says('vto-text', /Nothing is arriving yet/, 4000));
 

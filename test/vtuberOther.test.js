@@ -6,7 +6,7 @@ const dgram = require('node:dgram');
 const { EventEmitter } = require('node:events');
 const { ObsBridge } = require('../src/main/obs');
 const { Vtuber } = require('../src/main/vtuber');
-const { cleanOther, needsWebcam, addressesOf, DEFAULTS } = require('../src/main/vtuberOther');
+const { cleanOther, needsWebcam, usesOther, addressesOf, DEFAULTS } = require('../src/main/vtuberOther');
 const send = require('../tools/vmc-send');
 
 const { bundle, bone, apply, turn } = send;
@@ -94,6 +94,9 @@ test('the webcam is let go only when there is nothing left for it to do', () => 
     const need = (o, arms = true) => needsWebcam({ other: o && { ...other, ...o }, arms });
     assert.deepEqual([need(null), need({ on: false, hands: 'other' }), need({}), need({ hands: 'other' }), need({}, false), need({ face: 'webcam', hands: 'other' }), need({ head: 'webcam' }, false)],
         [true, true, true, false, false, true, true]);
+    // (And what goes on without it, when it can't be had: whatever the other tracker moves.)
+    const goes = (o) => usesOther({ other: o && { ...other, ...o } });
+    assert.deepEqual([goes(null), goes({ on: false }), goes({}), goes({ face: 'webcam', head: 'webcam' }), goes({ face: 'webcam', head: 'webcam', hands: 'other' })], [false, false, true, false, true]);
 });
 
 test("this PC's addresses to type into a phone: the home network's first, no virtual machine's or VPN's while there's a real one", () => {
@@ -154,6 +157,25 @@ test('the door is open only with the switch on and the page there; switched off,
     assert.ok(statuses.some((s) => s.other.door === 'open') && statuses.at(-1).other.door === 'closed');
 });
 
+test('the page gone while its settings are still being read: no door is opened behind it', async () => {
+    const { v, opened } = await app({ saved: { other: { ...DEFAULTS, on: true, port: PORT, net: 'network' } }, other: { createSocket: () => assert.fail('no socket') } });
+    const here = v.otherHere();
+    v.gone();
+    await here;
+    await wait(50);
+    assert.deepEqual([opened.length, v.other.door.state, v.other.page], [0, 'closed', false]);
+});
+
+test('a saved record says which parts were the other tracker\'s, and nothing of it while the switch is off', async () => {
+    const { v, start } = await app();
+    await start();
+    v.frame(FACE);
+    const noted = () => v.ring.events().filter((e) => e.kind === 'settings' || e.type === 'settings' || JSON.stringify(e).includes('calibration')).map((e) => JSON.stringify(e)).at(-1);
+    assert.doesNotMatch(noted(), /other/);
+    await v.update({ other: { on: true, port: PORT, swap: true } });
+    assert.match(noted(), /"other":\{"face":"other","head":"other","hands":"webcam","swap":true\}/);
+});
+
 test('the port taken: said, with a free one that opens when it is picked, and the same one once it has been let go', async () => {
     const holder = dgram.createSocket('udp4');
     await new Promise((r) => holder.bind({ port: PORT, address: '127.0.0.1' }, r));
@@ -183,6 +205,7 @@ test('a run through the real link: the stand-in over a real port, the webcam bes
     // The face and head from the other tracker, the arms from the webcam at 30 a second.
     let on = true;
     const webcam = (async () => { while (on) { v.frame({ ...FACE, ...ARM }); await wait(1000 / 30); } })();
+    cleanup.push(() => { on = false; });
     const other = setInterval(() => second.say(bundle(bone('Head', turn('y', 50)), apply())), 50);
     await play(s, { from: 13, seconds: 3 }); // (smiling)
     assert.deepEqual(v.status.other.arriving, { face: true, head: true, hands: false });
@@ -195,12 +218,11 @@ test('a run through the real link: the stand-in over a real port, the webcam bes
         assert.ok(f.ha > 0.95 && Math.abs(f.hy) < 3 && f.br !== FACE.br, JSON.stringify(f)); // (theirs; the second sender's head at -50 never)
         assert.deepEqual([f.al, f.ulx, f.fly, 'ar' in f], [1, 0.6, 1, false]); // (the webcam's)
     }
-    // It goes quiet: the face eases to rest, the webcam's face never in its place, its arms going on.
+    // It goes quiet: no face, said (the overlay eases the last one out), the webcam's never in its place, its arms going on.
     await wait(1500);
     const quiet = frames.splice(0);
-    let last = 1;
-    for (const { f } of quiet) { assert.ok(f.ha <= last + 0.02 && Math.abs(f.hy) < 3, JSON.stringify(f)); last = f.ha; }
-    assert.deepEqual([quiet.at(-1).f.ha, quiet.at(-1).f.hy, quiet.at(-1).f.al, v.status.other.arriving.face], [0, 0, 1, false]);
+    for (const { f } of quiet) assert.ok(f.ha > 0.95 && Math.abs(f.hy) < 3 && f.al === 1, JSON.stringify(f));
+    assert.deepEqual([quiet.filter((x) => x.f.fl === 1).length > 30, quiet.at(-1).f.fl, v.status.other.arriving.face], [true, 1, false]);
     on = false;
     await webcam;
     // All of it from the other tracker and no webcam: its own frames go, still 30 a second at most, the wave's right arm up and the mood button's mood on top.

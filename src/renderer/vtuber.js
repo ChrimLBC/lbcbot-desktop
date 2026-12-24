@@ -15,10 +15,10 @@
  *
  * <p>Another tracker (VT-36, vtuberOther.js) can have the face, the head or the arms. With nothing left for the webcam to do, it's let go (fitWebcam).
  */
+import { initOther } from './vtuberOther.js';
 import { makeFaceTracker } from '../shared/tracker/faceTracker.js';
 import { initCaptureCard } from './vtuberCaptureCard.js';
 import { readingOf } from './vtuberReading.js';
-import { initOther } from './vtuberOther.js';
 
 const api = window.lbcbot.vtuber;
 const $ = (id) => document.getElementById(id);
@@ -186,8 +186,9 @@ async function start(cameraId = null) {
         fail(run, r && r.blocked ? { why: "LBCBot isn't allowed to use the camera.", blocked: true } : { why: "The camera didn't start." });
         return;
     }
-    if (other.needsWebcam()) await startWebcam(run, cameraId);
-    else { state.phase = 'on'; paint(); }
+    if (!other.needsWebcam()) { state.phase = 'on'; paint(); }
+    else if (r.noCamera) lose(run, { why: "LBCBot isn't allowed to use the camera.", blocked: r.blocked });
+    else await startWebcam(run, cameraId);
 }
 
 /** The webcam and its tracker, for this run (main has started, and asked the system for the camera). */
@@ -196,7 +197,7 @@ async function startWebcam(run, cameraId) {
     try {
         stream = await openCamera(cameraId || (state.settings && state.settings.cameraId));
     } catch (e) {
-        fail(run, cameraWhy(e));
+        lose(run, cameraWhy(e));
         return;
     }
     if (run !== state.run) { stopStream(stream); return; }
@@ -207,7 +208,7 @@ async function startWebcam(run, cameraId) {
         tracker = await makeTracker(opts);
     } catch (e) {
         stopStream(stream);
-        fail(run, { why: "The face reader didn't start." });
+        lose(run, { why: "The face reader didn't start." });
         return;
     }
     if (run !== state.run) { try { tracker.close(); } catch { /* closed */ } stopStream(stream); return; }
@@ -227,20 +228,20 @@ async function startWebcam(run, cameraId) {
 async function fitWebcam() {
     if (state.phase !== 'on') return;
     if (!other.needsWebcam()) {
-        if (!state.stream) return;
-        state.run += 1;
-        release();
+        if (state.stream) { state.run += 1; release(); }
+        Object.assign(state, { why: '', blocked: false }); // (what kept the webcam off no longer matters)
         paint();
         return;
     }
     if (state.stream) { if (state.loading || !state.tracker || readsOf(state.tracker.reads) !== readsOf(trackOptions())) retrack(); return; }
     const run = ++state.run;
-    state.phase = 'starting';
+    Object.assign(state, { phase: 'starting', why: '', blocked: false });
     paint();
     // (Main again: on a Mac the system is asked for the camera only now.)
     const r = await api.start().catch(() => null);
     if (run !== state.run) return;
     if (!r || !r.ok) { fail(run, { why: "LBCBot isn't allowed to use the camera.", blocked: !!(r && r.blocked) }); return; }
+    if (r.noCamera) { lose(run, { why: "LBCBot isn't allowed to use the camera.", blocked: r.blocked }); return; }
     await startWebcam(run, null);
 }
 
@@ -266,6 +267,16 @@ function release() {
     Object.assign(state, { stream: null, opening: null, reader: null, tracker: null, face: false, loading: 0, calDue: 0 });
     const pic = $('vt-pic');
     pic.getContext('2d').clearRect(0, 0, pic.width, pic.height);
+}
+
+/** The webcam can't be had, or has stopped: what another tracker moves goes on without it. Everything stops when that's nothing. */
+function lose(run, { why, blocked = false }) {
+    if (run !== state.run) return;
+    if (!other.goesOn()) { fail(run, { why, blocked }); return; }
+    state.run += 1;
+    release();
+    Object.assign(state, { phase: 'on', why: `${why} The other tracker goes on without it.`, blocked });
+    paint();
 }
 
 function fail(run, { why, blocked = false }) {
@@ -296,7 +307,7 @@ const sending = () => !!(state.status && state.status.shown && state.status.show
 async function pump(run, reader) {
     let fails = 0;
     // (Ended while it's still this run's camera: unplugged, taken away or lost. Let go of on purpose, it's another run or reader by then.)
-    const ended = () => { if (run === state.run && reader === state.reader) fail(run, { why: 'The camera stopped.' }); };
+    const ended = () => { if (run === state.run && reader === state.reader) lose(run, { why: 'The camera stopped.' }); };
     for (;;) {
         let got;
         try {
@@ -346,7 +357,7 @@ async function pump(run, reader) {
         } finally {
             vf.close();
         }
-        if (fails >= READ_FAILS) { fail(run, { why: "The face reader stopped. Start again." }); return; }
+        if (fails >= READ_FAILS) { lose(run, { why: "The face reader stopped. Start again." }); return; }
     }
 }
 
@@ -646,7 +657,7 @@ function paint() {
 
     // Another tracker's say (VT-36): in the picture's corner when the face isn't the webcam's, and in the picture's place when the webcam is off.
     if (on && other && other.pill()) setPill($('vt-state'), ...other.pill());
-    if (on && !state.stream) { $('vt-empty').hidden = false; $('vt-why').textContent = other ? other.why() : ''; }
+    if (on && !state.stream) { $('vt-empty').hidden = false; $('vt-why').textContent = state.why || (other ? other.why() : ''); }
 
     // The camera: a list only when there's a choice.
     const sel = $('vt-camera');
@@ -695,7 +706,7 @@ function paint() {
     go.classList.toggle('primary', !running);
     go.classList.toggle('is-running', running);
     $('vt-go-label').textContent = running ? 'Stop' : 'Start';
-    go.title = running ? 'Stop the camera' : 'Start the camera';
+    go.title = `${running ? 'Stop' : 'Start'} ${other && !other.needsWebcam() ? 'moving your avatar' : 'the camera'}`;
 
     const line = obsLine();
     $('vt-obs-dot').className = `dot dot--${line.dot}`;
@@ -754,12 +765,13 @@ function wire() {
         if (state.calCount) { endCount(); paint(); } // (a Calibrate counting down is called off: it was for the other camera's picture)
         state.settings = await api.update({ cameraId: id });
         if (state.phase !== 'on' || pick !== state.pick) return;
+        if (!state.stream) { if (other.needsWebcam()) fitWebcam(); return; } // (another tracker going without it: this one, if the webcam is wanted)
         const run = state.run;
         let stream;
         try {
             stream = await openCamera(id);
         } catch (err) {
-            if (pick === state.pick) fail(run, cameraWhy(err));
+            if (pick === state.pick) lose(run, cameraWhy(err));
             return;
         }
         // (Another camera picked meanwhile, or stopped: this one lets go.)

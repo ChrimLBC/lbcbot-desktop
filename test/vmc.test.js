@@ -8,7 +8,7 @@ const { pathToFileURL } = require('node:url');
 const { readOsc, PACKET_MOST } = require('../src/main/osc');
 const { VmcIn, cleanMessage, portsInUse, PACKET_BYTES, QUIET_MS, MESSAGES_MOST } = require('../src/main/vmcIn');
 const { partsOf } = require('../src/main/vmcFrame');
-const { mix, makeParts, see, FRESH_MS, OUT_MS } = require('../src/main/vmcMix');
+const { mix, makeParts, makeShown, see, FRESH_MS, OUT_MS } = require('../src/main/vmcMix');
 const send = require('../tools/vmc-send');
 
 const { message, bundle, bone, blend, apply, ok, time, turn, turns } = send;
@@ -38,6 +38,17 @@ test('the reader: a bundle, and one inside it; two inside each other give nothin
     assert.deepEqual(names(bundle()), []);
 });
 
+test('the reader: a message costs little however big: one with a long text or many values is left out, the rest read; bundles inside count', () => {
+    const names = (b) => readOsc(b).messages.map((m) => m.address), long = 'x'.repeat(129);
+    for (const big of [message('/long', 's', long), message(`/${long}`), message('/many', 'T'.repeat(17), ...Array(17).fill(true)), message('/types', 'f'.repeat(200), ...Array(200).fill(1))]) {
+        assert.deepEqual(names(bundle(message('/a'), big, message('/b'))), ['/a', '/b']);
+        assert.deepEqual(names(big), []);
+    }
+    assert.deepEqual(names(message('/just', `s${'T'.repeat(15)}`, long.slice(1), ...Array(15).fill(true))), ['/just']);
+    assert.deepEqual(readOsc(bundle(...Array(PACKET_MOST).fill(bundle()))), { messages: [], looked: PACKET_MOST });
+    assert.equal(readOsc(bundle(...Array(PACKET_MOST + 1).fill(bundle()), message('/a'))).looked, PACKET_MOST);
+});
+
 test('the reader: malformed gives nothing back and never throws: cut anywhere, lengths that lie, random bytes, too many', () => {
     const whole = bundle(bone('Head', turn('y', 20)), blend('Joy', 0.5), bundle(message('/x', 'sb', 'text', Buffer.from([1, 2, 3]))));
     assert.equal(readOsc(whole).messages.length, 3);
@@ -45,6 +56,11 @@ test('the reader: malformed gives nothing back and never throws: cut anywhere, l
         // (Cut between two parts of a bundle it's a whole, shorter bundle: that reads.)
         const got = readOsc(whole.subarray(0, n)).messages;
         assert.ok(got.length === 0 || [16, 16 + 4 + bone('Head').length, 16 + 8 + bone('Head').length + blend('Joy', 1).length].includes(n), `cut at ${n}: ${got.length}`);
+    }
+    // (A message on its own, cut short: nothing around it says how long it is.)
+    for (const m of [message('/a', 'f', 1), message('/a', 'i', 1), message('/a', 'fff', 1, 2, 3), message('/b', 'b', Buffer.alloc(8)), message('/s', 'ss', 'one', 'two'), bone('Head')]) {
+        assert.equal(readOsc(m).messages.length, 1);
+        for (let n = 0; n < m.length; n += 1) assert.deepEqual(readOsc(m.subarray(0, n)).messages, [], `cut at ${n} of ${m.length}`);
     }
     const lie = (at4, n) => { const b = Buffer.from(whole); b.writeInt32BE(n, at4); return b; };
     for (const n of [-4, 0, 1, 3, 1 << 20, 0x7fffffff, -0x80000000]) assert.deepEqual(readOsc(lie(16, n)).messages, []);
@@ -237,7 +253,7 @@ function standIn({ taken = [], used = [] } = {}) {
         }
         clock = end;
     };
-    return { door, sockets, timers, frames, states, pass, from: (who) => ({ address: who === 'a' ? '192.0.2.10' : '192.0.2.99', port: 5000, family: 'IPv4' }) };
+    return { door, sockets, timers, frames, states, pass, from: (who) => ({ address: who === 'a' ? '192.168.1.10' : '192.168.1.99', port: 5000, family: 'IPv4' }) };
 }
 
 test("it listens on this computer alone unless the network was chosen, and nothing is open before it's asked or after it's closed", async () => {
@@ -253,7 +269,7 @@ test("it listens on this computer alone unless the network was chosen, and nothi
     await door.open({ port: 4232, net: 'network' });
     assert.deepEqual(sockets.at(-1).bound, { port: 4232, address: '0.0.0.0' });
     assert.equal(sockets.filter((s) => s.open).length, 1);
-    door.packet(bundle(bone('Head')), { address: '192.0.2.10', port: 1 });
+    door.packet(bundle(bone('Head')), { address: '192.168.1.10', port: 1 });
     assert.equal(timers.size, 1);
     await door.close();
     assert.deepEqual([sockets.filter((s) => s.open).length, timers.size, door.state, door.bones.size, door.who], [0, 0, 'closed', 0, null]);
@@ -283,10 +299,14 @@ test("the ports in use, from Windows' own list; none asked for elsewhere, and no
 
 test('the first sender is kept until it has been quiet for 5 s; anyone else is turned away meanwhile, and noise never takes the door', () => {
     const { door, from, pass } = standIn();
-    const q = (deg) => bundle(bone('Head', turn('y', deg)), apply());
+    const q = (deg) => bundle(bone('Head', turn('y', deg)), apply()), smiling = bundle(bone('Neck'), blend('Joy', 1), apply());
     door.packet(bundle(message('/hello', 'i', 1)), from('b')); // (noise: not a sender)
+    door.packet(bundle(ok(), time(1), apply()), from('b')); // (nor is one that only says it's there)
+    assert.equal(door.who, null);
     door.packet(Buffer.from('noise'), from('b'));
     door.packet(q(0), from('a'));
+    door.packet(smiling, from('a'));
+    assert.deepEqual([door.bones.size, door.blends.get('happy')], [2, 1]);
     for (let i = 1; i < 20; i += 1) { pass(300); door.packet(q(i), from('a')); door.packet(q(-60), from('b')); }
     const turnNow = () => Math.round((Math.asin(door.bones.get('head').q[1]) * 360) / Math.PI);
     assert.equal(turnNow(), 19);
@@ -294,16 +314,53 @@ test('the first sender is kept until it has been quiet for 5 s; anyone else is t
     door.packet(q(-60), { ...from('a'), port: 6000 });
     assert.equal(turnNow(), 19);
     assert.ok(door.othersAt > 0);
-    pass(QUIET_MS);
+    // (Kept by what moves an avatar, not by saying it's there.)
+    for (let i = 0; i < 5; i += 1) { pass(QUIET_MS / 5); door.packet(bundle(ok(), time(2)), from('a')); }
     door.packet(q(-60), from('b'));
     assert.equal(turnNow(), 19);
+    assert.equal(QUIET_MS, 5000);
     pass(1);
     door.packet(q(-60), from('b'));
     assert.equal(turnNow(), -60);
     // (And nothing of the one before is left.)
-    assert.equal(door.bones.size, 1);
+    assert.deepEqual([door.bones.size, door.blends.size, door.pending.size], [1, 0, 0]);
     door.packet(q(5), from('a'));
     assert.equal(turnNow(), -60);
+});
+
+test("on the network, only the person's own: a sender from an address on the internet is dropped", () => {
+    const heard = (address) => { const { door } = standIn(); door.packet(bone('Head'), { address, port: 5000 }); return door.bones.size === 1 && door.looked === 1; };
+    for (const a of ['127.0.0.1', '10.1.2.3', '192.168.0.7', '172.16.0.1', '172.31.255.1', '169.254.9.9', '100.64.0.1', '100.127.1.1']) assert.equal(heard(a), true, a);
+    for (const a of ['192.0.2.10', '203.0.113.5', '172.15.0.1', '172.32.0.1', '100.63.0.1', '100.128.0.1', '192.169.0.1', '11.0.0.1', '1.10.0.1', '1.127.0.1']) assert.equal(heard(a), false, a);
+});
+
+test("what isn't a message costs the one we wait for nothing: a phone gets in through other apps' noise", () => {
+    const { door, from, pass } = standIn();
+    for (let i = 0; i < 4000; i += 1) { door.packet(Buffer.from([0x17, 1, 2, 3]), from('b')); if (i % 2) pass(1); }
+    assert.equal(door.looked, 0);
+    door.packet(bundle(bone('Head'), apply()), from('a'));
+    assert.equal(door.bones.size, 1);
+});
+
+test('two asked for at once, or one shut as it is asked for: only the last lands, and nothing is left open', async () => {
+    const one = standIn();
+    await Promise.all([one.door.open({ port: 4231, net: 'network' }), one.door.open({ port: 4232, net: 'pc' })]);
+    assert.deepEqual([one.door.state, one.sockets.filter((s) => s.open).map((s) => s.bound)], ['open', [{ port: 4232, address: '127.0.0.1' }]]);
+    await one.door.close();
+    assert.equal(one.sockets.filter((s) => s.open).length, 0);
+    const two = standIn(), opening = two.door.open({ port: 4231, net: 'network' });
+    await two.door.close();
+    await opening;
+    assert.deepEqual([two.door.state, two.sockets.filter((s) => s.open).length], ['closed', 0]);
+    // (Windows' list of ports is asked for once, however often the door is, until it has answered.)
+    let asked = 0, answer;
+    const three = new VmcIn({ inUse: () => { asked += 1; return new Promise((r) => { answer = r; }); }, createSocket: () => assert.fail('nothing to open') });
+    for (let i = 0; i < 20; i += 1) { three.open({ port: 4231, net: 'pc' }); await new Promise((r) => { setImmediate(r); }); }
+    assert.equal(asked, 1);
+    await three.close();
+    answer(new Set());
+    await new Promise((r) => { setImmediate(r); });
+    assert.equal(three.state, 'closed');
 });
 
 test('a packet over 64 KB is dropped unread', () => {
@@ -415,29 +472,37 @@ test("a part counts once it has moved: arms sent still, as most senders send wha
     assert.equal(moved(['hands']), 'r');
 });
 
+test('a glove that sends a hand with no arm: heard, but no arm is said to be arriving, for none can be placed', () => {
+    const { door, from, pass } = standIn();
+    for (let i = 0; i < 30; i += 1) { door.packet(bundle(bone('RightHand', turn('z', i * 3)), bone('RightIndexProximal', turn('z', -i)), apply()), from('a')); pass(33); }
+    assert.deepEqual([door.came('r', 1000), door.limb('r', 1000)], [true, false]);
+    for (let i = 0; i < 30; i += 1) { door.packet(bundle(bone('RightUpperArm'), bone('RightLowerArm'), bone('RightHand', turn('z', i)), apply()), from('a')); pass(33); }
+    assert.deepEqual([door.limb('r', 1000), door.limb('l', 1000)], [true, false]);
+});
+
 /* ---- The mix ------------------------------------------------------------------------------------------------------------------------- */
 
 test("the mix: each part from the one chosen; a source gone quiet eases to rest and never jumps to the other's; an arm is left out", () => {
-    const webcam = makeParts(), other = makeParts();
+    const webcam = makeParts(), other = makeParts(), shown = makeShown();
     const choice = { face: 'other', head: 'webcam', hands: 'webcam' };
     const all = (parts, n, now) => { see(parts.face, { bl: n, ha: n }, now); see(parts.head, { hy: n * 10 }, now); see(parts.l, { al: 1, ulx: n }, now); };
     for (let t = 0; t <= 1000; t += 20) { all(webcam, 0.2, t); all(other, 0.8, t); }
-    const f = mix(webcam, other, choice, 1000);
+    const f = mix(webcam, other, choice, 1000, shown);
     assert.deepEqual([f.bl, f.hy, f.ulx, f.v, 'fl' in f], [0.8, 2, 0.2, 2, false]);
     assert.deepEqual([mix(webcam, other, { ...choice, face: 'webcam' }, 1000).bl, mix(webcam, other, { face: 'other', head: 'other', hands: 'other' }, 1000).ulx], [0.2, 0.8]);
     // The other tracker goes quiet: held 300 ms, then down to rest over 800, steadily; the webcam's 0.2 never shows.
     let last = 0.8;
     for (let t = 1020; t <= 3000; t += 20) {
         all(webcam, 0.2, t);
-        const { bl, hy } = mix(webcam, other, choice, t);
+        const { bl, hy } = mix(webcam, other, choice, t, shown);
         assert.equal(hy, 2);
         assert.ok(bl <= last && last - bl < 0.03, `${t}: ${last} to ${bl}`);
         if (t <= 1000 + FRESH_MS) assert.equal(bl, 0.8);
-        if (t >= 1000 + FRESH_MS + OUT_MS) assert.equal(bl, 0);
+        if (t >= 1000 + FRESH_MS + OUT_MS + 20) assert.equal(bl, 0);
         last = bl;
     }
     // Back again: in from rest, no jump.
-    for (let t = 3000; t <= 3400; t += 20) { all(webcam, 0.2, t); all(other, 0.8, t); const { bl } = mix(webcam, other, choice, t); assert.ok(bl >= last && bl - last < 0.09, `${t}: ${last} to ${bl}`); last = bl; }
+    for (let t = 3000; t <= 3400; t += 20) { all(webcam, 0.2, t); all(other, 0.8, t); const { bl } = mix(webcam, other, choice, t, shown); assert.ok(bl >= last && bl - last < 0.09, `${t}: ${last} to ${bl}`); last = bl; }
     assert.equal(last, 0.8);
     // The webcam's arm out of sight: gone from the frame after 300 ms, the other tracker's not in its place.
     for (let t = 3420; t <= 3800; t += 20) { see(webcam.head, { hy: 1 }, t); see(other.l, { al: 1, ulx: 0.9 }, t); }
@@ -447,4 +512,24 @@ test("the mix: each part from the one chosen; a source gone quiet eases to rest 
     see(webcam.l, { al: 1 }, 9000);
     assert.equal(mix(webcam, other, choice, 9000).fl, 1);
     assert.equal(mix(webcam, other, choice, 9301), null);
+});
+
+test('nothing coming for a while, then the same again: the face and head are sent as they were left, not from lower down', () => {
+    // (With no frame, or one that says there's no face, the overlay holds the last by itself.)
+    for (const gap of [320, 350, 500, 900, 1100, 5000]) for (const arm of [false, true]) {
+        const webcam = makeParts(), other = makeParts(), shown = makeShown(), choice = { face: 'other', head: 'other', hands: 'webcam' };
+        const come = (t) => { see(other.head, { hy: 30 }, t); see(other.face, { mo: 0.6 }, t); };
+        const sent = [];
+        const step = (t) => { const f = mix(webcam, other, choice, t, shown); if (f && !f.fl) sent.push([f.hy, f.mo]); };
+        for (let t = 0; t <= 600; t += 30) { come(t); step(t); }
+        for (let t = 630; t < 600 + gap; t += 30) { if (arm) see(webcam.l, { al: 1 }, t); step(t); }
+        for (let t = 600 + gap; t < 1200 + gap; t += 30) { come(t); step(t); }
+        assert.ok(sent.length > 40 && sent.every(([hy, mo]) => hy === 30 && mo === 0.6), `${gap} ms, ${arm ? 'an arm' : 'nothing'}: ${JSON.stringify(sent.find(([hy]) => hy !== 30))}`);
+    }
+    // One of the two gone while the other goes on: that one eases, however long since the last frame, a step at most each.
+    const webcam = makeParts(), other = makeParts(), shown = makeShown(), choice = { face: 'other', head: 'other', hands: 'webcam' };
+    see(other.head, { hy: 30 }, 0); see(other.face, { mo: 0.8 }, 0);
+    assert.equal(mix(webcam, other, choice, 0, shown).mo, 0.8);
+    see(other.head, { hy: 30 }, 2000);
+    assert.equal(mix(webcam, other, choice, 2000, shown).mo.toFixed(2), '0.70');
 });

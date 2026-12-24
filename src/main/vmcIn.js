@@ -10,7 +10,8 @@ const { BONES, BLENDS, headTurn } = require('./vmcFrame');
  *
  * <p>Anyone who can reach the port can write to it, so:
  * - it listens on this computer alone (127.0.0.1) unless the person chose their network;
- * - the first sender is kept (its address and port) until it has been quiet for QUIET_MS; anybody else is dropped meanwhile;
+ * - on the network, a sender from outside it (an address on the internet) is dropped;
+ * - the first sender of a bone or a face value is kept (its address and port) until it has sent none for QUIET_MS; anybody else is dropped meanwhile;
  * - a packet over PACKET_BYTES is dropped unread, and a malformed one gives nothing (osc.js);
  * - a number that isn't finite and a turn that isn't of length 1 are dropped;
  * - names are looked up in a fixed list (Maps), and what's kept is the list's own name, never the text that came;
@@ -39,6 +40,8 @@ const MOVED_COS = Math.cos(Math.PI / 360), MOVED_SHAPE = 0.02;
 const APPLY = Buffer.from('/VMC/Ext/Blend/Apply', 'latin1'), NAME_MOST = 40;
 const TAKEN = new Map([['/VMC/Ext/Bone/Pos', 'bone'], ['/VMC/Ext/Blend/Val', 'blend'], ['/VMC/Ext/Blend/Apply', 'apply'], ['/VMC/Ext/OK', 'ok'], ['/VMC/Ext/T', 'time']]);
 const HOSTS = { pc: '127.0.0.1', network: '0.0.0.0' };
+/** This PC, and the addresses kept for people's own networks: a home's or an office's, a cable's between two PCs, a private one between their devices. */
+const OWN_NETWORK = /^(?:127|10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./;
 const FREE_TRIES = 20;
 
 const finite = (n) => typeof n === 'number' && Number.isFinite(n);
@@ -82,9 +85,9 @@ function portsInUse(platform = process.platform, run = require('child_process').
 class VmcIn {
     /**
      * `onFrame()`: something new has come, at most 60 times a second; `onState()`: the door opened, closed or couldn't. `createSocket`: dgram's; `inUse`:
-     * portsInUse.
+     * portsInUse. `now`: a clock that only goes forward (ms).
      */
-    constructor({ onFrame = () => {}, onState = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
+    constructor({ onFrame = () => {}, onState = () => {}, now = () => performance.now(), setTimer = setTimeout, clearTimer = clearTimeout,
         createSocket = (o) => require('dgram').createSocket(o), inUse = portsInUse } = {}) {
         Object.assign(this, { onFrame, onState, now, setTimer, clearTimer, createSocket, inUse });
         this.socket = null;
@@ -94,13 +97,15 @@ class VmcIn {
         this.looked = 0; // messages looked at, ever
         this.gen = 0; // moved on by every open and close: one still waiting lands nowhere
         this.timer = null;
+        this.asking = null; // the ports in use, being asked for: one asking at a time
         this.forget();
     }
 
     /** Nobody has come yet. */
     forget() {
         this.who = null;
-        this.heardAt = -Infinity;
+        this.heardAt = -Infinity; // a bone or a face value, last
+        this.helloAt = -Infinity; // anything of the five, last
         this.othersAt = -Infinity; // when somebody else was last turned away
         this.bones = new Map(); // name -> { q, at, first, set }
         this.blends = new Map();
@@ -125,10 +130,13 @@ class VmcIn {
 
     /** Open `port`, to this computer (`net` 'pc') or to the network ('network'); one that's open is closed first. Answers the state. */
     async open({ port, net }) {
-        await this.close(true);
-        const gen = this.gen;
+        // (Its number taken before anything is waited for: of two asked for at once, or one closed at once, only the last lands.)
+        const closed = this.close(true), { gen } = this;
+        await closed;
+        if (gen !== this.gen) return this.state;
         this.setState('opening');
-        const used = await this.inUse();
+        if (!this.asking) this.asking = this.inUse().finally(() => { this.asking = null; });
+        const used = await this.asking;
         if (gen !== this.gen) return this.state;
         const why = used.has(port) ? 'EADDRINUSE' : await this.bind(port, HOSTS[net === 'network' ? 'network' : 'pc'], gen);
         if (gen !== this.gen) return this.state;
@@ -192,8 +200,9 @@ class VmcIn {
 
     /** One packet, from whoever sent it. */
     packet(buf, from) {
+        // (Neither a message nor a bundle, or from outside the network: dropped at no cost to the sender we're after.)
+        if (buf.length > PACKET_BYTES || (buf[0] !== 0x2f && buf[0] !== 0x23) || !OWN_NETWORK.test(from.address)) return;
         const now = this.now(), who = `${from.address} ${from.port}`;
-        if (buf.length > PACKET_BYTES) return;
         const quiet = now - this.heardAt > QUIET_MS;
         if (this.who !== null && this.who !== who && !quiet) { this.othersAt = now; return; }
         if (!this.room(buf, now)) return;
@@ -201,10 +210,12 @@ class VmcIn {
         this.tokens -= Math.max(1, looked);
         this.looked += Math.max(1, looked);
         const ours = messages.map(cleanMessage).filter(Boolean);
-        // (Only one that says something we read is a sender: noise never holds the door.)
-        if (!ours.length) { this.setN += looked; return; }
-        if (this.who !== who || quiet) { const { tokens, filledAt, usual } = this; this.forget(); Object.assign(this, { who, tokens, filledAt, usual }); }
-        this.heardAt = now;
+        if (ours.length) this.helloAt = now;
+        // (Only a bone or a face value takes the door and keeps it: noise, or an app that only says it's there, never holds it.)
+        const says = ours.some((m) => m.kind === 'bone' || m.kind === 'blend');
+        if (!ours.length || (!says && (this.who !== who || quiet))) { this.setN += looked; return; }
+        if (this.who !== who || quiet) { const { tokens, filledAt, usual } = this; this.forget(); Object.assign(this, { who, tokens, filledAt, usual, helloAt: now }); }
+        if (says) this.heardAt = now;
         this.setN += messages.length - ours.length;
         this.setStart = false;
         let apply = false;
@@ -295,6 +306,12 @@ class VmcIn {
 
     /** Whether a part came in the last `ms`, and has ever moved. */
     came(part, ms) { return this.moved[part] && this.now() - this.at[part] <= ms; }
+
+    /** Whether an arm can be placed: both its bones came in the last `ms` (a glove alone sends a hand, with no arm to put it on). */
+    limb(side, ms) {
+        const now = this.now();
+        return ['upperarm', 'lowerarm'].every((n) => { const b = this.bones.get((side === 'l' ? 'left' : 'right') + n); return !!b && now - b.at <= ms; });
+    }
 
     /** The head's turn from the chest now, or null when none has come in the last second. */
     head() {

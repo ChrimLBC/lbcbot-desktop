@@ -16,7 +16,8 @@ export function lineOf(o) {
     const parts = PARTS.filter(([k]) => o.arriving[k]).map(([, word]) => word);
     const more = o.others ? ' A second app is sending too: only the first is used.' : '';
     if (parts.length) return { dot: 'on', text: `Arriving: ${listed(parts)}.${more}` };
-    if (o.heard) return { dot: 'wait', text: `Connected, but nothing has moved yet.${more}` };
+    if (o.heard) return { dot: 'wait', text: `Connected, but no face, head or arms have moved yet.${more}` };
+    if (o.others) return { dot: 'wait', text: 'A second app is sending. The first keeps its place until it has been quiet for 5 seconds.' };
     return { dot: 'off', text: 'Nothing is arriving yet.' };
 }
 
@@ -29,7 +30,7 @@ export function initOther({ api, state, paint, fitWebcam }) {
     const save = async (other) => {
         try { state.settings = await api.update({ other }); } catch { /* not saved: the page shows what is */ }
         paint();
-        fitWebcam();
+        if (['on', 'face', 'head', 'hands'].some((k) => k in other)) fitWebcam();
     };
 
     const self = {
@@ -37,6 +38,8 @@ export function initOther({ api, state, paint, fitWebcam }) {
         webcamArms: () => !on() || now().hands === 'webcam',
         /** The webcam has something to do (main's needsWebcam, which decides whether it's asked for). */
         needsWebcam: () => !on() || now().face === 'webcam' || now().head === 'webcam' || (now().hands === 'webcam' && !(state.settings && state.settings.arms === false)),
+        /** It moves some of the avatar (main's usesOther): that goes on when the webcam can't. */
+        goesOn: () => on() && PARTS.some(([k]) => now()[k] === 'other'),
         /** The webcam's face is used: for the face or for the head. */
         webcamFace: () => !on() || now().face === 'webcam' || now().head === 'webcam',
         /** What the preview's corner says while it runs, [text, kind], or null: the webcam's own. */
@@ -56,9 +59,9 @@ export function initOther({ api, state, paint, fitWebcam }) {
             $('vto-body').hidden = !o.on;
             $('vto-swap').checked = o.swap;
             for (const n of document.querySelectorAll('#vto input[type="radio"]')) n.checked = o[n.dataset.key] === n.value;
-            // (Said before the network is ever picked: the question is Windows' own, and comes the moment the port opens to it.)
-            $('vto-ask').hidden = !windows && !mac;
-            $('vto-ask').textContent = `The first time you pick your network, ${windows ? 'Windows asks' : 'your Mac may ask'} if LBCBot may use it. Choose Allow.`;
+            // (Said before the network is ever picked: the question is the system's own, and comes the moment the port opens to it.)
+            const asks = windows || mac ? ` The first time, ${windows ? 'Windows asks' : 'your Mac may ask'} if LBCBot may use it: choose Allow.` : '';
+            $('vto-ask').textContent = net ? `While this is on and LBCBot is open, anyone on that network could move your avatar.${asks}` : `For a phone or another PC, pick your network.${asks}`;
 
             const line = lineOf(o), port = $('vto-port');
             $('vto-dot').className = `dot dot--${line.dot}`;
@@ -77,7 +80,7 @@ export function initOther({ api, state, paint, fitWebcam }) {
             if (!arms) $('vt-hands-switch').classList.add('is-away');
             // (Nor is there a picture to count or save without the webcam.)
             if (state.phase === 'on' && !state.stream) { $('vt-save').classList.add('is-away'); $('vt-save').disabled = true; $('vt-count').hidden = true; }
-            if (!self.webcamFace()) { $('vt-calibrate').classList.add('is-away'); $('vt-calibrate').disabled = true; }
+            if (!self.webcamFace() || (state.phase === 'on' && !state.stream)) { $('vt-calibrate').classList.add('is-away'); $('vt-calibrate').disabled = true; }
         },
     };
 
