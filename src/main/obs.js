@@ -685,22 +685,40 @@ class ObsBridge {
             restart_when_active: false,
         };
 
-        const existingId = await this.findSceneItemId(targetScene, inputName).catch(() => null);
-        if (existingId != null) {
-            // Re-running setup should refresh the existing source (new key, new size) rather than pile up
-            // "Overlay (2)" inputs next to it.
-            await this.obs.call('SetInputSettings', { inputName, inputSettings: settings, overlay: true });
-            return { created: false, sceneName: targetScene, inputName };
+        // OBS allows one source of a name across the whole collection, whatever scene it is in. So this overlay's source
+        // is looked for everywhere: found, it is refreshed (new key, new size) and put in the scene if it isn't there yet.
+        const { inputs = [] } = await this.obs.call('GetInputList');
+        const kinds = new Map(inputs.map((i) => [i.inputName, i.unversionedInputKind || i.inputKind]));
+        let name = inputName;
+        for (let n = 2; kinds.has(name) && !(await this.showsOverlay(name, kinds.get(name), url)); n += 1) {
+            name = `${inputName} (${n})`; // the name is something else's: another overlay named the same, or not a page
+        }
+
+        if (kinds.has(name)) {
+            const itemId = await this.findSceneItemId(targetScene, name);
+            if (itemId == null) {
+                await this.obs.call('CreateSceneItem', { sceneName: targetScene, sourceName: name, sceneItemEnabled: true });
+            }
+            await this.obs.call('SetInputSettings', { inputName: name, inputSettings: settings, overlay: true });
+            return { created: false, sceneName: targetScene, inputName: name };
         }
 
         await this.obs.call('CreateInput', {
             sceneName: targetScene,
-            inputName,
+            inputName: name,
             inputKind: 'browser_source',
             inputSettings: settings,
             sceneItemEnabled: true,
         });
-        return { created: true, sceneName: targetScene, inputName };
+        return { created: true, sceneName: targetScene, inputName: name };
+    }
+
+    /** Whether the input is a browser source of the overlay `url` shows. One whose page can't be read as an overlay's isn't ours to change. */
+    async showsOverlay(inputName, kind, url) {
+        if (kind !== 'browser_source') return false;
+        const { inputSettings } = await this.obs.call('GetInputSettings', { inputName });
+        const shown = overlayIdOf(inputSettings && inputSettings.url);
+        return shown != null && shown === overlayIdOf(url);
     }
 
     async getSceneList() {
@@ -722,6 +740,16 @@ class ObsBridge {
             requestType: 'emit_event',
             requestData: { event_name: name, event_data: data },
         });
+    }
+}
+
+/** The overlay a component-view URL shows, from its packed `data`; null for any other page. */
+function overlayIdOf(url) {
+    try {
+        const data = JSON.parse(Buffer.from(new URL(url).searchParams.get('data'), 'base64').toString());
+        return data.overlayId == null ? null : String(data.overlayId);
+    } catch {
+        return null;
     }
 }
 

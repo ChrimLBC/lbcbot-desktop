@@ -2203,7 +2203,7 @@ function registerIpc() {
                 width,
                 height,
             });
-            log(`${result.created ? 'Created' : 'Updated'} browser source "${result.inputName}" in "${result.sceneName}".`);
+            log(`${result.created ? 'Created' : 'Reused'} browser source "${result.inputName}" in "${result.sceneName}".`);
             return { ok: true, ...result };
         } catch (error) {
             return { ok: false, error: error.message };

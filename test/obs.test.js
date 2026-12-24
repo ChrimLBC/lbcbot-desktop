@@ -507,3 +507,51 @@ test('a failed GetStreamStatus while off sends uptime 0, not null', async () => 
     await fire();
     assert.deepEqual(posts[0].stream, { state: 'off', uptimeMs: 0 });
 });
+
+/** An OBS that keeps sources as the real one does: one of a name in the whole collection, shown in any number of scenes. */
+class SourcesClient extends FakeClient {
+    constructor() {
+        super();
+        this.inputs = new Map();
+        this.scenes = { Game: [], Chat: [] };
+    }
+
+    async call(name, req = {}) {
+        this.calls.push(name);
+        if (name === 'GetInputList') return { inputs: [...this.inputs].map(([inputName, i]) => ({ inputName, inputKind: i.kind })) };
+        if (name === 'GetInputSettings') return { inputSettings: this.inputs.get(req.inputName).settings };
+        if (name === 'GetSceneItemList') return { sceneItems: this.scenes[req.sceneName].map((sourceName, n) => ({ sourceName, sceneItemId: n + 1 })) };
+        if (name === 'CreateInput') {
+            if (this.inputs.has(req.inputName)) throw new Error('A source already exists by that input name.');
+            this.inputs.set(req.inputName, { kind: req.inputKind, settings: req.inputSettings });
+            this.scenes[req.sceneName].push(req.inputName);
+        }
+        if (name === 'CreateSceneItem') this.scenes[req.sceneName].push(req.sourceName);
+        if (name === 'SetInputSettings') Object.assign(this.inputs.get(req.inputName).settings, req.inputSettings);
+        return {};
+    }
+}
+const overlayUrl = (overlayId, key) => `https://lbcbot.com/component-view?data=${encodeURIComponent(Buffer.from(JSON.stringify({ key, overlayId })).toString('base64'))}`;
+
+test('an overlay added to a second scene is the same source, with the new key, and is never in a scene twice', async () => {
+    const client = new SourcesClient();
+    const { bridge } = makeBridge(client);
+    const add = (sceneName, key) => bridge.createBrowserSource({ sceneName, inputName: 'LBCBot - Main', url: overlayUrl('a1', key) });
+    assert.equal((await add('Game', 'k1')).created, true);
+    assert.equal((await add('Chat', 'k2')).created, false);
+    await add('Chat', 'k3');
+    assert.deepEqual(client.scenes, { Game: ['LBCBot - Main'], Chat: ['LBCBot - Main'] });
+    assert.equal(client.inputs.size, 1);
+    assert.equal(client.inputs.get('LBCBot - Main').settings.url, overlayUrl('a1', 'k3'));
+});
+
+test('a name taken by another overlay or another kind of source is left alone', async () => {
+    const client = new SourcesClient();
+    const { bridge } = makeBridge(client);
+    client.inputs.set('LBCBot - Main', { kind: 'browser_source', settings: { url: overlayUrl('a1', 'k1') } });
+    client.inputs.set('LBCBot - Main (2)', { kind: 'text_ft2_source_v2', settings: {} });
+    const add = () => bridge.createBrowserSource({ sceneName: 'Chat', inputName: 'LBCBot - Main', url: overlayUrl('b2', 'k2') });
+    assert.equal((await add()).inputName, 'LBCBot - Main (3)');
+    assert.deepEqual([(await add()).created, client.scenes.Chat], [false, ['LBCBot - Main (3)']]);
+    assert.equal(client.inputs.get('LBCBot - Main').settings.url, overlayUrl('a1', 'k1'));
+});
