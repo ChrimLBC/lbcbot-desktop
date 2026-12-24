@@ -199,10 +199,11 @@ const apart = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
  * planSquares entry (its arms are medians, so a body read the wrong way round for one picture swaps nothing).
  *   Readings of one hand (both squares often hold both hands) count once, the one nearest its own square's middle kept. A hand may be an
  * arm's when its wrist is within nearWrist of that arm's; the arms then take the hands so that as many as can have one, never one hand
- * read twice for both (sameArm), and among those the way whose wrists and knuckles lie nearest the body's. Returns { l, r }: a hand of
+ * read twice for both (sameArm: of the wrists' distance, the medians' or this picture's own `body`'s, whichever is less, so hands that meet
+ * for a moment in a clap stay two), and among those the way whose wrists and knuckles lie nearest the body's. Returns { l, r }: a hand of
  * `found`, or null.
  */
-function sideHands(found, plan, { w, h }, set = FOLLOW) {
+function sideHands(found, plan, { w, h }, set = FOLLOW, body = null) {
     const near = set.nearWrist * plan.reach, same = set.sameHand * plan.reach;
     const list = found.map((hand) => {
         const at = hand.img.map((q) => px(q, w, h)), [x, y, side] = hand.square;
@@ -216,7 +217,8 @@ function sideHands(found, plan, { w, h }, set = FOLLOW) {
         if (!arm || apart(c.at[0], arm[0]) > near) return Infinity;
         return HAND_AS_POSE.reduce((a, p, i) => a + apart(c.at[p], arm[i]) / HAND_AS_POSE.length, 0);
     };
-    const least = plan.arms.l && plan.arms.r ? set.sameArm * apart(plan.arms.l[0], plan.arms.r[0]) : 0;
+    const wrist = (s) => Array.from(body.subarray(ARMS[s][1] * 2, ARMS[s][1] * 2 + 2));
+    const least = plan.arms.l && plan.arms.r ? set.sameArm * Math.min(apart(plan.arms.l[0], plan.arms.r[0]), body ? apart(wrist('l'), wrist('r')) : Infinity) : 0;
     let best = { n: 0, cost: Infinity, l: null, r: null };
     for (const l of [null, ...hands]) {
         for (const r of [null, ...hands]) {
@@ -240,7 +242,7 @@ function rowOf(base, plan, got, set = FOLLOW) {
             if (one.img && one.img.length === HAND_POINTS && plan[from]) found.push({ ...one, img: outOfSquare(one.img, plan[from], w, h), from, square: plan[from] });
         }
     }
-    const on = found.length ? sideHands(found, plan, { w, h }, set) : { l: null, r: null };
+    const on = found.length ? sideHands(found, plan, { w, h }, set, bodyOf(base).pts) : { l: null, r: null };
     const hands = [], index = { l: -1, r: -1 };
     for (const s of SIDES) {
         if (!on[s]) continue;

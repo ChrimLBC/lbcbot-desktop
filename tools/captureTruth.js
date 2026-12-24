@@ -23,6 +23,7 @@ const fs = require('fs');
 const path = require('path');
 const C = require('./captureCalib');
 const S = require('./captureScene');
+const { FOLLOW } = require('./captureFollow');
 
 /** The truth's own version: a change to how it's made or written is a new number, so a new id and a new folder. */
 const TRUTH_V = 4; // (2: the hand pass scores both labellings on the same points, CAP-5 review; 3: pair lines, the path settles conflicts, CAP-5b;
@@ -964,10 +965,20 @@ function fillHand(tr, i, hd, side) {
     for (let p = 0; p < 21; p += 1) put(tr, i, HAND0[side] + p, hd.pts[p * 2], hd.pts[p * 2 + 1], hd.score);
 }
 
+/** Was the body read left for right (swapPose) in most of the pictures within `ms` of frame i? */
+function mostlySwapped(tr, i, ms = FOLLOW.medianMs) {
+    let n = 0, on = 0;
+    const see = (k) => { n += 1; on += tr.swapped[k]; };
+    for (let k = i; k >= 0 && tr.at[k] >= tr.at[i] - ms; k -= 1) see(k);
+    for (let k = i + 1; k < tr.n && tr.at[k] <= tr.at[i] + ms; k += 1) see(k);
+    return on * 2 > n;
+}
+
 /**
  * Each camera frame's hands given sides by nearness to the pose's wrists: the track's 3D wrists seen through the camera; without them,
  * the frame's own Pose wrists; without those, the hand's own label (which reads the picture mirrored: "Right" is the person's left). A hand
- * read from a following square (captureFollow.js) comes with its side, taken where the two wrists aren't both known.
+ * read from a following square (captureFollow.js) comes with its side, taken where the two wrists aren't both known: that side is the body's
+ * as read, by its middle over a few pictures, so where the body was read left for right in most of those (put right since), it's the other.
  */
 function sideHands(tracks, cams, pose, grid) {
     const P = C.newProj(false);
@@ -986,7 +997,10 @@ function sideHands(tracks, cams, pose, grid) {
             const wl = wrist(15), wr = wrist(16);
             const d = (hd, p) => (p ? Math.hypot(hd.pts[0] - p[0], hd.pts[1] - p[1]) : 1e6);
             let sides;
-            if (!(wl && wr) && hands.every((hd) => hd.side)) sides = hands.map((hd) => [hd, hd.side]);
+            if (!(wl && wr) && hands.every((hd) => hd.side)) {
+                const turned = mostlySwapped(tr, i);
+                sides = hands.map((hd) => [hd, turned ? (hd.side === 'l' ? 'r' : 'l') : hd.side]);
+            }
             else if (wl || wr) {
                 if (hands.length >= 2) { const [a, b] = hands; sides = d(a, wl) + d(b, wr) <= d(a, wr) + d(b, wl) ? [[a, 'l'], [b, 'r']] : [[a, 'r'], [b, 'l']]; }
                 else sides = [[hands[0], d(hands[0], wl) <= d(hands[0], wr) ? 'l' : 'r']];

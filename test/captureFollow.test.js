@@ -7,6 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const F = require('../tools/captureFollow');
 const C = require('../tools/captureCalib');
+const T = require('../tools/captureTruth');
 
 const W = 1920, H = 1080;
 const near = (a, b, by, what) => assert.ok(Math.abs(a - b) <= by, `${what || ''} ${a} is not within ${by} of ${b}`);
@@ -158,6 +159,13 @@ test('one hand read twice, a little apart: never both arms\'', () => {
     assert.deepEqual(sidesOf(out), [0.9, null]);
 });
 
+test('hands that meet for one picture, as in a clap, stay two', () => {
+    const rows = still(60, { l: [980, 600], r: [840, 600] });
+    rows[30] = row(30, rows[30].at, { l: [921, 600], r: [899, 600] });
+    const p = plan(rows)[30], out = F.rowOf(rows[30], p, { row: 30, readMs: 1, face: null, l: [handAt([921, 600], 'l', p.l, { score: 0.9 })], r: [handAt([899, 600], 'r', p.r, { score: 0.8 })] });
+    assert.deepEqual(sidesOf(out), [0.9, 0.8]);
+});
+
 test('a body read the wrong way round for one picture swaps no hands', () => {
     const rows = still(60, { l: [960, 600], r: [900, 600] });
     rows[30] = row(30, rows[30].at, { l: [900, 600], r: [960, 600] });
@@ -201,6 +209,26 @@ test('the calibration takes the side as said, where the wrists can\'t say and th
     for (const j of [15, 16]) { out.pose.img[j] = [...out.pose.img[j]]; out.pose.img[j][3] = 0.25; }
     const tr = C.trackOf([out], { k: 0, fps: 30, w: W, h: H }, { despike: 0 }), read = (side) => Array.from({ length: 21 }, (_, i) => tr.ok[C.HAND_BASE[side] + i]).reduce((a, b) => a + b, 0);
     assert.deepEqual([read('l'), read('r')], [21, 0]);
+});
+
+test('the truth takes the side as said where a wrist isn\'t known, turned over where the body had been read the wrong way round', () => {
+    for (const [what, wrong] of [['never', () => false], ['for a while', (i) => i >= 10 && i < 30], ['in one picture', (i) => i === 20]]) {
+        // (The left hand alone in view at 1010; the right arm hidden, said to be at 890.)
+        const rows = Array.from({ length: 40 }, (_, i) => {
+            const r = row(i, (i * 1000) / 30, wrong(i) ? { l: [890, 600], r: [1010, 600] } : { l: [1010, 600], r: [890, 600] });
+            for (const j of wrong(i) ? F.ARMS.l : F.ARMS.r) r.pose.img[j][3] = 0.2;
+            return r;
+        });
+        const plans = plan(rows), out = rows.map((r, i) => {
+            const p = plans[i], s = p.l[0] > p.r[0] ? 'l' : 'r';
+            return F.rowOf(r, p, { row: i, readMs: 1, face: null, l: [], r: [], [s]: [handAt([1010, 600], 'l', p[s])] });
+        });
+        const cam = { k: 0, w: W, h: H, fps: 30, d: 0 }, tr = T.readTrack(out, cam);
+        rows.forEach((_, i) => { if (wrong(i)) T.swapPose(tr, i); });
+        T.sideHands([tr], [cam], T.newSeries(200), { t0: 0, step: 10, n: 200 });
+        const read = (s) => rows.filter((_, i) => tr.read[i * tr.J + T.HAND0[s]]).length;
+        assert.deepEqual([read('l'), read('r')], [40, 0], what);
+    }
 });
 
 test('its own id, new with the reading it comes from, the tracker and any setting; and it says it isn\'t live', () => {

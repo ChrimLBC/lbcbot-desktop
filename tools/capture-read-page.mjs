@@ -77,10 +77,13 @@ function gzLines(file) {
     const out = fs.createWriteStream(null, { fd });
     const gz = zlib.createGzip({ level: 6 });
     gz.pipe(out);
+    // (A full disk ends the file, and with it whoever waits for room in it.)
+    const done = new Promise((resolve, reject) => { out.on('finish', resolve); out.on('error', reject); gz.on('error', reject); });
+    done.catch(() => {});
     let bytesIn = 0;
     return {
-        async line(o) { const s = `${JSON.stringify(o)}\n`; bytesIn += s.length; if (!gz.write(s)) await new Promise((r) => gz.once('drain', r)); },
-        async close() { await new Promise((resolve, reject) => { out.on('finish', resolve); out.on('error', reject); gz.end(); }); return { bytesIn, bytes: fs.statSync(file).size }; },
+        async line(o) { const s = `${JSON.stringify(o)}\n`; bytesIn += s.length; if (!gz.write(s)) await Promise.race([new Promise((r) => { gz.once('drain', r); }), done]); },
+        async close() { gz.end(); await done; return { bytesIn, bytes: fs.statSync(file).size }; },
     };
 }
 
