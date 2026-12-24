@@ -428,6 +428,7 @@ test('whatever a sender wraps its frame in, or sends beside it, each part goes o
         '14 devices after the face, plain': (t) => [...pose(t), ...device(14, t)],
         '14 devices after the face, bundled': (t) => [...send.packets(pose(t)), ...some(device(14, t), 7)],
         'devices every other frame': (t) => [bundle(...pose(t), ...(Math.round(t * 1000) % 2 ? device(30, t) : []))],
+        'devices every other frame, plain': (t) => [...pose(t), ...(Math.round(t * 1000) % 2 ? device(30, t) : [])],
     };
     for (const [name, make] of Object.entries(kinds)) for (const hz of [60, 90]) for (const even of [true, false]) {
         const { door, from, pass } = standIn();
