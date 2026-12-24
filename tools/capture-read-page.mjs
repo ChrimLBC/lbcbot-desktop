@@ -1,6 +1,7 @@
 /**
  * The offline reader's hidden page (tools/capture-read.js starts it, one a part): decode by the index, read every frame with the shipped
- * trackers, write the readings. Or the bitrate check: the same frames read before and after the capture window's encoder at each rate.
+ * trackers, write the readings. Or, with --follow, read only the squares that follow the hands and the head. Or the bitrate check: the same
+ * frames read before and after the capture window's encoder at each rate.
  */
 const nodeRequire = globalThis.require;
 const fs = nodeRequire('fs');
@@ -13,6 +14,7 @@ const arg = process.argv.find((a) => a.startsWith('--capread='));
 const job = JSON.parse(fs.readFileSync(arg.slice('--capread='.length), 'utf8'));
 const ROOT = job.root;
 const L = nodeRequire(path.join(ROOT, 'tools/captureReadLib.js'));
+const W = nodeRequire(path.join(ROOT, 'tools/captureFollow.js'));
 const { parseIndex } = nodeRequire(path.join(ROOT, 'src/main/vtuberCapture.js'));
 const { frameOut } = nodeRequire(path.join(ROOT, 'src/main/vtuberRecord.js'));
 const Q = nodeRequire(path.join(ROOT, 'src/renderer/vtuberCaptureQueue.js'));
@@ -142,6 +144,78 @@ async function readCamera() {
         file: path.basename(file), bytes: written.bytes, startMs: performance.timeOrigin + t0, endMs: performance.timeOrigin + t0 + wallMs, readSum: s.readMs.reduce((a, b) => a + b, 0),
     };
     send({ type: 'done', stats, entries: job.front ? entries : null, names });
+}
+
+/* ---- Read the squares that follow the hands and the head (--follow) ------------------------------------------------------------------- */
+
+const r6 = (x) => (Number.isFinite(x) ? Math.round(x * 1e6) / 1e6 : null);
+const xyz = (list) => list.map((q) => [r6(q.x), r6(q.y), r6(q.z)]);
+
+/**
+ * A part of a camera read from its squares (captureFollow.js planSquares, main's file `job.squares`): the shipped hand model twice (a
+ * square a hand, each following its own from picture to picture) and the face model once, no body. A line a picture: { row, readMs, l, r, face },
+ * the points across the square; main sides them and joins them to the whole-picture reading.
+ */
+async function readSquares() {
+    const { landmarkerOptions, handOptions } = await import(new URL('../src/shared/tracker/faceTracker.js', location.href).href);
+    const { lipGapOf, faceBoxOf } = await import(new URL('../src/shared/tracker/faceFrame.js', location.href).href);
+    const vision = await import(new URL('../node_modules/@mediapipe/tasks-vision/vision_bundle.mjs', location.href).href);
+    const fileset = await vision.FilesetResolver.forVisionTasks(new URL('../node_modules/@mediapipe/tasks-vision/wasm', location.href).href);
+    const bytes = (f) => new Uint8Array(fs.readFileSync(path.join(ROOT, 'src/assets/vtuber', f)));
+    const hand = () => vision.HandLandmarker.createFromOptions(fileset, handOptions(bytes(L.MODEL_FILES.hands), job.build.delegate));
+    const readers = { l: await hand(), r: await hand(), head: await vision.FaceLandmarker.createFromOptions(fileset, landmarkerOptions(bytes(L.MODEL_FILES.face), job.build.delegate)) };
+    const rows = parseIndex(fs.readFileSync(path.join(job.dir, job.index), 'utf8')), plan = new Map(JSON.parse(fs.readFileSync(job.squares, 'utf8')));
+    const views = {};
+    for (const s of ['l', 'r', 'head']) views[s] = new OffscreenCanvas(8, 8).getContext('2d', { alpha: false });
+    /** The square of `s` cut from the picture, 1:1. */
+    const cut = (vf, s, sq) => {
+        const cx = views[s], side = sq[2];
+        if (cx.canvas.width !== side) { cx.canvas.width = side; cx.canvas.height = side; }
+        cx.imageSmoothingEnabled = false;
+        for (const d of W.drawsOf(sq, vf.displayWidth, vf.displayHeight)) cx.drawImage(vf, ...d);
+        return cx.canvas;
+    };
+    const handsIn = (r) => r.landmarks.map((img, j) => {
+        const c = r.handedness && r.handedness[j] && r.handedness[j][0];
+        return { img: xyz(img), world: r.worldLandmarks && r.worldLandmarks[j] ? xyz(r.worldLandmarks[j]) : null, label: c && c.categoryName === 'Right' ? 'Right' : 'Left', score: c ? r6(c.score) : null };
+    });
+    const w = gzLines(path.join(job.out, `cam-${job.k}.part-${job.part || 0}.jsonl.gz`));
+    const s = { frames: 0, errors: 0, readSum: 0, first: null, last: null }, byTs = new Map(), t0 = performance.now();
+    let lastSaid = t0, base = null, clock = 0, namesSent = '';
+    const chunks = (function* () { for (const c of chunksOf(job.dir, job.video, rows, job.warm, job.to)) { byTs.set(c.row.ts, c.i); yield c; } }());
+    await decodeAll(job.codec, chunks, async (vf) => {
+        const i = byTs.get(vf.timestamp), row = rows[i], sq = plan.get(row.n);
+        byTs.delete(vf.timestamp);
+        // (The models' clock only goes forward: the camera's own time from the first picture, carried on where a camera opened again steps back.)
+        if (base == null || vf.timestamp / 1000 - base <= clock) base = vf.timestamp / 1000 - clock - (base == null ? 1 : 33);
+        clock = vf.timestamp / 1000 - base;
+        const r0 = performance.now(), got = { row: row.n, readMs: 0, l: null, r: null, face: null };
+        try {
+            for (const k of ['l', 'r']) if (sq && sq[k]) got[k] = handsIn(readers[k].detectForVideo(cut(vf, k, sq[k]), clock));
+            if (sq && sq.head) {
+                const f = readers.head.detectForVideo(cut(vf, 'head', sq.head), clock);
+                const cats = f.faceBlendshapes && f.faceBlendshapes[0] && f.faceBlendshapes[0].categories, m = f.facialTransformationMatrixes && f.facialTransformationMatrixes[0], lm = f.faceLandmarks && f.faceLandmarks[0];
+                if (cats && m && lm) {
+                    const names = cats.map((c) => c.categoryName), key = names.join(','), box = faceBoxOf(lm);
+                    if (i >= job.from && key !== namesSent) { namesSent = key; await w.line({ ev: 'names', names }); }
+                    got.face = { s: cats.map((c) => r6(c.score)), m: Array.from(m.data, r6), lip: r6(lipGapOf(lm, 1)), box: box ? Array.from(box, r6) : null };
+                }
+            }
+        } catch { got.err = 1; got.l = null; got.r = null; got.face = null; } finally { vf.close(); }
+        got.readMs = Math.round((performance.now() - r0) * 1000) / 1000;
+        if (i < job.from) return; // (the warm-up: read, not written)
+        s.frames += 1; s.readSum += got.readMs;
+        if (got.err) s.errors += 1;
+        await w.line(got);
+        if (s.first == null) s.first = row.ts;
+        s.last = row.ts;
+        const now = performance.now();
+        if (now - lastSaid > 5000) { lastSaid = now; send({ type: 'progress', k: job.k, frames: s.frames, speed: Math.round(((s.last - s.first) / 1000 / (now - t0)) * 100) / 100 }); }
+    });
+    await w.close();
+    for (const m of Object.values(readers)) m.close();
+    send({ type: 'done', stats: { k: job.k, part: job.part, frames: s.frames, errors: s.errors, readSum: s.readSum, file: `cam-${job.k}.part-${job.part || 0}.jsonl.gz`,
+        startMs: performance.timeOrigin + t0, endMs: performance.timeOrigin + performance.now() } });
 }
 
 /* ---- The bitrate check -------------------------------------------------------------------------------------------------------------- */
@@ -419,7 +493,7 @@ async function bitrateCheck() {
 
 (async () => {
     try {
-        if (job.mode === 'bitrate') await bitrateCheck(); else await readCamera();
+        if (job.mode === 'bitrate') await bitrateCheck(); else if (job.mode === 'follow') await readSquares(); else await readCamera();
     } catch (e) {
         send({ type: 'error', why: String((e && e.stack) || e) });
     }

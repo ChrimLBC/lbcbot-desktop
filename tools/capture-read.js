@@ -18,6 +18,12 @@
  *     --pose-model <file>: read Pose with this .task file (an absolute path outside the repo, e.g. pose_landmarker_heavy.task) in place of
  *     the shipped lite one: offline truth only, never shipped. The models' sha then hashes that file (so the reader id differs), `reads` names
  *     it (lite / full / heavy, by the file's name), and read.json and each camera file's header record its name and sha256. Absent: unchanged.
+ *   node tools/capture-read.js <session dir> --follow [<reader id>] [--cams 0,2] [--delegate CPU|GPU] [--split 4] [--together] [--serial]
+ *     the hands and the face read again from small squares that follow them (CAP-7h; tools/captureFollow.js says why and how), placed by the
+ *     body in a whole-picture reading already there (<reader id>; without one, the only one that has these cameras). Writes its own folder,
+ *     <session>/read/f…/: cam-<k>.jsonl.gz, that reading's rows with the hands (each on the arm the body says) and the face from the
+ *     squares, and read.json. Offline only: the squares' places use later pictures, and read.json says so. No v1 record (it holds what a
+ *     live page would have sent, which this isn't).
  *   node tools/capture-read.js --bitrate <out.json> (--src <session dir>:<k> | --y4m <file>) [--rates 5,10,20] [--seconds 20] [--at <s>] [--delegate CPU|GPU] [--video] [--bitrate-mode constant] [--latency quality] [--touch] [--dot <dots.json>]
  *       [--gate] [--hold <at s>:<s>[:<noise>]] [--codec h264|hevc]
  *     the bitrate check (risk 5): the same frames read before encoding and after encoding at each rate (Mbps) with the capture window's
@@ -58,11 +64,14 @@ if (!process.versions.electron) {
 
 const { app, BrowserWindow, ipcMain } = require('electron');
 const L = require('./captureReadLib');
+const W = require('./captureFollow');
 const { parseIndex } = require('../src/main/vtuberCapture');
 const { writeRecord } = require('../src/main/vtuberRecord');
 const { execFileSync, spawn } = require('child_process');
 const os = require('os');
 const v8 = require('v8');
+const zlib = require('zlib');
+const readline = require('readline');
 
 const argv = process.argv.slice(process.argv.indexOf(__filename) + 1);
 const opt = (name, dflt = null) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : dflt; };
@@ -228,19 +237,141 @@ async function readSession() {
     if (!fs.existsSync(sj)) return fail(`no session.json in ${dir}`);
     const session = JSON.parse(fs.readFileSync(sj, 'utf8'));
     if (session.kind !== 'lbcbot-capture') return fail('not a capture session');
-    const build = trackerBuild(DELEGATE);
+    let build = trackerBuild(DELEGATE);
     const want = opt('cams') ? opt('cams').split(',').map(Number) : null;
     const cams = session.cameras.filter((c) => c.state !== 'error' && fs.existsSync(path.join(dir, c.video)) && (!want || want.includes(c.k)));
     if (!cams.length) return fail('no camera to read');
+    const from = flag('follow') ? wholeReading(dir, cams) : null;
+    if (from) build = followBuild(build, from);
     let out;
     try { out = L.makeReadDir(dir, build.id); } catch (e) { return fail(e.code === 'EEXIST' ? `already read by ${build.id}: ${path.join(dir, 'read', build.id)}` : e.message); }
     log(`reader ${build.id} → ${out}`);
     // (A failed read leaves nothing: the other parts stopped and the folder gone, so the same reader can run again.)
-    try { await readInto(dir, out, session, build, cams); } catch (e) {
+    try { await (from ? followInto : readInto)(dir, out, session, build, cams); } catch (e) {
         for (const c of partProcs) c.kill('SIGKILL');
         fs.rmSync(out, RM);
         throw e;
     }
+}
+
+/** Every part read: one camera after another, its parts at once; --together: every camera's parts at once; --serial: one window at a time. */
+async function runJobs(cams, jobs) {
+    const progress = (m) => log(`  cam ${m.k}: ${m.frames} frames, ${m.speed}x`);
+    const results = [];
+    const coresOf = new Map();
+    const groups = flag('together') ? [jobs] : flag('serial') ? jobs.map((j) => [j]) : cams.map((c) => jobs.filter((j) => j.k === c.k));
+    for (const g of groups) {
+        const meter = cpuMeter();
+        results.push(...await Promise.all(g.map((j) => (flag('one-process') ? runWindow(j, progress) : runPart(j, progress)))));
+        const c = meter.stop();
+        for (const j of g) coresOf.set(j.k, c);
+    }
+    return { results, coresOf };
+}
+const orderName = () => (flag('together') ? 'together' : flag('serial') ? 'serial' : 'a camera at a time');
+
+/* ---- --follow (CAP-7h) ---------------------------------------------------------------------------------------------------------------- */
+
+/** The whole-picture reading --follow takes its bodies from: the one named, or the only one that has every camera asked for. */
+function wholeReading(dir, cams) {
+    if (argv.includes('--pose-model')) return fail('--pose-model with --follow: the bodies are the whole-picture reading\'s; read that with it first');
+    const has = (id) => {
+        try {
+            const run = JSON.parse(fs.readFileSync(path.join(dir, 'read', id, 'read.json'), 'utf8'));
+            return run.kind === 'lbcbot-capture-read-run' && !run.follow && cams.every((c) => fs.existsSync(path.join(dir, 'read', id, `cam-${c.k}.jsonl.gz`)));
+        } catch { return false; }
+    };
+    const named = opt('follow');
+    if (named && !named.startsWith('--')) {
+        if (!/^[A-Za-z0-9._-]{1,80}$/.test(named) || !has(named)) return fail(`--follow ${named}: not a whole-picture reading of these cameras in ${path.join(dir, 'read')}`);
+        return named;
+    }
+    const all = fs.existsSync(path.join(dir, 'read')) ? fs.readdirSync(path.join(dir, 'read')).filter(has) : [];
+    if (all.length !== 1) return fail(all.length ? `--follow <reader id>: one of ${all.join(', ')}` : '--follow: read the whole pictures first (without --follow)');
+    return all[0];
+}
+function followBuild(build, from) {
+    const { source, mediapipe, modelsSha, delegate } = build;
+    return { id: W.followId({ from, source, mediapipe, modelsSha, delegate }), source, mediapipe, modelsSha, delegate, filter: false,
+        reads: 'face+hands in squares that follow them', models: { face: L.MODEL_FILES.face, hands: L.MODEL_FILES.hands }, follow: W.followNotes(from) };
+}
+/** A readings file's lines, parsed, streamed from its gzip. */
+async function* linesOf(file) {
+    const src = fs.createReadStream(file), gz = zlib.createGunzip();
+    src.on('error', (e) => gz.destroy(e));
+    for await (const line of readline.createInterface({ input: src.pipe(gz), crlfDelay: Infinity })) if (line) yield JSON.parse(line);
+}
+
+async function followInto(dir, out, session, build, cams) {
+    const t0 = Date.now(), base = path.join(dir, 'read', build.follow.from), split = Math.max(1, Number(opt('split', 4)));
+    const jobs = [], plans = new Map();
+    for (const c of cams) {
+        const bodies = [];
+        let size = null;
+        for await (const x of linesOf(path.join(base, `cam-${c.k}.jsonl.gz`))) if (x.row != null) { bodies.push(W.bodyOf(x)); size = size || { w: x.w, h: x.h }; }
+        if (!bodies.length) return fail(`camera ${c.k}: no rows in ${build.follow.from}`);
+        const plan = W.planSquares(bodies, size);
+        plans.set(c.k, plan);
+        const squares = path.join(out, `.squares-${c.k}.json`);
+        fs.writeFileSync(squares, JSON.stringify(plan.map((p) => [p.row, { l: p.l, r: p.r, head: p.head }])), { mode: 0o600, flag: 'wx' });
+        const parts = L.splitRows(parseIndex(fs.readFileSync(path.join(dir, c.index), 'utf8')), c.got && c.got.frameRate > 45 ? split * 2 : split, L.WARM_S);
+        parts.forEach((p, part) => jobs.push({ mode: 'follow', root: ROOT, dir, out, build, k: c.k, codec: c.codec, video: c.video, index: c.index, squares, part, ...p }));
+    }
+    const { results, coresOf } = await runJobs(cams, jobs), perCam = [];
+    for (const c of cams) {
+        const mine = results.map((r) => r.stats).filter((s) => s.k === c.k).sort((a, b) => a.part - b.part);
+        const st = await joinCamera({ c, session, build, plan: plans.get(c.k), base: path.join(base, `cam-${c.k}.jsonl.gz`), parts: mine.map((s) => path.join(out, s.file)), file: path.join(out, `cam-${c.k}.jsonl.gz`) });
+        for (const s of mine) fs.rmSync(path.join(out, s.file));
+        fs.rmSync(path.join(out, `.squares-${c.k}.json`));
+        const wallS = Math.round(Math.max(...mine.map((s) => s.endMs)) - Math.min(...mine.map((s) => s.startMs))) / 1000;
+        perCam.push({ k: c.k, fps: c.got && c.got.frameRate, parts: mine.length, ...st, wallS, cores: coresOf.get(c.k),
+            readMsMean: Math.round((mine.reduce((a, s) => a + s.readSum, 0) / Math.max(1, st.frames)) * 10) / 10, speed: Math.round((st.videoS / wallS) * 100) / 100 });
+    }
+    const summary = {
+        kind: 'lbcbot-capture-read-run', v: L.READER_V, reader: build, follow: build.follow, session: session.id, wallS: (Date.now() - t0) / 1000,
+        windows: jobs.length, split, order: orderName(), cameras: perCam,
+    };
+    fs.writeFileSync(path.join(out, 'read.json'), JSON.stringify(summary, null, 1), { mode: 0o600, flag: 'wx' });
+    for (const st of perCam) log(`cam ${st.k}: ${JSON.stringify(st)}`);
+    log(`${summary.wallS} s, ${jobs.length} windows, ${summary.order}`);
+}
+
+/** A camera's finished file: the whole-picture reading's rows in their order, each with what its squares read (the parts' lines, in the same order). */
+async function joinCamera({ c, session, build, plan, base, parts, file }) {
+    const got = (async function* () { for (const p of parts) yield* linesOf(p); }());
+    const fd = fs.openSync(file, 'wx', 0o600), gz = zlib.createGzip({ level: 6 }), sink = gz.pipe(fs.createWriteStream(null, { fd }));
+    const done = new Promise((resolve, reject) => { sink.on('finish', resolve); sink.on('error', reject); });
+    const line = async (o) => { if (!gz.write(`${JSON.stringify(o)}\n`)) await new Promise((r) => { gz.once('drain', r); }); };
+    // (The follow notes at the top as well: a reader that opens only this file sees it isn't live.)
+    await line({ ...L.readHeader({ id: build.id, reader: build, session: { id: session.id, origin: session.clock && session.clock.origin, scene: session.scene || null }, camera: { k: c.k, codec: c.codec, video: c.video, index: c.index, front: c.k === session.front } }), follow: build.follow });
+    const st = { rows: plan.length, frames: 0, errors: 0, body: 0, squares: { l: 0, r: 0, head: 0 }, face: 0, handL: 0, handR: 0, hands2: 0, videoS: 0 };
+    let i = 0, names = '', first = null, last = null;
+    for await (const x of linesOf(base)) {
+        if (x.row == null) continue; // (its header and its own names)
+        const p = plan[i];
+        i += 1;
+        let g = null;
+        for (;;) {
+            const n = await got.next();
+            if (n.done) throw new Error(`camera ${c.k}: the squares' reading ends before row ${x.row}`);
+            if (n.value.ev === 'names') { const key = n.value.names.join(','); if (key !== names) { names = key; await line({ ev: 'names', at: x.at, names: n.value.names }); } continue; }
+            g = n.value;
+            break;
+        }
+        if (g.row !== x.row || p.row !== x.row) throw new Error(`camera ${c.k}: row ${g.row} read where row ${x.row} was due`);
+        const row = W.rowOf(x, p, g);
+        await line(row);
+        st.frames += 1; st.errors += row.state.err; st.body += x.pose ? 1 : 0; st.face += row.face ? 1 : 0;
+        for (const s of ['l', 'r', 'head']) if (p[s]) st.squares[s] += 1;
+        const l = row.state.handL >= 0, r = row.state.handR >= 0;
+        st.handL += l ? 1 : 0; st.handR += r ? 1 : 0; st.hands2 += l && r ? 1 : 0;
+        if (Number.isFinite(x.at)) { if (first == null) first = x.at; last = x.at; }
+    }
+    if (!(await got.next()).done) throw new Error(`camera ${c.k}: more rows read from the squares than in the whole-picture reading`);
+    gz.end();
+    await done;
+    st.videoS = Math.round((last - first) / 10) / 100;
+    return { ...st, bytes: fs.statSync(file).size, file: path.basename(file) };
 }
 
 async function readInto(dir, out, session, build, cams) {
@@ -256,17 +387,7 @@ async function readInto(dir, out, session, build, cams) {
             session: { id: session.id, origin: session.clock && session.clock.origin, scene: session.scene || null },
         }));
     }
-    const progress = (m) => log(`  cam ${m.k}: ${m.frames} frames, ${m.speed}x`);
-    const results = [];
-    const coresOf = new Map();
-    // (One camera after another, its parts at once; --together: every camera's parts at once; --serial: one window at a time.)
-    const groups = flag('together') ? [jobs] : flag('serial') ? jobs.map((j) => [j]) : cams.map((c) => jobs.filter((j) => j.k === c.k));
-    for (const g of groups) {
-        const meter = cpuMeter();
-        results.push(...await Promise.all(g.map((j) => (flag('one-process') ? runWindow(j, progress) : runPart(j, progress)))));
-        const c = meter.stop();
-        for (const j of g) coresOf.set(j.k, c);
-    }
+    const { results, coresOf } = await runJobs(cams, jobs);
     const perCam = [];
     for (const c of cams) {
         const mine = results.filter((r) => r.stats.k === c.k);
@@ -298,7 +419,7 @@ async function readInto(dir, out, session, build, cams) {
     }
     const summary = {
         kind: 'lbcbot-capture-read-run', v: L.READER_V, reader: build, session: session.id, wallS: (Date.now() - t0) / 1000,
-        windows: jobs.length, split, order: flag('together') ? 'together' : flag('serial') ? 'serial' : 'a camera at a time', cameras: perCam,
+        windows: jobs.length, split, order: orderName(), cameras: perCam,
     };
     fs.writeFileSync(path.join(out, 'read.json'), JSON.stringify(summary, null, 1), { mode: 0o600, flag: 'wx' });
     for (const st of perCam) log(`cam ${st.k}: ${JSON.stringify(st)}`);
