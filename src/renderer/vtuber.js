@@ -446,7 +446,8 @@ async function askDelay(now) {
     clearTimeout(state.delayGone);
     state.delayGone = setTimeout(() => { state.delay = null; paint(); }, 2 * DELAY_EVERY_MS);
     const run = state.run, timing = await api.timing().catch(() => null);
-    if (run !== state.run) return;
+    // (An answer over two seconds late would put back a figure that has gone, with nothing left to take it away.)
+    if (run !== state.run || performance.now() - now > 2 * DELAY_EVERY_MS) return;
     const ms = state.stats.late.length ? delayOf(medianOf(state.stats.late), timing) : null;
     if (ms !== state.delay) { state.delay = ms; paint(); }
 }
