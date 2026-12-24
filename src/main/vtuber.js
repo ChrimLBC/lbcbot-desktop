@@ -141,7 +141,8 @@ function makeMoods({ easeMs = MOOD_EASE_MS, now = Date.now } = {}) {
 
 /**
  * The overlay a browser source shows, from its URL (index.js's add-overlay-to-obs: component-view, `data` = base64 JSON with overlayId, put in
- * the URL as it is, so a '+' in it is a '+'), or null. (The half behind the game has no avatar, so it shows none.) The URL carries the overlay's key: only the id is kept, nothing else is logged or sent.
+ * the URL as it is, so a '+' in it is a '+'), or null. (The half behind the game has no avatar, so it shows none.) The URL carries the overlay's
+ * key: only the id is kept, nothing else is logged or sent.
  */
 const overlayIdOf = (url) => {
     try {
