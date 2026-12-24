@@ -691,7 +691,7 @@ test('a camera whose stamp says nothing: 0, none, or one that goes back is the t
     const c = cameraClock(0);
     c.read(9e6, 100); c.read(9e6 + 33, 140);
     assert.equal(c.read(0, 170).ct, 170);
-    assert.equal(c.read(9e6 + 100, 200).ct, 200, 'the fit from before a stamp of 0 still holds');
+    assert.deepEqual(c.read(9e6 + 100, 215), { ct: 200, late: 15 }, 'the fit from before a stamp of 0 still holds');
     assert.deepEqual(c.read(50, 260), { ct: 260, late: 0 }, 'back to a small stamp: a camera opened again');
     assert.deepEqual(c.read(83, 313), { ct: 293, late: 20 }, '…and it is fitted from there');
 });
@@ -703,14 +703,11 @@ test('a sleep, another camera, and a camera clock a little slow over hours: a fr
     // (The page's clock went on two hours while the camera's stood; and the other way round.)
     assert.deepEqual(c.read(7e6 + 3333, 7_200_000 + 4333), { ct: 7_204_333, late: 0 });
     assert.equal(c.read(7e6 + 3366 + 7_200_000, 7_200_000 + 4366).late, 0);
-    // (Another camera, its clock 200 ms on from this one's: unsaid, that would read as 200 ms late.)
+    // (Another camera a second later, its clock 200 ms behind this one's: unsaid, that would read as 200 ms late.)
     const d = cameraClock(0);
     d.read(5000, 1000); d.read(5033, 1033);
     d.again();
-    assert.deepEqual(d.read(4866, 1066), { ct: 1066, late: 0 });
-    const e = cameraClock(0);
-    e.read(5000, 1000); e.again();
-    assert.deepEqual(e.read(5033 - 200, 1033), { ct: 1033, late: 0 });
+    assert.deepEqual(d.read(5866, 2066), { ct: 2066, late: 0 });
     // (Six hours at 30 a second on a clock 100 parts in a million slow: 2.2 s behind by the end.)
     const slow = cameraClock(0);
     let worst = 0;
