@@ -18,7 +18,7 @@
 import { initOther } from './vtuberOther.js';
 import { makeFaceTracker } from '../shared/tracker/faceTracker.js';
 import { initCaptureCard } from './vtuberCaptureCard.js';
-import { readingOf } from './vtuberReading.js';
+import { readingOf, cameraClock, medianOf, delayOf } from './vtuberReading.js';
 
 const api = window.lbcbot.vtuber;
 const $ = (id) => document.getElementById(id);
@@ -34,6 +34,8 @@ const POSE_MODEL = '../assets/vtuber/pose_landmarker_lite.task';
 const HAND_MODEL = '../assets/vtuber/hand_landmarker.task';
 /** No face this long and the page says so (a blink or a hand across the face isn't a lost face). */
 const LOST_MS = 500;
+/** How often the page asks main how long its frames take to reach OBS (ms), while it's in view. */
+const DELAY_EVERY_MS = 1000;
 const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
 const FLASH_MS = 1400;
 /** The face reader failing this many frames in a row (a lost GPU after a sleep) stops the page and says so, rather than "No face" forever. */
@@ -82,7 +84,13 @@ const state = {
     lastFaceAt: -Infinity,
     face: false,
     cameras: [],
-    stats: { frames: 0, faces: 0, sent: 0, lat: [], rec: [] },
+    stats: { frames: 0, faces: 0, sent: 0, lat: [], rec: [], late: [] },
+    /** The camera's time of each frame on this page's clock (vtuberReading.js's cameraClock), this run's. */
+    clock: cameraClock(0),
+    /** "Camera to avatar: at least … ms" (null: not known), and when main was last asked for its part of it. */
+    delay: null,
+    delayAt: -Infinity,
+    delayGone: 0,
     /** The face's blendshape names as main last had them (the record's), '' none yet this run. */
     namesSent: '',
     /** The last "Save the last 2 minutes": { ok, name, file } or null; and the frame counter's last painted number. */
@@ -176,8 +184,9 @@ async function listCameras() {
 /** `cameraId`: this camera for this run only (the Capture card's Front camera), the saved one kept; otherwise the saved one. */
 async function start(cameraId = null) {
     const run = ++state.run;
-    Object.assign(state, { phase: 'starting', why: '', blocked: false, lastFaceAt: -Infinity, face: false, namesSent: '', saved: null, counted: -1 });
-    state.stats = { frames: 0, faces: 0, sent: 0, lat: [], rec: [] };
+    Object.assign(state, { phase: 'starting', why: '', blocked: false, lastFaceAt: -Infinity, face: false, namesSent: '', saved: null, counted: -1,
+        clock: cameraClock(performance.now()), delay: null, delayAt: -Infinity });
+    state.stats = { frames: 0, faces: 0, sent: 0, lat: [], rec: [], late: [] };
     paint();
     // Main first: on a Mac it asks the system for the camera, once.
     const r = await api.start().catch(() => null);
@@ -253,6 +262,9 @@ function useStream(stream) {
     // eslint-disable-next-line no-undef
     const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
     Object.assign(state, { stream, reader });
+    state.clock.again(); // (another camera, another clock)
+    state.stats.late = [];
+    state.delay = null;
     if (old.reader) old.reader.cancel().catch(() => {});
     stopStream(old.stream);
     paint();
@@ -325,7 +337,10 @@ async function pump(run, reader) {
             return;
         }
         try {
+            // (Every frame, read or not: the quickest of them is what the rest go by.)
+            const { ct, late } = state.clock.read(vf.timestamp / 1000, inHand);
             const f = state.tracker.read(vf);
+            if (f) f.ct = ct;
             const now = performance.now();
             state.stats.frames += 1;
             // (Every frame read goes to main with its reading, sent or not: main keeps the last 2 minutes for "Save the last 2 minutes".
@@ -346,8 +361,10 @@ async function pump(run, reader) {
                 // (From the camera's frame in hand to its numbers handed to main: the tracker's read, mostly.)
                 state.stats.lat.push(performance.now() - inHand);
                 if (state.stats.lat.length > 300) state.stats.lat.shift();
+                state.stats.late.push(late);
+                if (state.stats.late.length > 300) state.stats.late.shift();
             }
-            if (onScreen()) { draw(vf, points, state.tracker.pose, state.tracker.hands); count(); }
+            if (onScreen()) { draw(vf, points, state.tracker.pose, state.tracker.hands); count(); askDelay(now); }
             const face = now - state.lastFaceAt < LOST_MS;
             if (face !== state.face) { state.face = face; paint(); }
             fails = 0;
@@ -419,6 +436,19 @@ function count() {
     if (n === state.counted) return;
     state.counted = n;
     $('vt-count').textContent = String(n);
+}
+
+/** How long the avatar takes, at the least: main's part asked for once a second, only while the page is in view and frames go out. */
+async function askDelay(now) {
+    if (!sending() || now - state.delayAt < DELAY_EVERY_MS) return;
+    state.delayAt = now;
+    // (Not asked again within two seconds, as when the camera hangs or the page was out of view: the last figure goes.)
+    clearTimeout(state.delayGone);
+    state.delayGone = setTimeout(() => { state.delay = null; paint(); }, 2 * DELAY_EVERY_MS);
+    const run = state.run, timing = await api.timing().catch(() => null);
+    if (run !== state.run) return;
+    const ms = state.stats.late.length ? delayOf(medianOf(state.stats.late), timing) : null;
+    if (ms !== state.delay) { state.delay = ms; paint(); }
 }
 
 /** "Save the last 2 minutes" (its button or shortcut): main writes it; the preview says where, and a click shows it in its folder. */
@@ -714,6 +744,9 @@ function paint() {
     $('vt-obs-text').textContent = line.text;
     $('vt-obs-text').title = line.text;
     $('vt-obs').classList.toggle('is-empty', !line.text);
+    const delay = $('vt-delay');
+    delay.hidden = !(on && sending() && state.delay !== null);
+    delay.textContent = delay.hidden ? '' : `Camera to avatar: at least ${state.delay} ms`;
     $('vt-obs-go').hidden = !line.settings;
     $('vt-refresh').hidden = !line.look;
 
@@ -817,7 +850,7 @@ window.vtuberStats = () => {
     const at = (q) => (k ? Math.round(lat[Math.min(k - 1, Math.floor(q * k))] * 10) / 10 : 0);
     return {
         phase: state.phase, face: state.face, delegate: state.delegate, frames: state.stats.frames, faces: state.stats.faces, sent: state.stats.sent,
-        frameToSentMs: { median: at(0.5), p95: at(0.95) }, landmarker: state.tracker ? state.tracker.timing() : null,
+        frameToSentMs: { median: at(0.5), p95: at(0.95) }, lateMs: Math.round(medianOf(state.stats.late) * 10) / 10, delayMs: state.delay, landmarker: state.tracker ? state.tracker.timing() : null,
         reads: trackOptions(), seen: state.tracker && state.tracker.armsSeen ? state.tracker.armsSeen() : null, drawn: state.drawn,
         counter: $('vt-count').hidden ? null : $('vt-count').textContent, saved: state.saved,
         // (The record's share of a frame: its reading made and handed to main, ms.)
