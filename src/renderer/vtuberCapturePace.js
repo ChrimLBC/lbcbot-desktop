@@ -64,8 +64,7 @@
                 let act = null;
                 if (before && slow && pace < PACE.gain * before) {
                     // (Once it has helped, a slow spell after is something else: the short exposure stays.)
-                    able = false;
-                    if (!helped) act = 'back';
+                    if (!helped) { act = 'back'; able = false; }
                 } else if (before) { kept = pace; helped = true; }
                 else if (slow && !lost && able && tries < PACE.tries && (!kept || pace * PACE.gain < kept)) act = 'set';
                 before = 0;
