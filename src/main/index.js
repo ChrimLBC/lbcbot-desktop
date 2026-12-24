@@ -2048,9 +2048,9 @@ function registerIpc() {
         if (!fromOwnWindow(event)) return null;
         return { settings: await vtuber.settings(), status: vtuber.status, platform: process.platform, timing: vtuber.timing(), testRun: TEST_RUN };
     });
-    // "Save the last 2 minutes": main picks the file (the record folder, a new name each time); "Show it" opens that folder at the last one.
     // (How long its frames take to reach OBS, for the page's "Camera to avatar": asked once a second while it's in view.)
     ipcMain.handle('vtuber-timing', async (event) => (fromOwnWindow(event) ? vtuber.timing() : null));
+    // "Save the last 2 minutes": main picks the file (the record folder, a new name each time); "Show it" opens that folder at the last one.
     ipcMain.handle('vtuber-save-record', async (event) => (fromOwnWindow(event) ? vtuber.saveRecord('button') : null));
     ipcMain.handle('vtuber-show-record', async (event) => {
         if (fromOwnWindow(event) && lastRecord) shell.showItemInFolder(lastRecord);

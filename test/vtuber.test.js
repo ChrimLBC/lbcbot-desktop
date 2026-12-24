@@ -670,9 +670,26 @@ test('how long the frames take, for the page: the middle age as sent and OBS\'s 
     v.rtts = [6, 6, 6];
     assert.equal(delayOf(4.5, v.timing()), 27, 'late to hand 4.5, 20 old as sent, half of a round trip of 6: 27.5, said as at least 27');
     assert.equal(delayOf(4.5, null), null);
+    // (OBS stuck: three frames in flight, the rest let go, no answer. The old times aren't said for ever.)
+    tick(2100);
+    assert.equal(v.timing().agedMs, null, 'no answer for 2 s: not known');
+    for (const n of [4, 5]) { v.frame(FACE, readAt(n, v.now(), 40)); await flush(); tick(40); }
+    assert.equal(v.timing().agedMs, 40, 'answering again: read afresh, not mixed with the times from before');
     v.stop();
     await v.start();
     assert.equal(v.timing().agedMs, null, 'a new run starts its own');
+});
+
+test('a frame no OBS had room for says no age in the record: it never went', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vt-record-'));
+    const { v, flush, tick } = setup({ record: { dir, app: {} }, obsOptions: { hold: true } });
+    await v.start();
+    await flush();
+    const got = [];
+    for (let n = 1; n <= 4; n += 1) { got.push(v.frame({ ...FACE, ct: n * 40 }, readAt(n, v.now(), 14))); tick(40); }
+    assert.deepEqual(got, ['sent', 'sent', 'sent', 'busy']);
+    assert.deepEqual(v.ring.entries().map((e) => [e.frame.ct, e.frame.ag]), [[40, 14], [80, 14], [120, 14], [160, undefined]]);
+    fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("the camera's time of a frame on the page's clock: the quickest frame's gap, a late frame's lateness taken off", async () => {

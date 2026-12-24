@@ -34,7 +34,7 @@ const POSE_LEN = POSE_POINTS * 5 + POSE_POINTS * 3;
 const HAND_LEN = HAND_POINTS * 6 + 2;
 /** The face: its blendshapes (the names sent with the reading, in that order), its matrix (16, column-major), the lips' gap and its box (x0, x1, y0, y1). */
 const FACE_TAIL = 16 + 1 + 4, FACE_MAX_SHAPES = 64;
-/** The per-frame timing: [the page's clock when the camera's frame was in hand (ms), the camera's own time of it (ms), the wall clock then (ms since 1970), the tracker's read (ms), the picture's width, height]. */
+/** The per-frame timing: [the page's clock when the camera's frame was in hand (ms), the camera's own time of it (ms), the wall clock once it was read (ms since 1970), the tracker's read (ms), the picture's width, height]. */
 const TIME_KEYS = Object.freeze(['page', 'camera', 'wall', 'readMs', 'w', 'h']);
 /** The tracker's state, one byte each. hand*: which of the reading's hands is that arm's (-1 none); gpu: the models on the GPU (else the CPU). */
 const STATE_KEYS = Object.freeze(['face', 'covered', 'seenL', 'seenR', 'handL', 'handR', 'arms', 'hands', 'gpu', 'smile', 'err', 'made']);

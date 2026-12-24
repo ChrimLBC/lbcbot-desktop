@@ -38,6 +38,8 @@ const DEFAULT_HOTKEYS = Object.freeze({ happy: 'Control+Shift+1', angry: 'Contro
 /** What a hotkey can do: a mood, or save the last two minutes (the record). */
 const HOTKEY_ACTIONS = [...MOODS, 'record'];
 const RATE_HZ = 30, BURST = 2, IN_FLIGHT = 3, MOOD_EASE_MS = 200, WALK_DEBOUNCE_MS = 150, WALK_MAX_WAIT_MS = 500, REREAD_MS = 30_000, READ_TIMEOUT_MS = 8000;
+/** OBS answering no frame for this long (ms): how long frames take isn't known any more (OBS stuck or gone, or nobody before the camera). */
+const QUIET_MS = 2000;
 /**
  * The OBS events that can change which sources are shown (obs-websocket 5's Config, Scenes, Inputs, SceneItems and Ui, all in its default
  * subscription). InputSettingsChanged counts only for a browser source a walk has read: a clock or a now-playing text changes its settings
@@ -350,9 +352,10 @@ class Vtuber {
         this.scratch = {};
         this.shared = null;
         this.sent = 0;
-        /** The last 300 sent this run: how long OBS took to answer each, and how old each was as it went (ms). */
+        /** The last 300 OBS answered this run: how long it took to answer each, and how old each was as it went (ms); when it last answered (mono). */
         this.rtts = [];
         this.ages = [];
+        this.answeredAt = -Infinity;
     }
 
     /** The web app's frame format and calibration check (src/shared), loaded once. */
@@ -402,8 +405,7 @@ class Vtuber {
         this.ring.event('start', settingsOf(settings), this.mono());
         this.tapEvent('start', settingsOf(settings));
         this.rate.reset();
-        this.rtts = [];
-        this.ages = [];
+        this.forgetTimes();
         this.moods.clear();
         this.registerHotkeys(hotkeys);
         this.publish();
@@ -479,7 +481,7 @@ class Vtuber {
                 bridge,
                 // (An overlay the last read didn't have, or no read: undefined, and the list is read again, at most every 30 s.)
                 follows: (id) => (this.following.has(id) ? true : this.known && this.known.has(id) ? false : undefined),
-                onChange: () => this.publish(),
+                onChange: () => { this.forgetTimes(); this.publish(); }, // (another OBS's, perhaps)
                 onUnknown: () => { if (this.now() - this.lastRead > REREAD_MS) this.refresh(); },
                 onLog: this.onLog,
                 setTimer: this.setTimer,
@@ -535,12 +537,11 @@ class Vtuber {
             if (slot.n >= IN_FLIGHT) continue;
             slot.n += 1;
             const t0 = this.now();
-            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => { this.note(t0); answered(); }, () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
+            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => { this.note(t0, out.ag); answered(); }, () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
             sent += 1;
         }
         this.sent += sent;
-        if (sent && out.ag !== undefined) { this.ages.push(out.ag); if (this.ages.length > 300) this.ages.shift(); }
-        if (!sent && kept) kept.frame = packTrack(f);
+        if (!sent && kept) { f.ag = NO_TIME; kept.frame = packTrack(f); }
         return sent ? 'sent' : 'busy';
     }
 
@@ -612,20 +613,29 @@ class Vtuber {
         this.registered = {};
     }
 
-    note(t0) {
-        this.rtts.push(this.now() - t0);
-        if (this.rtts.length > 300) this.rtts.shift();
+    /** OBS answered a frame sent at `t0`, `ag` ms old as it went. (After a quiet spell the times are read afresh: it may be another OBS, or its network.) */
+    note(t0, ag) {
+        const at = this.mono();
+        if (at - this.answeredAt > QUIET_MS) this.forgetTimes();
+        this.answeredAt = at;
+        for (const [list, ms] of [[this.rtts, this.now() - t0], [this.ages, ag]]) {
+            if (ms === undefined) continue;
+            list.push(ms);
+            if (list.length > 300) list.shift();
+        }
     }
+
+    forgetTimes() { this.rtts = []; this.ages = []; }
 
     /**
      * The last 300 sent this run: the time from a frame's arrival here to OBS's answer to its emit_event (`medianMs`, `p95Ms`), and how old a
-     * frame is as it goes, from the picture in the page's hand (`agedMs`; null while OBS has answered none, or none said).
+     * frame is as it goes, from the picture in the page's hand (`agedMs`; null while OBS has answered none lately, or none said).
      */
     timing() {
         const sorted = (l) => [...l].sort((a, b) => a - b);
         const list = sorted(this.rtts), ages = sorted(this.ages);
         const at = (l, q) => (l.length ? l[Math.min(l.length - 1, Math.floor(q * l.length))] : 0);
-        return { frames: this.sent, medianMs: at(list, 0.5), p95Ms: at(list, 0.95), agedMs: list.length && ages.length ? at(ages, 0.5) : null };
+        return { frames: this.sent, medianMs: at(list, 0.5), p95Ms: at(list, 0.95), agedMs: ages.length && this.mono() - this.answeredAt <= QUIET_MS ? at(ages, 0.5) : null };
     }
 
     get status() {

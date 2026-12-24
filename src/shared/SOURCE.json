@@ -1,8 +1,8 @@
 {
     "from": "ChrimLBC/LBCBot-frontend",
-    "commit": "826a719119d6b8600ee402abba2d6d4ed11a15e0",
+    "commit": "a9f77a4b9226e639fb6b5954748cef869b6b6a71",
     "files": {
-        "avatar/trackFrame.js": { "from": "src/util/avatar/trackFrame.js", "sha256": "24957e37ad38088a391396d7e0c69c8fc5bca4c83c7247750a2a413718e4d8a4" },
+        "avatar/trackFrame.js": { "from": "src/util/avatar/trackFrame.js", "sha256": "158e28ce9d96547bf9071c64fca0a26c2105e65939ca79e6d65a5c52ba7e187d" },
         "tracker/faceFrame.js": { "from": "src/util/tracker/faceFrame.js", "sha256": "83b9849c1dbcbd4d1d73ecc6784428d497d07f584caabb742421df50dfa56433" },
         "tracker/armFrame.js": { "from": "src/util/tracker/armFrame.js", "sha256": "f9b993f09b6cdf11ad1c3a506f2980da4d2593fb8050d3bf129ea358ee0c3378" },
         "tracker/faceTracker.js": { "from": "src/util/tracker/faceTracker.js", "sha256": "0454953bacf9af35a256c0959d3ff0304e1967122e2013e640529ebb607aba1e" }

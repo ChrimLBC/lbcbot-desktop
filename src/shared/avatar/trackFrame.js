@@ -160,7 +160,7 @@ export const packTrack = (frame) => {
 
 /** The quickest frame is the quickest of about the last this long (ms). */
 export const CLOCK_SPAN_MS = 20000;
-/** A frame this much later than the quickest (ms) isn't late: its clock has jumped (a computer that slept, a camera or a tracker started again). */
+/** A frame this much later than the quickest (ms) can't be told from a clock that jumped (a computer that slept, a tracker started again): it's read as one, so 0 late. */
 export const CLOCK_JUMP_MS = 1000;
 
 /**

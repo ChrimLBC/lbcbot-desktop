@@ -225,6 +225,7 @@ function useStream(stream) {
     const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
     Object.assign(state, { stream, reader });
     state.clock.again(); // (another camera, another clock)
+    state.stats.late = [];
     if (old.reader) old.reader.cancel().catch(() => {});
     stopStream(old.stream);
     paint();
