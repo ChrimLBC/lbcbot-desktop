@@ -27,6 +27,7 @@ const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
 const S = require('./captureScene');
+const { isFollowId } = require('./captureFollow');
 
 /* ---- Maths ------------------------------------------------------------------------------------------------------------------------- */
 
@@ -555,7 +556,7 @@ function sceneSource(spec) {
     const T = sceneTruthOf(dir);
     if (!T) throw new Error(`no truth.json[.gz] in ${dir}`);
     const kind = kindOf(T, name);
-    const run = spec.run || (fs.readdirSync(path.join(dir, 'read')).sort()[0]);
+    const run = spec.run || (fs.readdirSync(path.join(dir, 'read')).filter((id) => !isFollowId(id)).sort()[0]); // (a following run only by name)
     const exposure = new Map(Object.entries(T.frames || {}).map(([k, rows]) => [+k, new Map(rows.map(([n, e]) => [n, e]))]));
     return { id: `${name}:${run}`, dir, name, kind, role: spec.role, run, paper: T.source === 'paper', truthJson: T, exposure: (k) => exposure.get(k) || null,
         motionIds: motionIds(T), prints: [...motionPrints(T.track)],

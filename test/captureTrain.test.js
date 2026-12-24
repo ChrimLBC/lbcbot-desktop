@@ -291,6 +291,8 @@ test('CAP-9b1: a long render\'s gzipped truth is read like a plain one, and a fo
     fs.writeFileSync(path.join(a, 'truth.json.gz'), require('node:zlib').gzipSync(Buffer.from(JSON.stringify(T))));
     assert.deepEqual(C.sceneTruthOf(a), T);
     assert.equal(C.sceneSource({ dir: a, role: 'train' }).kind, 'rendered');
+    fs.mkdirSync(path.join(a, 'read', 'f1-fe-mp-cpu-0')); // (read again from following squares: never taken unnamed)
+    assert.equal(C.sceneSource({ dir: a, role: 'train' }).run, 'r1');
     assert.equal(C.sceneTruthOf(b), null);
     assert.throws(() => C.sceneSource({ dir: b, role: 'train' }), /no truth/);
     fs.rmSync(root, { recursive: true });

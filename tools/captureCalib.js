@@ -241,7 +241,8 @@ function trackOf(rows, cam, { minVis = 0.7, dot = false, despike = 0.35 } = {}) 
         const wl = wristOf(15), wr = wristOf(16);
         const d = (hd, p) => (p ? Math.hypot(hd.img[0][0] * W - p[0], hd.img[0][1] * H - p[1]) : 1e6);
         let sides;
-        if (wl || wr) {
+        if (hands.every((hd) => hd.side)) sides = hands.map((hd) => [hd, hd.side]); // (read from following squares: sided by the body already, captureFollow.js)
+        else if (wl || wr) {
             if (hands.length >= 2) { const [a, b] = hands; sides = d(a, wl) + d(b, wr) <= d(a, wr) + d(b, wl) ? [[a, 'l'], [b, 'r']] : [[a, 'r'], [b, 'l']]; }
             else sides = [[hands[0], d(hands[0], wl) <= d(hands[0], wr) ? 'l' : 'r']];
         } else {

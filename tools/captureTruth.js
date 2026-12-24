@@ -109,7 +109,7 @@ function readTrack(rows, cam, { minVis = 0.5 } = {}) {
             }
         }
         const hands = (fr.hands || []).filter((hd) => hd.img && hd.img.length === 21 && !(hd.score < 0.5));
-        if (hands.length) tr.hands[i] = hands.map((hd) => ({ pts: Float32Array.from(hd.img.flatMap((q) => [q[0] * W - 0.5, q[1] * H - 0.5])), score: hd.score == null ? 1 : hd.score, label: hd.label }));
+        if (hands.length) tr.hands[i] = hands.map((hd) => ({ pts: Float32Array.from(hd.img.flatMap((q) => [q[0] * W - 0.5, q[1] * H - 0.5])), score: hd.score == null ? 1 : hd.score, label: hd.label, side: hd.side }));
     });
     const gaps = [];
     for (let i = 1; i < n; i += 1) gaps.push(tr.at[i] - tr.at[i - 1]);
@@ -966,7 +966,8 @@ function fillHand(tr, i, hd, side) {
 
 /**
  * Each camera frame's hands given sides by nearness to the pose's wrists: the track's 3D wrists seen through the camera; without them,
- * the frame's own Pose wrists; without those, the hand's own label (which reads the picture mirrored: "Right" is the person's left).
+ * the frame's own Pose wrists; without those, the hand's own label (which reads the picture mirrored: "Right" is the person's left). A hand
+ * read from a following square (captureFollow.js) comes with its side, taken where the two wrists aren't both known.
  */
 function sideHands(tracks, cams, pose, grid) {
     const P = C.newProj(false);
@@ -985,7 +986,8 @@ function sideHands(tracks, cams, pose, grid) {
             const wl = wrist(15), wr = wrist(16);
             const d = (hd, p) => (p ? Math.hypot(hd.pts[0] - p[0], hd.pts[1] - p[1]) : 1e6);
             let sides;
-            if (wl || wr) {
+            if (!(wl && wr) && hands.every((hd) => hd.side)) sides = hands.map((hd) => [hd, hd.side]);
+            else if (wl || wr) {
                 if (hands.length >= 2) { const [a, b] = hands; sides = d(a, wl) + d(b, wr) <= d(a, wr) + d(b, wl) ? [[a, 'l'], [b, 'r']] : [[a, 'r'], [b, 'l']]; }
                 else sides = [[hands[0], d(hands[0], wl) <= d(hands[0], wr) ? 'l' : 'r']];
             } else {

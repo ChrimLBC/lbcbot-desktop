@@ -89,7 +89,7 @@ function plantSwaps(tracks, perMille, seed = 5) {
 /* ---- Windows (CAP-5b): the session a few minutes at a time ---------------------------------------------------------------------------- */
 
 /** What the truth reads of a reader row (readTrack, and the noise fit's readingPoints): the rest (world points, stamps) is dropped. */
-const slim = (x) => ({ n: x.n, row: x.row, at: x.at, w: x.w, h: x.h, pose: x.pose && x.pose.img ? { img: x.pose.img } : null, hands: x.hands ? x.hands.map((h) => ({ img: h.img, score: h.score, label: h.label })) : null });
+const slim = (x) => ({ n: x.n, row: x.row, at: x.at, w: x.w, h: x.h, pose: x.pose && x.pose.img ? { img: x.pose.img } : null, hands: x.hands ? x.hands.map((h) => ({ img: h.img, score: h.score, label: h.label, side: h.side })) : null });
 
 /** A camera's reader rows streamed from its gzip a line at a time (the header and rows without a time dropped), never the whole file. */
 async function* rowStream(file) {

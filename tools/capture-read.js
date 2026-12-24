@@ -341,10 +341,11 @@ async function joinCamera({ c, session, build, plan, base, parts, file }) {
     const got = (async function* () { for (const p of parts) yield* linesOf(p); }());
     const fd = fs.openSync(file, 'wx', 0o600), gz = zlib.createGzip({ level: 6 }), sink = gz.pipe(fs.createWriteStream(null, { fd }));
     const done = new Promise((resolve, reject) => { sink.on('finish', resolve); sink.on('error', reject); });
-    const line = async (o) => { if (!gz.write(`${JSON.stringify(o)}\n`)) await new Promise((r) => { gz.once('drain', r); }); };
+    done.catch(() => {}); // (thrown where it's waited for: a full disk ends the read, never holds it)
+    const line = async (o) => { if (!gz.write(`${JSON.stringify(o)}\n`)) await Promise.race([new Promise((r) => { gz.once('drain', r); }), done]); };
     // (The follow notes at the top as well: a reader that opens only this file sees it isn't live.)
     await line({ ...L.readHeader({ id: build.id, reader: build, session: { id: session.id, origin: session.clock && session.clock.origin, scene: session.scene || null }, camera: { k: c.k, codec: c.codec, video: c.video, index: c.index, front: c.k === session.front } }), follow: build.follow });
-    const st = { rows: plan.length, frames: 0, errors: 0, body: 0, squares: { l: 0, r: 0, head: 0 }, face: 0, handL: 0, handR: 0, hands2: 0, videoS: 0 };
+    const st = { rows: plan.length, frames: 0, errors: 0, face: 0, pose: 0, handsAny: 0, hands2: 0, handL: 0, handR: 0, squares: { l: 0, r: 0, head: 0 }, videoS: 0 };
     let i = 0, names = '', first = null, last = null;
     for await (const x of linesOf(base)) {
         if (x.row == null) continue; // (its header and its own names)
@@ -361,10 +362,10 @@ async function joinCamera({ c, session, build, plan, base, parts, file }) {
         if (g.row !== x.row || p.row !== x.row) throw new Error(`camera ${c.k}: row ${g.row} read where row ${x.row} was due`);
         const row = W.rowOf(x, p, g);
         await line(row);
-        st.frames += 1; st.errors += row.state.err; st.body += x.pose ? 1 : 0; st.face += row.face ? 1 : 0;
+        st.frames += 1; st.errors += row.state.err; st.pose += x.pose ? 1 : 0; st.face += row.face ? 1 : 0;
         for (const s of ['l', 'r', 'head']) if (p[s]) st.squares[s] += 1;
         const l = row.state.handL >= 0, r = row.state.handR >= 0;
-        st.handL += l ? 1 : 0; st.handR += r ? 1 : 0; st.hands2 += l && r ? 1 : 0;
+        st.handL += l ? 1 : 0; st.handR += r ? 1 : 0; st.handsAny += l || r ? 1 : 0; st.hands2 += l && r ? 1 : 0;
         if (Number.isFinite(x.at)) { if (first == null) first = x.at; last = x.at; }
     }
     if (!(await got.next()).done) throw new Error(`camera ${c.k}: more rows read from the squares than in the whole-picture reading`);
