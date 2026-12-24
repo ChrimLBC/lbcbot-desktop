@@ -595,7 +595,7 @@ test('the record: every frame read kept with what became of it and the frame as 
     // The shortcut saves too (Control+Shift+9 unless changed), into a new file.
     tick(1000);
     registered.get('Control+Shift+9')();
-    await new Promise((r) => setTimeout(r, 50));
+    for (let n = 0; n < 500 && saved.length < 2; n += 1) await new Promise((r) => setTimeout(r, 10)); // until it's written, however busy the machine
     assert.equal(saved.length, 2);
     assert.notEqual(saved[1].file, got.file);
     assert.equal(fs.readdirSync(dir).length, 2);
