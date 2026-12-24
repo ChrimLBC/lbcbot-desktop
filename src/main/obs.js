@@ -667,6 +667,11 @@ class ObsBridge {
 
     // ------------------------------------------------------------------ one-click overlay setup
 
+    /** Put an overlay in a scene: with a background among its `widgets`, as two sources round the game; else as one. */
+    addOverlay({ widgets, ...source }) {
+        return hasBackground(widgets) ? this.createOverlayHalves(source) : this.createBrowserSource(source);
+    }
+
     /**
      * Create (or update) a browser source for an overlay — the convenience that removes copy-pasting a URL entirely.
      *
@@ -970,4 +975,4 @@ function watchSpan(seconds) {
     return Math.min(Number.isFinite(asked) && asked > 0 ? asked : WATCH_DEFAULT_SECONDS, WATCH_MAX_SECONDS);
 }
 
-module.exports = { ObsBridge, hasBackground, retryDelay, watchSpan, STREAM_STATES, STATS_EVERY_MS };
+module.exports = { ObsBridge, retryDelay, watchSpan, STREAM_STATES, STATS_EVERY_MS };

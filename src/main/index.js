@@ -6,7 +6,7 @@ const { execFile } = require('node:child_process');
 const store = require('./store');
 const sites = require('./sites');
 const { LbcBot } = require('./lbcbot');
-const { ObsBridge, hasBackground } = require('./obs');
+const { ObsBridge } = require('./obs');
 const { ObsConnections } = require('./obsconnections');
 const obsDiscovery = require('./obsdiscovery');
 const { GreenSplitBridge, parseConnectionUrl } = require('./greensplit');
@@ -2196,15 +2196,15 @@ function registerIpc() {
         const url = `${siteUrl}/component-view?isComponentView=true&componentType=OVERLAY&data=${payload}`;
 
         try {
-            const halves = hasBackground(widgets);
-            const result = await target[halves ? 'createOverlayHalves' : 'createBrowserSource']({
+            const result = await target.addOverlay({
                 sceneName,
                 inputName: `LBCBot - ${overlayName || overlayId}`,
                 url,
                 width,
                 height,
+                widgets,
             });
-            log(`${result.created ? 'Created' : 'Reused'} browser source "${result.inputName}" in "${result.sceneName}"${halves ? `, with "${result.behindName}" behind the game` : ''}.`);
+            log(`${result.created ? 'Created' : 'Reused'} browser source "${result.inputName}" in "${result.sceneName}"${result.behindName ? `, with "${result.behindName}" behind the game` : ''}.`);
             return { ok: true, ...result };
         } catch (error) {
             return { ok: false, error: error.message };

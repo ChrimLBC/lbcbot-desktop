@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { ObsBridge, hasBackground, retryDelay } = require('../src/main/obs');
+const { ObsBridge, retryDelay } = require('../src/main/obs');
 const discovery = require('../src/main/obsdiscovery');
 
 /** An obs-websocket-js stand-in: `connectResults` are what each connect() does in turn ('ok', or an error). */
@@ -614,11 +614,16 @@ const kind = (k) => ({ kind: k, settings: {} });
 const shows = (overlayId, more = {}) => ({ kind: 'browser_source', settings: { url: overlayUrl(overlayId, 'old'), ...more } });
 const inHalves = (client, sceneName = 'Game') => makeBridge(client).bridge.createOverlayHalves({ sceneName, inputName: 'LBCBot - Main', url: overlayUrl('a1', 'new'), width: 1920, height: 1080 });
 
-test('an overlay with a Background or a 3D Scene goes in as two halves; no other does', () => {
+test('an overlay with a Background or a 3D Scene goes in as two halves; no other does', async () => {
     const frame = (cfg) => ({ widgetType: 'FRAME', effectConfig: JSON.stringify(cfg) });
-    assert.equal(hasBackground([{ widgetType: 'CHAT' }, { ...frame({ background: {} }), visible: false }]), true);
-    assert.equal(hasBackground([frame({ type: 'FIRE' }), { widgetType: 'FRAME', effectConfig: '{not json' }, { ...frame({ background: {} }), widgetType: 'TEXT' }, null]), false);
-    assert.equal(hasBackground(undefined), false);
+    const added = async (widgets) => {
+        const client = new LayersClient({ Game: [] });
+        await makeBridge(client).bridge.addOverlay({ widgets, sceneName: 'Game', inputName: 'LBCBot - Main', url: overlayUrl('a1', 'new') });
+        return client.names('Game');
+    };
+    assert.deepEqual(await added([{ widgetType: 'CHAT' }, { ...frame({ background: {} }), visible: false }]), [BACK, FRONT]);
+    assert.deepEqual(await added([frame({ type: 'FIRE' }), { widgetType: 'FRAME', effectConfig: '{not json' }, { ...frame({ background: {} }), widgetType: 'TEXT' }, null]), ['LBCBot - Main']);
+    assert.deepEqual(await added(undefined), ['LBCBot - Main']);
 });
 
 test('two halves go round the game: the background just below it, the rest above it, each with its own page', async () => {
