@@ -40,6 +40,8 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
+// (Windows: a profile's files stay held for a moment after its process ends, so a folder's removal is tried again for up to 5 s.)
+const RM = { recursive: true, force: true, maxRetries: 25, retryDelay: 200 };
 
 if (!process.versions.electron) {
     // (From Node: Electron runs this same file as its main.)
@@ -50,7 +52,7 @@ if (!process.versions.electron) {
     const env = { ...process.env, CAPREAD_HOME: home };
     delete env.ELECTRON_RUN_AS_NODE;
     const child = spawn(electron, [__filename, ...process.argv.slice(2)], { stdio: 'inherit', env });
-    child.on('exit', (code) => { fs.rmSync(home, { recursive: true, force: true }); process.exit(code == null ? 1 : code); });
+    child.on('exit', (code) => { fs.rmSync(home, RM); process.exit(code == null ? 1 : code); });
     return;
 }
 
@@ -166,6 +168,7 @@ function treeTimes() {
  * (getAppMetrics' share read 0.07 cores for a window busy 32 ms a frame.)
  */
 function cpuMeter() {
+    if (process.platform === 'win32') return { stop: () => null }; // (Windows has no ps: not measured there)
     const start = treeTimes(), last = new Map(start), t0 = Date.now();
     const sample = () => { for (const [pid, s] of treeTimes()) last.set(pid, s); };
     const t = setInterval(sample, 1000);
@@ -210,7 +213,7 @@ function runPart(job, onProgress) {
         child.on('exit', (code, sig) => {
             clearTimeout(timer);
             partProcs.delete(child);
-            fs.rmSync(partHome, { recursive: true, force: true });
+            fs.rmSync(partHome, RM);
             try {
                 if (code !== 0) throw new Error(`part ${job.k}.${job.part} ended (${code == null ? sig : code}): ${tail.filter((l) => /capture-read|Error/.test(l)).slice(-3).join(' | ')}`);
                 resolve(v8.deserialize(fs.readFileSync(resultFile)));
@@ -235,7 +238,7 @@ async function readSession() {
     // (A failed read leaves nothing: the other parts stopped and the folder gone, so the same reader can run again.)
     try { await readInto(dir, out, session, build, cams); } catch (e) {
         for (const c of partProcs) c.kill('SIGKILL');
-        fs.rmSync(out, { recursive: true, force: true });
+        fs.rmSync(out, RM);
         throw e;
     }
 }
@@ -373,11 +376,11 @@ app.on('window-all-closed', () => {});
 app.whenReady().then(async () => {
     try {
         if (partJob) await runOnePart(); else if (flag('bitrate') || opt('bitrate')) await bitrateCheck(); else await readSession();
-        if (ownHome) fs.rmSync(home, { recursive: true, force: true });
+        if (ownHome) fs.rmSync(home, RM);
         app.exit(0);
     } catch (e) {
         console.error(e && e.exitCode ? `capture-read: ${e.message}` : (e && e.stack) || e);
-        if (ownHome) fs.rmSync(home, { recursive: true, force: true });
+        if (ownHome) fs.rmSync(home, RM);
         app.exit((e && e.exitCode) || 1);
     }
 });
