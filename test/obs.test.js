@@ -669,7 +669,7 @@ test('an OBS that stops midway leaves the whole overlay showing, and pressing ag
 test('no game in the scene, one inside a group, and a second source of the whole overlay are each told', async () => {
     const none = new LayersClient({ Game: ['Mic', 'Logo'] }, { Mic: kind('wasapi_process_output_capture'), Logo: kind('image_source') });
     assert.equal((await inHalves(none)).game, false);
-    assert.deepEqual(none.names('Game'), [BACK, 'Mic', 'Logo', FRONT]);
+    assert.deepEqual(none.names('Game'), ['Mic', 'Logo', BACK, FRONT]);
     const grouped = new LayersClient({ Game: ['Logo', 'Group 1'], 'Group 1': ['Border', 'Cap'] }, { Logo: kind('image_source'), Border: kind('image_source'), Cap: kind('game_capture') });
     assert.equal((await inHalves(grouped)).game, true);
     assert.deepEqual(grouped.names('Game'), ['Logo', BACK, 'Group 1', FRONT]);
@@ -691,4 +691,62 @@ test('an overlay whose background was taken away keeps its front half, which sho
     const { bridge } = makeBridge(client);
     const result = await bridge.createBrowserSource({ sceneName: 'Game', inputName: 'LBCBot - Main', url: overlayUrl('a1', 'newer') });
     assert.deepEqual([result.inputName, client.page(FRONT), client.inputs.size], [FRONT, { key: 'newer', overlayId: 'a1', half: 'front' }, 3]);
+});
+
+test('in a scene with no game the background stays over what the overlay covered, and one moved by hand stays put', async () => {
+    const client = new LayersClient({ Game: ['Cap', 'Alerts'], BRB: ['Wallpaper', 'Alerts', 'Logo'] }, { Alerts: shows('a1'), Cap: kind('game_capture'), Wallpaper: kind('image_source'), Logo: kind('image_source') });
+    await inHalves(client);
+    assert.deepEqual([client.names('Game'), client.names('BRB')], [[BACK, 'Cap', 'Alerts'], ['Wallpaper', BACK, 'Alerts', 'Logo']]);
+    client.scenes.BRB = [client.scenes.BRB[1], client.scenes.BRB[0], client.scenes.BRB[2], client.scenes.BRB[3]];
+    await inHalves(client, 'BRB');
+    assert.deepEqual(client.names('BRB'), [BACK, 'Wallpaper', 'Alerts', 'Logo']);
+});
+
+test('the halves keep the size the overlay had, the second time too, and one OBS has at its default', async () => {
+    const client = new LayersClient({ Game: ['Alerts'] }, { Alerts: shows('a1', { width: 1280, height: 720 }) });
+    await inHalves(client);
+    await inHalves(client);
+    assert.deepEqual(['Alerts', BACK].map((n) => client.inputs.get(n).settings.width), [1280, 1280]);
+    const unset = new LayersClient({ Game: ['Alerts'] }, { Alerts: shows('a1') });
+    await inHalves(unset);
+    assert.deepEqual(['Alerts', BACK].map((n) => unset.inputs.get(n).settings.width), [undefined, undefined]);
+});
+
+test('an overlay in a scene shown inside others gets its background in those, under their game, and is not added again', async () => {
+    const client = new LayersClient({ Game: ['Cap', 'Overlays'], Desk: ['Window', 'Overlays'], Chat: ['Wallpaper', 'Overlays'], Overlays: ['Alerts'] },
+        { Alerts: shows('a1'), Cap: kind('game_capture'), Window: kind('window_capture'), Wallpaper: kind('image_source') });
+    const result = await inHalves(client);
+    assert.deepEqual([result.game, result.leftover], [true, null]);
+    const all = () => ['Game', 'Desk', 'Chat', 'Overlays'].map((n) => client.names(n));
+    const now = [[BACK, 'Cap', 'Overlays'], [BACK, 'Window', 'Overlays'], ['Wallpaper', BACK, 'Overlays'], ['Alerts']];
+    assert.deepEqual(all(), now);
+    await inHalves(client, 'Overlays');
+    assert.deepEqual(all(), now);
+    // A new one, added to the scene of overlays.
+    const fresh = new LayersClient({ Game: ['Cap', 'Overlays'], Chat: ['Wallpaper', 'Overlays'], Overlays: [] }, { Cap: kind('game_capture'), Wallpaper: kind('image_source') });
+    await inHalves(fresh, 'Overlays');
+    assert.deepEqual(['Game', 'Chat', 'Overlays'].map((n) => fresh.names(n)), [[BACK, 'Cap', 'Overlays'], ['Wallpaper', BACK, 'Overlays'], [FRONT]]);
+});
+
+test('an overlay hidden with its group has its background hidden', async () => {
+    const client = new LayersClient({ Game: ['Cap', 'Group 1'], 'Group 1': ['Alerts'] }, { Alerts: shows('a1'), Cap: kind('game_capture') });
+    client.scenes.Game[1].sceneItemEnabled = false;
+    await inHalves(client);
+    assert.deepEqual(client.scenes.Game.map((i) => [i.sourceName, i.sceneItemEnabled]), [[BACK, false], ['Cap', true], ['Group 1', false]]);
+});
+
+test("another site's page, a local file and an address that can't be read are left alone, and stop nothing", async () => {
+    const other = (url, more = {}) => ({ kind: 'browser_source', settings: { url, ...more } });
+    const pack = (data) => `https://lbcbot.com/component-view?data=${Buffer.from(JSON.stringify(data)).toString('base64')}`;
+    const foreign = {
+        Site: other(overlayUrl('a1', 'k').replace('lbcbot.com', 'x.example')), Page: other(overlayUrl('a1', 'k').replace('component-view', 'overlay')),
+        File: other(overlayUrl('a1', 'k'), { is_local_file: true }), Odd: other(pack({ overlayId: { toString: 1, valueOf: 1 } })), List: other(pack([1])), None: { kind: 'browser_source', settings: {} },
+    };
+    const client = new LayersClient({ Game: [] }, foreign);
+    const before = JSON.stringify(Object.values(foreign));
+    assert.deepEqual([(await inHalves(client)).inputName, client.names('Game')], [FRONT, [BACK, FRONT]]);
+    assert.equal(JSON.stringify(Object.values(foreign)), before);
+    // One from before the site moved is the overlay's own.
+    const moved = new LayersClient({ Game: ['Old'] }, { Old: other(overlayUrl('a1', 'k').replace('lbcbot.com', 'lbcbot.devsoperative.com')) });
+    assert.equal((await inHalves(moved)).inputName, 'Old');
 });
