@@ -1,6 +1,6 @@
 'use strict';
 
-/* global vtuberCaptureQueue, vtuberCaptureGate */
+/* global vtuberCaptureQueue, vtuberCaptureGate, vtuberCapturePace */
 
 /**
  * The capture window (HANDOFF-vtuber-capture CAP-1, capture-plan.md §2.1): a hidden page main opens for one recording session. It opens
@@ -23,6 +23,7 @@
 
 const Q = vtuberCaptureQueue;
 const G = vtuberCaptureGate;
+const P = vtuberCapturePace;
 const sessionNow = () => performance.timeOrigin + performance.now();
 let port = null, cfg = null, stopping = false, keepEvery = 1, loadTimer = null;
 const cams = [];
@@ -112,6 +113,7 @@ async function openCam(c) {
             cam.track.addEventListener('ended', () => { if (!stopping) endCam(cam, 'the camera went away'); });
         }
         cam.fps = Math.round(got.frameRate) || 30;
+        cam.pace = P.makePace({ fps: cam.fps });
         await configure(cam, got.width, got.height);
         if (stopping || cam.dead || dropped.has(cam.k)) {
             try { if (cam.encoder && cam.encoder.state !== 'closed') cam.encoder.close(); } catch { /* closed */ }
@@ -182,6 +184,8 @@ async function pump(cam) {
         cam.n += 1;
         if (cam.standin) cam.standin.inHand(meta.ts, meta.inHand);
         if (stopping || cam.dead || !cam.encoder || cam.encoder.state !== 'configured') { f.close(); cam.q.drop(meta, Q.DROP.stop); continue; }
+        const pace = cam.pace.frame(meta.ts);
+        if (pace) setPace(cam, pace);
         // (The preview and the gate's look come from every frame, kept or not.)
         thumb(cam, f);
         look(cam, f, meta.inHand);
@@ -210,6 +214,22 @@ async function pump(cam) {
         }
         f.close();
     }
+}
+
+/**
+ * What the watch on a camera's pace said (vtuberCapturePace.js), done and told to main. Only the exposure is asked for, so the size and
+ * the rate stay as opened. Never waits: the pump goes on.
+ */
+function setPace(cam, p) {
+    const tell = (exposure) => { if (!stopping && !cam.dead) send({ type: 'pace', k: cam.k, rate: p.rate, slow: p.slow, exposure }); };
+    if (!p.act) { tell(null); return; }
+    const ask = (c) => cam.track.applyConstraints({ advanced: [c] });
+    if (p.act === 'back') { ask({ exposureMode: cam.wasMode || 'continuous' }).then(() => tell('back'), () => tell('back failed')); return; }
+    const caps = cam.track.getCapabilities ? cam.track.getCapabilities() : {}, time = P.exposureFor(cam.fps, caps);
+    if (time === null) { cam.pace.set(false); tell('not offered'); return; }
+    const mode = cam.track.getSettings().exposureMode;
+    if (!cam.wasMode && mode && caps.exposureMode.includes(mode)) cam.wasMode = mode;
+    ask({ exposureMode: 'manual', exposureTime: time }).then(() => tell('set'), () => { cam.pace.set(false); tell('refused'); });
 }
 
 /**

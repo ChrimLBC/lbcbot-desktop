@@ -815,6 +815,15 @@ class VtuberCapture {
                 s.dirty = true;
                 return;
             }
+            case 'pace': {
+                // (A camera slower than it promised, or back at its rate, and what was done about its exposure: vtuberCapturePace.js.)
+                const c = cam(m.k);
+                if (!c || c.state !== 'on' || !fin(m.rate) || m.rate < 0 || typeof m.slow !== 'boolean') { s.bad += 1; return; }
+                c.pace = { rate: m.rate, slow: m.slow, exposure: typeof m.exposure === 'string' ? m.exposure.slice(0, 20) : (c.pace && c.pace.exposure) || null };
+                if (m.slow || m.exposure) this.deps.log(`Capture: camera ${c.k} at ${m.rate} of ${c.got ? c.got.frameRate : '?'} fps${m.exposure ? `, exposure ${c.pace.exposure}` : ''}`);
+                s.dirty = true;
+                return;
+            }
             case 'thumb': {
                 // (The card's preview of what's recorded: a small JPEG, at most every THUMB_EVERY_MS a camera, straight on to the page.)
                 const c = cam(m.k);
@@ -1129,7 +1138,7 @@ class VtuberCapture {
                 k: c.k, label: c.label, asked: c.asked, got: c.got, codec: c.codec, hardware: c.hw, state: c.state, why: c.why,
                 video: `cam-${c.k}.h264`, index: `cam-${c.k}.idx`, ...(c.standin ? { standin: c.standin } : {}),
                 frames: c.frames, kept: c.kept, dropped: LOST_CODES.reduce((a, x) => a + dropOf(c, x), 0),
-                leftOut: { gaveWay: dropOf(c, DROP.gaveWay), still: dropOf(c, DROP.still) }, lost: c.lost, bytes: c.files ? c.files.bytes : 0,
+                leftOut: { gaveWay: dropOf(c, DROP.gaveWay), still: dropOf(c, DROP.still) }, lost: c.lost, pace: c.pace || null, bytes: c.files ? c.files.bytes : 0,
                 fit: { offsetMs: c.fit.offsetMs, frames: c.fit.count },
                 still: (c.still || []).map((x) => ({ start: x.start, end: x.end, ...(x.cut ? { cut: x.cut } : {}) })),
             })),
@@ -1172,7 +1181,7 @@ class VtuberCapture {
             cameras: s.cameras.map((c) => ({
                 k: c.k, state: c.state, why: c.why, label: c.label, got: c.got, codec: c.codec, hardware: c.hw, frames: c.frames, kept: c.kept, fps: c.fps,
                 dropped: { queue: dropOf(c, DROP.queue), encoder: dropOf(c, DROP.encoder), main: dropOf(c, DROP.main), stop: dropOf(c, DROP.stop) }, lost: c.lost,
-                leftOut: { gaveWay: dropOf(c, DROP.gaveWay), still: dropOf(c, DROP.still) }, keptFps: c.keptFps, still: !!c.isStill,
+                leftOut: { gaveWay: dropOf(c, DROP.gaveWay), still: dropOf(c, DROP.still) }, keptFps: c.keptFps, still: !!c.isStill, pace: c.pace || null,
                 bytes: c.files ? c.files.bytes : 0, pending: c.files ? c.files.pending : 0, rowsLost: c.files ? c.files.rowsLost : 0, fitMs: c.fit.offsetMs, waitMs: Math.round(c.excess * 1000) / 1000,
             })),
             disk: this.diskNow(s), bad: s.bad, errors: s.errors || 0, orphans: s.orphans || 0,

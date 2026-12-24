@@ -528,8 +528,11 @@ function paint() {
         if (sc && sc.state === 'on') {
             const dropped = Object.values(sc.dropped || {}).reduce((a, x) => a + x, 0);
             const eased = st.level > 0 ? ' · eased off' : st.mode === 'stream' && sc.still ? ' · still' : '';
-            el.rate.textContent = `${sc.fps} fps · ${dropped} dropped${eased}`;
-            el.rate.classList.toggle('is-bad', dropped > 0);
+            // (A camera slower than it promised, its exposure already tried: vtuberCapturePace.js.)
+            const slow = !!(sc.pace && sc.pace.slow && sc.got);
+            el.rate.textContent = `${sc.fps}${slow ? ` of ${Math.round(sc.got.frameRate)}` : ''} fps · ${dropped} dropped${eased}`;
+            el.rate.title = slow ? 'This camera is slower than it should be. Turn off its low light compensation, or give it a USB port of its own on the back of the PC.' : '';
+            el.rate.classList.toggle('is-bad', dropped > 0 || slow);
             el.rate.hidden = false;
         } else el.rate.hidden = true;
         const why = sc && sc.state !== 'on' && sc.state !== 'opening' ? `Won't record: ${sc.why || sc.state}` : c.why;
