@@ -81,7 +81,7 @@ export const makeTwoView = ({ front, side }, set) => {
     const cz = new Float64Array(12), cm = new Float64Array(12), cs = new Float64Array(12), usual = new Float64Array(6), ck = new Uint8Array(12);
     // The body: the shoulders' depths at this picture (shZ), at the side reading being used (shT), and as last read (shS, at shAt) with how fast the two go together (shV, m/s) and one against the other (shW); their width and the arms' bones' lengths as learned, the front's 3D units to a metre.
     const shZ = new Float64Array(2), shS = new Float64Array(2), shT = new Float64Array(2), bone = new Float64Array(3);
-    let shV = 0, shW = 0, shOn = false, shAt = -Infinity, units = 0, wayWas = 0, fits = 0, shMiss = 0, same = 10, wasAt = -Infinity;
+    let shV = 0, shW = 0, shOn = false, shAt = -Infinity, units = 0, wayWas = 0, fits = 0, shMiss = 0, same = 10, wasAt = -Infinity, stuck = 0;
     // What's known of each arm: how likely each place on its grid is, its depth now (elbow past shoulder, wrist past elbow), when a
     // crossing last put it right; and each joint's weight.
     const P = [new Float64Array(NE * NF), new Float64Array(NE * NF)], T = new Float64Array(NE * NF), kern = new Float64Array(2 * KR + 1), le = new Float64Array(NE), lh = new Float64Array(NH), me = new Float64Array(NE), mh = new Float64Array(NH), gE = new Float64Array(NE), gF = new Float64Array(NF);
@@ -95,7 +95,9 @@ export const makeTwoView = ({ front, side }, set) => {
 
     const seen = (p) => !!p && (p.visibility === undefined || p.visibility >= S.sure) && (p.presence === undefined || p.presence >= S.sure);
     /** The shoulders' line's depth at `x` (both in the same units), from the left (x0, z0) and the right (x1, z1); going over to level as they come one behind the other (from 55° of turn to 73°). */
-    const lineAt = (x, x0, z0, x1, z1) => { const dx = x0 - x1, dz = z0 - z1, full = smooth(clamp((Math.abs(dx) / (Math.abs(dz) + 1e-6) - 0.3) / 0.4, 0, 1)); return (z0 + z1) / 2 + (full > 0 ? (full * (x - (x0 + x1) / 2) * dz) / dx : 0); };
+    let fade = 1; // (one for both lines, the shoulders' and the front's own: they turn a little apart, and one gone level before the other is a jump)
+    const fullOf = (dx, dz) => smooth(clamp((Math.abs(dx) / (Math.abs(dz) + 1e-6) - 0.3) / 0.4, 0, 1));
+    const lineAt = (x, x0, z0, x1, z1) => { const dx = x0 - x1, dz = z0 - z1, full = Math.min(fade, fullOf(dx, dz)); return (z0 + z1) / 2 + (full > 0 ? (full * (x - (x0 + x1) / 2) * dz) / dx : 0); };
 
     /** The shoulders' depths at `t`, going on as they were for 0.15 s at most. */
     const shouldersAt = (t, to) => { const s = clamp(t - shAt, -150, 150) / 1000; for (let a = 0; a < 2; a += 1) to[a] = shS[a] + (a ? shV - shW : shV + shW) * s; };
@@ -233,7 +235,7 @@ export const makeTwoView = ({ front, side }, set) => {
         const way = c1 > c0 ? 1 : 0, o = 6 * way, clear = Math.abs(c0 - c1) >= S.margin;
         let both = 0, fit = 0;
         // (The shoulders first, with how fast they go, so an arm is placed against where its shoulder is and not where it was: a person leans in and rolls back.)
-        if (clear && ck[o] === 1 && ck[o + 1] === 1) {
+        if (clear && ck[o] === 1 && ck[o + 1] === 1 && t > shAt) { // (one that comes late, after a newer one, leaves the shoulders be)
             const s = (t - shAt) / 1000;
             if (s > 0 && s < 1) {
                 const k = Math.exp((-s * 1000) / S.body), l = clamp(cz[o] - shT[0], -0.08, 0.08), r = clamp(cz[o + 1] - shT[1], -0.08, 0.08), m = (l + r) / 2, k2 = Math.exp((-s * 1000) / S.turn), n = (l - r) / 2, d = (1 - k2 * k2) * n;
@@ -266,7 +268,7 @@ export const makeTwoView = ({ front, side }, set) => {
 
     /** All of it forgotten but the person's own sizes: a new start. */
     const restart = () => {
-        head = -1; shOn = false; shAt = -Infinity; wasAt = -Infinity; gridAt = -Infinity; fits = 0; shMiss = 0; same = 10; units = 0; good = false;
+        head = -1; shOn = false; shAt = -Infinity; wasAt = -Infinity; gridAt = -Infinity; fits = 0; shMiss = 0; same = 10; units = 0; good = false; stuck = 0;
         ht.fill(-Infinity); pt.fill(NaN); at.fill(-Infinity); lastSeen.fill(-Infinity); meet.fill(-Infinity); known.fill(false); w.fill(0); bad.fill(0); pace.fill(0); shV = 0; shW = 0; held.fill(0);
     };
     /** The front's reading (`h`: its place in the ring) with the arms' depths put in by their weights. The same object when there's none to put in. */
@@ -289,10 +291,11 @@ export const makeTwoView = ({ front, side }, set) => {
         read,
         side(landmarks, t) {
             if (!landmarks || !Number.isFinite(t)) return;
-            // (The very same points again: a camera or a reader that has stopped. A living picture never reads the same twice.)
+            // (The same points again, to a twentieth of a pixel, as the last that counted: a camera or a reader that has stopped. A living picture never does that.)
             let again = true;
-            for (let j = 0; j < 6; j += 1) { const p = landmarks[J[j]], x = p ? p.x : NaN, y = p ? p.y : NaN; if (x !== lastX[j] || y !== lastY[j]) again = false; lastX[j] = x; lastY[j] = y; }
+            for (let j = 0; j < 6; j += 1) { const p = landmarks[J[j]]; if (!p || !(Math.abs(p.x - lastX[j]) * side.w <= 0.05 && Math.abs(p.y - lastY[j]) * side.h <= 0.05)) again = false; }
             if (again) return;
+            for (let j = 0; j < 6; j += 1) { const p = landmarks[J[j]]; lastX[j] = p ? p.x : NaN; lastY[j] = p ? p.y : NaN; }
             const q = tail; tail = (tail + 1) % Q; pt[q] = t;
             for (let j = 0; j < 6; j += 1) { const p = landmarks[J[j]]; ps[q * 6 + j] = seen(p) && Number.isFinite(p.x) && Number.isFinite(p.y) ? 1 : 0; if (ps[q * 6 + j]) unbend(lens[1], p, px, py, q * 6 + j); }
         },
@@ -301,8 +304,13 @@ export const makeTwoView = ({ front, side }, set) => {
             if (!L || !D || !L[16] || !D[16]) return pose;
             for (let j = 0; j < 6; j += 1) { const p = L[J[j]], q = D[J[j]]; if (!Number.isFinite(p.x + p.y) || !Number.isFinite(q.x + q.y + q.z)) return pose; } // (not a reading: as it is, and nothing learned from it)
             const was = head < 0 ? -Infinity : ht[head], dt = clamp(t - was, 0, 100);
-            // (No time, the same time or a little back: what's known stays, nothing moves on. Half a second back or more: the clock was set anew, and so is this.)
-            if (!(t > was)) { if (!(was - t >= 500)) return head < 0 ? pose : put(pose, L, D, head * 6); restart(); }
+            // (No time, the same time or a little back: what's known stays, nothing moves on; a clock that stays stuck, from the third picture on, gives
+            // the arms back to the front over six. Half a second back or more: the clock was set anew, and so is this.)
+            if (t > was) stuck = 0; else if (was - t >= 500) restart(); else {
+                if (head < 0) return pose;
+                stuck += 1; if (stuck > 2) for (let i = 0; i < 4; i += 1) w[i] = Math.max(0, w[i] - 1 / 6);
+                return put(pose, L, D, head * 6);
+            }
             const h0 = Math.max(0, head) * 6; head = (head + 1) % N; ht[head] = t;
             const h = head * 6;
             for (let j = 0; j < 6; j += 1) { hs[h + j] = seen(L[J[j]]) ? 1 : 0; unbend(lens[0], L[J[j]], hx, hy, h + j); }
@@ -316,6 +324,7 @@ export const makeTwoView = ({ front, side }, set) => {
             const span = Math.hypot(D[11].x - D[12].x, D[11].y - D[12].y);
             if (shOn && hs[h] && hs[h + 1]) { const real = Math.hypot(hx[h] * shZ[0] - hx[h + 1] * shZ[1], hy[h] * shZ[0] - hy[h + 1] * shZ[1]); if (real > 0.1) { const u = clamp(span / real, 0.6, 1.5); units += (u - units) * (units ? 1 - Math.exp(-dt / 1000) : 1); } }
             const k = units || 1;
+            fade = Math.min(shOn ? fullOf(hx[h] * shZ[0] - hx[h + 1] * shZ[1], shZ[0] - shZ[1]) : 1, fullOf(D[11].x - D[12].x, D[11].z - D[12].z));
             for (let j = 2; j < 6; j += 1) { const p = D[J[j]]; hd[h + j] = (p.z - lineAt(p.x, D[11].x, D[11].z, D[12].x, D[12].z)) / k; }
             // What's known, brought to this picture; then each side reading from before it, the oldest first.
             const dg = (t - gridAt) / 1000; gridAt = t; if (shOn) shouldersAt(t, shZ);

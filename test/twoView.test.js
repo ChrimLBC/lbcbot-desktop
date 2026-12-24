@@ -60,7 +60,7 @@ test('a side view that is missing, old, blind, nonsense or the front\'s own pict
     untouched(play(two(), 60, (i, t) => ({ l: through(SIDE, person()).map((p) => ({ ...p, x: NaN })), t })), 'not numbers');
     let seed = 7; const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
     untouched(play(two(), 300, (i, t) => ({ l: through(SIDE, person()).map((p) => ({ ...p, x: rnd(), y: rnd() })), t })), 'random points');
-    const frozen = play(two(), 90, (() => { let kept; return (i, t) => { if (i <= 60) kept = through(SIDE, person()); return { l: kept, t }; }; })());
+    const frozen = play(two(), 90, (() => { let kept; return (i, t) => { if (i <= 60) kept = through(SIDE, person()); return { l: kept.map((p) => ({ ...p, x: p.x + (i % 2) * 1e-8 })), t }; }; })()); // (stopped, but for a hair)
     assert.notStrictEqual(frozen[60].o, frozen[60].pose); untouched(frozen.slice(75), 'frozen');
     const same = two(); untouched(play(same, 60, (i, t) => ({ l: through(FRONT, person()), t })), 'the front\'s own picture');
     assert.ok(same.read.same);
@@ -90,6 +90,26 @@ test('the person leaning in takes the arms along with the body, not away from it
     let worst = 0; const rel = (o, j) => o.worldLandmarks[j].z - o.worldLandmarks[j % 2 ? 11 : 12].z;
     play(makeTwoView({ front: FRONT, side: SIDE }), 120, (i, t) => ({ l: through(SIDE, at(i - 0.15)), t: t - 5 }), (i) => frontOf(at(i))).forEach((r, i) => { if (i > 40) for (const k of [0, 1, 2, 3]) worst = Math.max(worst, Math.abs(r.z[k] - r.pose.worldLandmarks[k % 2 ? 12 : 11].z - (BODY[13 + k][2] - AT))); });
     assert.ok(rel(frontOf(at(0)), 15) > -0.1 && worst < 0.05, `the worst was ${(100 * worst).toFixed(1)} cm off its place on the body`);
+});
+
+test('one misread shoulder that comes late, or with the last reading\'s time, never throws the arms', () => {
+    const aside = () => through(SIDE, person()).map((p, j) => (j === 11 ? { ...p, x: p.x + 0.055 } : p)); // (10 cm)
+    for (const late of [40, 0]) {
+        const two = makeTwoView({ front: FRONT, side: SIDE });
+        for (let i = 0; i < 70; i += 1) { const t = 1000 + i * DT; two.side(through(SIDE, person()), t - 5); if (i === 60) two.side(aside(), t - 5 - late); const o = two.front(frontOf(person()), t); if (i > 40) assert.ok(cmOff(o) < 2, `${late} ms late: ${cmOff(o).toFixed(1)} cm off at ${i}`); }
+    }
+});
+
+test('a front clock that stays stuck gives the arms back to the front, without a jump', () => {
+    for (const at of [NaN, 0]) {
+        const two = makeTwoView({ front: FRONT, side: SIDE }); let last = null;
+        for (let i = 0; i < 80; i += 1) {
+            const t = 1000 + i * DT, pose = frontOf(person()); two.side(through(SIDE, person()), t - 5);
+            const o = two.front(pose, i < 60 ? t : at || 1000 + 59 * DT), z = o.worldLandmarks[15].z;
+            if (i === 60) assert.notStrictEqual(o, pose); if (i > 70) assert.strictEqual(o, pose, `still held at ${i}`);
+            if (i > 50) assert.ok(Math.abs(z - last) < 0.06, `jumped ${(100 * (z - last)).toFixed(1)} cm at ${i}`); last = z;
+        }
+    }
 });
 
 test('a clock that repeats, slips back a little or has no time holds the arms where they are; one set back starts again and comes good', () => {
