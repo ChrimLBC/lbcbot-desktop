@@ -533,7 +533,7 @@ class Vtuber {
             const slot = this.inFlight.get(bridge);
             if (slot.n >= IN_FLIGHT) continue;
             slot.n += 1;
-            const t0 = this.now(), times = this.timesOf(bridge);
+            const t0 = this.mono(), times = this.timesOf(bridge);
             bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => { this.note(times, t0, out.ag); answered(); }, () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
             sent += 1;
         }
@@ -616,12 +616,16 @@ class Vtuber {
         return this.times.get(bridge);
     }
 
-    /** An OBS answered a frame sent at `t0`, `ag` ms old as it went (`times`: that OBS's). After a quiet spell they're read afresh: its network may be another. */
+    /**
+     * An OBS answered a frame sent at `t0` (mono: the computer's clock may be set meanwhile), `ag` ms old as it went (`times`: that OBS's). After
+     * a quiet spell they're read afresh: its network may be another. The frames it was stuck on, or the computer slept on, say nothing of the next.
+     */
     note(times, t0, ag) {
         const at = this.mono();
         if (at - times.answeredAt > QUIET_MS) { times.rtts = []; times.ages = []; }
         times.answeredAt = at;
-        for (const [list, ms] of [[times.rtts, this.now() - t0], [times.ages, ag]]) {
+        if (at - t0 > QUIET_MS) return;
+        for (const [list, ms] of [[times.rtts, at - t0], [times.ages, ag]]) {
             if (ms === undefined) continue;
             list.push(ms);
             if (list.length > 300) list.shift();
