@@ -7,7 +7,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { readOsc, PACKET_MOST } = require('../src/main/osc');
 const { VmcIn, cleanMessage, portsInUse, PACKET_BYTES, QUIET_MS, MESSAGES_MOST } = require('../src/main/vmcIn');
-const { partsOf } = require('../src/main/vmcFrame');
+const { partsOf, BLENDS } = require('../src/main/vmcFrame');
 const { mix, makeParts, makeShown, see, FRESH_MS, OUT_MS } = require('../src/main/vmcMix');
 const send = require('../tools/vmc-send');
 
@@ -297,6 +297,31 @@ test("the ports in use, from Windows' own list; none asked for elsewhere, and no
     assert.equal((await portsInUse('darwin', () => assert.fail('not asked'))).size, 0);
 });
 
+test("Windows refuses to say which ports are in use: the door opens all the same, and one that's taken is still said", async () => {
+    // (A program it won't start at all: Node throws there and then, or says so a moment later.)
+    const no = () => Object.assign(new Error('spawn EPERM'), { code: 'EPERM' });
+    for (const refuse of [() => { throw no(); }, (exe, args, o, done) => { queueMicrotask(() => done(no())); }]) {
+        const free = standIn();
+        free.door.inUse = () => portsInUse('win32', refuse);
+        assert.equal(await free.door.open({ port: 4231, net: 'pc' }), 'open');
+        assert.deepEqual(free.states, ['opening', 'open']);
+        const held = standIn({ taken: [4231] });
+        held.door.inUse = () => portsInUse('win32', refuse);
+        assert.equal(await held.door.open({ port: 4231, net: 'pc' }), 'taken');
+        assert.deepEqual([held.door.free, held.states], [4232, ['opening', 'taken']]);
+    }
+});
+
+test("an error on a port that's open shuts it, said as that and not as another app's; asked again, it opens", async () => {
+    const { door, sockets, states, from } = standIn();
+    await door.open({ port: 4231, net: 'pc' });
+    door.packet(bone('Head', turn('y', 5)), from('a'));
+    sockets[0].on1.error(Object.assign(new Error('gone'), { code: 'ENETDOWN' }));
+    assert.deepEqual([door.state, door.bones.size, sockets[0].open], ['stopped', 0, false]);
+    assert.equal(await door.open({ port: 4231, net: 'pc' }), 'open');
+    assert.deepEqual(states, ['opening', 'open', 'stopped', 'opening', 'open']);
+});
+
 test('the first sender is kept until it has been quiet for 5 s; anyone else is turned away meanwhile, and noise never takes the door', () => {
     const { door, from, pass } = standIn();
     const q = (deg) => bundle(bone('Head', turn('y', deg)), apply()), smiling = bundle(bone('Neck'), blend('Joy', 1), apply());
@@ -374,8 +399,8 @@ test('a packet over 64 KB is dropped unread', () => {
     assert.equal(door.bones.size, 1);
 });
 
-test('at most 2,000 messages are read in any one second, whoever floods it and however', () => {
-    // (Each packet a sender's frame of 100, 200 of them a second; then noise; then one message a packet.)
+test('at most 10,000 messages are read in any one second, whoever floods it and however', () => {
+    // (Each packet a sender's frame of 100, 1,000 of them a second; then noise; then one message a packet.)
     const kinds = {
         frames: () => bundle(...Array.from({ length: 99 }, (_, i) => blend('Joy', i / 99)), apply()),
         noise: () => bundle(...Array(100).fill(message('/noise', 'i', 1))),
@@ -392,26 +417,26 @@ test('at most 2,000 messages are read in any one second, whoever floods it and h
         }
         let worst = 0;
         for (let ms = 1000; ms < by.length; ms += 1) worst = Math.max(worst, by[ms] - by[ms - 1000]);
-        assert.ok(worst <= MESSAGES_MOST && worst >= MESSAGES_MOST * 0.6, `${name}: ${worst} in a second`);
+        assert.ok(worst <= MESSAGES_MOST && worst >= MESSAGES_MOST * 0.3, `${name}: ${worst} in a second`);
     }
-    assert.equal(MESSAGES_MOST, 2000);
+    assert.equal(MESSAGES_MOST, 10000);
 });
 
-test("a whole body's sender makes more than that: whole frames of its are dropped, so every part still gets in, evenly", () => {
-    for (const plain of [false, true]) for (const bonesOnly of [false, true]) {
+test("a whole body's sender, 60 times a second, is read in full; one that makes more than we read has whole frames dropped, so every part still gets in, evenly", () => {
+    for (const [hz, most] of [[60, 17], [240, 110]]) for (const plain of [false, true]) for (const bonesOnly of [false, true]) {
         const { door, from, pass } = standIn();
         const last = new Map(), seen = new Map();
-        for (let i = 0; i < 600; i += 1) {
-            const t = i / 60, list = send.messagesAt(t).slice(0, bonesOnly ? -14 : undefined);
+        for (let i = 0; i < hz * 8; i += 1) {
+            const t = i / hz, list = send.messagesAt(t).slice(0, bonesOnly ? -14 : undefined);
             // (Each finger, arm, the head and the face: when each last got in, and the longest it went without.)
             for (const p of send.packets(list, { plain })) door.packet(p, from('a'));
             for (const n of ['head', 'leftupperarm', 'rightlittledistal', ...(bonesOnly ? [] : ['face'])]) {
                 const at0 = n === 'face' ? door.at.face : door.bones.has(n) ? door.bones.get(n).at : -Infinity;
                 if (at0 !== last.get(n)) { if (t > 1) seen.set(n, Math.max(seen.get(n) || 0, at0 - (last.get(n) || at0))); last.set(n, at0); }
             }
-            pass(1000 / 60);
+            pass(1000 / hz);
         }
-        for (const [n, gap] of seen) assert.ok(gap > 0 && gap <= 110, `${n} went ${Math.round(gap)} ms without (${plain ? 'plain' : 'bundled'}, ${bonesOnly ? 'bones only' : 'whole'})`);
+        for (const [n, gap] of seen) assert.ok(gap > 0 && gap <= most, `${n} went ${Math.round(gap)} ms without (${hz} a second, ${plain ? 'plain' : 'bundled'}, ${bonesOnly ? 'bones only' : 'whole'})`);
         assert.equal(seen.size, bonesOnly ? 3 : 4);
     }
 });
@@ -440,6 +465,31 @@ test('whatever a sender wraps its frame in, or sends beside it, each part goes o
             now += ms; pass(ms);
         }
         assert.ok(gap > 0 && gap <= 250, `${name}, ${hz} a second${even ? '' : ', uneven'}: ${Math.round(gap)} ms without`);
+    }
+});
+
+test("a sender that ends its frame twice, the body and then the face, as one that passes another's on may: neither is ever locked out", () => {
+    // (Each half ends with its own Apply. At the same moment or a little after, even or not, and at rates we read in full and rates we can't.)
+    // (An iPhone's 52 shapes: the ones we read, and the rest of them.)
+    const ours = [...BLENDS.keys()].filter((n) => /^(?:eye|jaw|mouth|brow)/.test(n) && !n.includes('_')), shapes = [...ours, ...Array.from({ length: 52 - ours.length }, (_, i) => `noseSneer${i}`)];
+    const body = (t) => [ok(), time(t), ...send.BODY.map((n) => bone(n, turn('z', (t * 60) % 40))), apply()];
+    const face = (t) => [...shapes.map((n, i) => blend(n, (Math.sin(t * 7 + i) + 1) / 2)), apply()];
+    assert.ok(ours.length > 20 && shapes.length === 52);
+    let seed = 31;
+    const jitter = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    for (const hz of [30, 60, 90, 144]) for (const after of [0, 2, 8]) for (const uneven of [0, 3]) {
+        const { door, from, pass } = standIn();
+        const events = [];
+        for (let i = 0; i < hz * 6; i += 1) for (const [k, make] of [[0, body], [after, face]]) events.push({ at: (i * 1000) / hz + k + uneven * jitter(), b: bundle(...make(i / hz)) });
+        events.sort((a, b) => a.at - b.at);
+        const last = { head: 0, face: 0 }, gap = { head: 0, face: 0 };
+        let now = 0;
+        const look = () => { for (const k of ['head', 'face']) { const came = door.at[k] - 1000; if (came >= 0 && came !== last[k]) { gap[k] = Math.max(gap[k], came - last[k]); last[k] = came; } } };
+        for (const { at: when, b } of events) { pass(when - now); now = when; door.packet(b, from('a')); look(); }
+        for (const k of ['head', 'face']) {
+            const worst = Math.max(gap[k], now - last[k]);
+            assert.ok(worst <= 150, `${k} went ${Math.round(worst)} ms without (${hz} a second, the face ${after} ms after${uneven ? ', uneven' : ''})`);
+        }
     }
 });
 

@@ -9,13 +9,14 @@ const PARTS = [['face', 'face'], ['head', 'head'], ['hands', 'arms and hands']];
 /** "face and head", "face, arms and hands" (the last has its own "and"). */
 const listed = (words) => words.join(words.at(-1) === 'head' ? ' and ' : ', ');
 
-/** What the light says, from main's status: { dot, text }. */
-export function lineOf(o) {
+/** What the light says, from main's status: { dot, text }. `off`: Start hasn't been pressed, so nothing moves yet. */
+export function lineOf(o, off = false) {
     if (o.door === 'taken') return { dot: 'bad', text: `Another app is already using port ${o.port}.` };
+    if (o.door === 'stopped') return { dot: 'bad', text: `Port ${o.port} stopped working.` };
     if (o.door !== 'open') return { dot: 'off', text: '' };
     const parts = PARTS.filter(([k]) => o.arriving[k]).map(([, word]) => word);
     const more = o.others ? ' A second app is sending too: only the first is used.' : '';
-    if (parts.length) return { dot: 'on', text: `Arriving: ${listed(parts)}.${more}` };
+    if (parts.length) return { dot: 'on', text: `Arriving: ${listed(parts)}.${off ? ' Press Start to move your avatar.' : ''}${more}` };
     if (o.heard) return { dot: 'wait', text: `Connected, but no face, head or arms have moved yet.${more}` };
     if (o.others) return { dot: 'wait', text: 'A second app is sending. The first keeps its place until it has been quiet for 5 seconds.' };
     return { dot: 'off', text: 'Nothing is arriving yet.' };
@@ -64,13 +65,13 @@ export function initOther({ api, state, paint, fitWebcam }) {
             $('vto-ask').textContent = net ? `${asks ? `Choose Allow ${when}. ` : ''}While this is on and LBCBot is open, anyone on that network could move your avatar.`
                 : `For a phone or another PC, pick your network${asks ? `, and choose Allow ${when}` : ''}.`;
 
-            const line = lineOf(o), port = $('vto-port');
+            const line = lineOf(o, state.phase === 'off'), port = $('vto-port');
             $('vto-dot').className = `dot dot--${line.dot}`;
             $('vto-text').textContent = line.text;
             $('vto-text').classList.toggle('is-bad', line.dot === 'bad');
             $('vto-free').hidden = !(o.door === 'taken' && o.free);
             $('vto-free').textContent = o.free ? `Use ${o.free}` : '';
-            $('vto-again').hidden = o.door !== 'taken';
+            $('vto-again').hidden = o.door !== 'taken' && o.door !== 'stopped';
             $('vto-address').textContent = !net ? '127.0.0.1' : o.addresses.length ? o.addresses.join('  or  ') : 'This PC is on no network';
             if (document.activeElement !== port) port.value = String(o.port);
             $('vto-ahead').disabled = !o.arriving.head;

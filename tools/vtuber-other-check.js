@@ -95,7 +95,7 @@ function play(args) {
             real.createSocket = (...args) => {
                 const s = create.apply(real, args), bind = s.bind.bind(s);
                 s.bind = (o, done) => {
-                    a.asked.push(o);
+                    a.asked.push(o); a.last = s;
                     if (o && o.address === '127.0.0.1') return bind(o, done);
                     setImmediate(done);
                     return s;
@@ -176,7 +176,7 @@ function play(args) {
         const n0 = obs.frames.length, t0 = performance.now();
         await wait(3000);
         const hz = (obs.frames.length - n0) / ((performance.now() - t0) / 1000);
-        check(`all of it from the other tracker: the webcam is let go, still running, ${hz.toFixed(1)} frames a second to OBS`, let1 && all && await phase() === 'on' && /webcam is off/.test(await text('vt-why')) && hz <= 31 && hz >= 14,
+        check(`all of it from the other tracker: the webcam is let go, still running, ${hz.toFixed(1)} frames a second to OBS`, let1 && all && await phase() === 'on' && /webcam is off/.test(await text('vt-why')) && hz <= 31 && hz >= 20,
             { light: await text('vto-text'), corner: await text('vt-state'), last: obs.frames.at(-1).f });
         await shot('4-all-of-it');
         // (Another camera picked from the list meanwhile: saved for when it's wanted, not opened.)
@@ -199,8 +199,8 @@ function play(args) {
         await pick('face', 'other');
         await until(async () => await cameras() === 0, 5000);
         await page.click('#vt-go');
-        check('Stop: nothing more goes to OBS, the light goes on saying what arrives', await until(async () => await phase() === 'off', 3000) && await (async () => { await wait(150); const n = obs.frames.length; await wait(500); return obs.frames.length === n; })()
-            && /Arriving/.test(await text('vto-text')));
+        check('Stop: nothing more goes to OBS, the light goes on saying what arrives, and to press Start', await until(async () => await phase() === 'off', 3000) && await (async () => { await wait(150); const n = obs.frames.length; await wait(500); return obs.frames.length === n; })()
+            && /^Arriving: .*\. Press Start to move your avatar\.$/.test(await text('vto-text')), { light: await text('vto-text') });
 
         // The webcam that stops, and one that can't be had: the phone's face goes on, and the page says why there is no webcam.
         await pick('hands', 'webcam');
@@ -246,6 +246,10 @@ function play(args) {
         await new Promise((r) => holder.close(r));
         await page.click('#vto-again');
         check('"Try again" once the other app is closed: it opens', await says('vto-text', /Nothing is arriving yet/));
+        await app.evaluate(({ app: a }) => { a.last.emit('error', Object.assign(new Error('gone'), { code: 'ENETDOWN' })); });
+        const gone = await says('vto-text', /^Port 4231 stopped working\.$/), offer = [await page.isVisible('#vto-again'), await page.isHidden('#vto-free')], said = await text('vto-text');
+        await page.click('#vto-again');
+        check('the port stops working while it is open: said as that, with no other app blamed, and "Try again" opens it', gone && offer.every(Boolean) && await says('vto-text', /Nothing is arriving yet/), { light: said });
         await page.fill('#vto-port', '80');
         await page.press('#vto-port', 'Enter');
         check('a number that is no port to use is put back', await page.inputValue('#vto-port') === String(PORT) && saved().other.port === PORT);

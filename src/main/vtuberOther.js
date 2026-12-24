@@ -162,7 +162,7 @@ class OtherTracker {
         const lately = (part) => open && door.came(part, ARRIVING_MS), arm = (side) => lately(side) && door.limb(side, ARRIVING_MS);
         return {
             on, port, net, face, head, hands, swap, ahead: !!zero,
-            /** 'closed' | 'opening' | 'open' | 'taken' */
+            /** 'closed' | 'opening' | 'open' | 'taken' | 'stopped' */
             door: door.state,
             free: door.free,
             /** Somebody is sending; and somebody else is too, turned away. */

@@ -18,13 +18,13 @@ const { BONES, BLENDS, headTurn } = require('./vmcFrame');
  * - at most MESSAGES_MOST messages are read in any one second, the rest dropped unread;
  * - nothing is ever sent back: there is no send in this file.
  *
- * <p>MESSAGES_MOST is fewer than a whole body's sender makes (about 110 a frame, 60 times a second). Dropped as they come, the ones at the end
- * of each of its frames would never get in, so what's dropped is dropped a whole frame of the sender's at a time (`room`).
+ * <p>MESSAGES_MOST is a whole body and an iPhone's face (about 110 a frame) 60 times a second, and half as much again. Of a sender that makes more,
+ * what's dropped is a whole frame at a time (`room`): dropped as they come, the ones at the end of each of its frames would never get in.
  */
 
 const PACKET_BYTES = 64 * 1024, QUIET_MS = 5000;
-/** At most this many messages read in any one second: BURST at once, and HZ a second on top. */
-const MESSAGES_MOST = 2000, BURST = PACKET_MOST, HZ = MESSAGES_MOST - BURST;
+/** At most this many messages read in any one second: BURST at once (room for a body and a face that each end with an Apply), and HZ a second on top. */
+const MESSAGES_MOST = 10000, BURST = 2 * PACKET_MOST, HZ = MESSAGES_MOST - BURST;
 /** A sender's frame let go by with nothing in it to say where it ends: this long (ms). */
 const SKIP_MS = 34;
 /** Bones with no Blend/Apply after them make a frame once this has passed; frames are this far apart at least (60 a second). */
@@ -91,7 +91,7 @@ class VmcIn {
         createSocket = (o) => require('dgram').createSocket(o), inUse = portsInUse } = {}) {
         Object.assign(this, { onFrame, onState, now, setTimer, clearTimer, createSocket, inUse });
         this.socket = null;
-        /** 'closed' | 'opening' | 'open' | 'taken' (another app has the port, or the system keeps it) */
+        /** 'closed' | 'opening' | 'open' | 'taken' (another app has the port, or the system keeps it) | 'stopped' (an error once it was open) */
         this.state = 'closed';
         this.free = null; // a port that's free, when this one is taken
         this.looked = 0; // messages looked at, ever
@@ -136,7 +136,8 @@ class VmcIn {
         await closed;
         if (gen !== this.gen) return this.state;
         this.setState('opening');
-        if (!this.asking) this.asking = this.inUse().finally(() => { this.asking = null; });
+        // (No answer, or Windows won't even start its own list: none in use, and opening the port says the rest.)
+        if (!this.asking) this.asking = this.inUse().catch(() => new Set()).finally(() => { this.asking = null; });
         const used = await this.asking;
         if (gen !== this.gen) return this.state;
         const why = used.has(port) ? 'EADDRINUSE' : await this.bind(port, HOSTS[net === 'network' ? 'network' : 'pc'], gen);
@@ -158,7 +159,7 @@ class VmcIn {
                 if (this.socket === socket) this.socket = null;
                 try { socket.close(); } catch { /* closed */ }
                 resolve((e && e.code) || 'error');
-                if (gen === this.gen && this.state === 'open') { this.forget(); this.setState('taken'); }
+                if (gen === this.gen && this.state === 'open') { this.forget(); this.setState('stopped'); }
             });
             socket.on('message', (buf, from) => { if (gen === this.gen && this.socket === socket) this.packet(buf, from); });
             socket.bind({ port, address }, () => resolve(null));
@@ -232,7 +233,8 @@ class VmcIn {
 
     /**
      * Whether there's room to read this packet. Messages are read out of a bucket of BURST filled at HZ a second. At the start of a sender's frame
-     * with less left in it than a whole frame takes, that frame is let go by to its Blend/Apply (found without reading it) or for SKIP_MS.
+     * with less left in it than a whole frame takes, that frame is let go by to its Blend/Apply (found without reading it) or for SKIP_MS, and so
+     * are the ones after it until the bucket is full: a sender that ends its frame twice would else have the same half let go by every time.
      */
     room(buf, now) {
         this.tokens = Math.min(BURST, this.tokens + (Math.max(0, now - this.filledAt) * HZ) / 1000);
@@ -243,6 +245,7 @@ class VmcIn {
             if (ends || this.skipFrom !== null) return false;
         }
         if (this.setStart && this.tokens < Math.min(BURST, this.usual)) {
+            this.usual = BURST;
             if (!buf.includes(APPLY)) this.skipFrom = now;
             return false;
         }
