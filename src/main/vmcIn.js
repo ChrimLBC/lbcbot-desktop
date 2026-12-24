@@ -206,17 +206,23 @@ class VmcIn {
         const quiet = now - this.heardAt > QUIET_MS;
         if (this.who !== null && this.who !== who && !quiet) { this.othersAt = now; return; }
         if (!this.room(buf, now)) return;
-        const { messages, looked } = readOsc(buf, Math.min(PACKET_MOST, Math.floor(this.tokens)));
+        const most = Math.min(PACKET_MOST, Math.floor(this.tokens)), { messages, looked } = readOsc(buf, most);
         this.tokens -= Math.max(1, looked);
         this.looked += Math.max(1, looked);
+        if (!messages.length && looked >= most && most < PACKET_MOST) { this.ranOut(buf, now); return; }
         const ours = messages.map(cleanMessage).filter(Boolean);
         if (ours.length) this.helloAt = now;
         // (Only a bone or a face value takes the door and keeps it: noise, or an app that only says it's there, never holds it.)
         const says = ours.some((m) => m.kind === 'bone' || m.kind === 'blend');
-        if (!ours.length || (!says && (this.who !== who || quiet))) { this.setN += looked; return; }
+        if (!ours.length || (!says && (this.who !== who || quiet))) {
+            // (The sender's own, all the same: its headset and controllers, sent beside the body, are part of its frame and of what that costs.)
+            this.setN += looked;
+            if (this.who === who && !quiet) this.setStart = false;
+            return;
+        }
         if (this.who !== who || quiet) { const { tokens, filledAt, usual } = this; this.forget(); Object.assign(this, { who, tokens, filledAt, usual, helloAt: now }); }
         if (says) this.heardAt = now;
-        this.setN += messages.length - ours.length;
+        this.setN += looked - ours.length;
         this.setStart = false;
         let apply = false;
         for (const m of ours) apply = this.take(m, now) || apply;
@@ -239,7 +245,16 @@ class VmcIn {
             if (!buf.includes(APPLY)) this.skipFrom = now;
             return false;
         }
-        return this.tokens >= 1;
+        if (this.tokens >= 1) return true;
+        if (!this.setStart) this.ranOut(buf, now);
+        return false;
+    }
+
+    /** Nothing left inside a sender's frame, bigger than its last: the rest of it is let go by, and its next waits for a full bucket. */
+    ranOut(buf, now) {
+        this.usual = BURST;
+        this.setN = 0;
+        if (buf.includes(APPLY)) this.setStart = true; else this.skipFrom = now;
     }
 
     /** The sender's frame is whole: the next message begins another. */

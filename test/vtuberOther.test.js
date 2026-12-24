@@ -166,8 +166,23 @@ test('the page gone while its settings are still being read: no door is opened b
     assert.deepEqual([opened.length, v.other.door.state, v.other.page], [0, 'closed', false]);
 });
 
+test("a glove's hand with no arm to put it on isn't said to be arriving, though somebody is heard; a second app is said even while the first is quiet", async () => {
+    const { v } = await app({ saved: { other: { ...DEFAULTS, on: true, port: PORT, hands: 'other' } } });
+    await v.otherHere();
+    await until(() => v.status.other.door === 'open');
+    const s = await sender(), second = await sender();
+    for (let i = 0; i < 10; i += 1) { await s.say(bundle(bone('RightHand', turn('z', i * 5)), apply())); await wait(20); }
+    assert.deepEqual([v.status.other.heard, v.status.other.arriving.hands], [true, false]);
+    for (let i = 0; i < 10; i += 1) { await s.say(bundle(bone('RightUpperArm'), bone('RightLowerArm'), bone('RightHand', turn('z', i * 5)), apply())); await wait(20); }
+    assert.equal(v.status.other.arriving.hands, true);
+    await wait(1100);
+    await second.say(bundle(bone('Head'), apply()));
+    await wait(30);
+    assert.deepEqual([v.status.other.heard, v.status.other.others], [false, true]);
+});
+
 test('a saved record says which parts were the other tracker\'s, and nothing of it while the switch is off', async () => {
-    const { v, start } = await app();
+    const { v, start } = await app({ saved: { other: { ...DEFAULTS, port: PORT } } });
     await start();
     v.frame(FACE);
     const noted = () => v.ring.events().filter((e) => e.kind === 'settings' || e.type === 'settings' || JSON.stringify(e).includes('calibration')).map((e) => JSON.stringify(e)).at(-1);

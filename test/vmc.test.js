@@ -416,6 +416,32 @@ test("a whole body's sender makes more than that: whole frames of its are droppe
     }
 });
 
+test('whatever a sender wraps its frame in, or sends beside it, each part goes on getting in', () => {
+    // (Two milliseconds either way, from a fixed seed: no app's timer is even.)
+    let seed = 99;
+    const jitter = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return (seed / 2147483648) * 4 - 2; };
+    const pose = (t) => send.messagesAt(t), some = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => bundle(...list.slice(i * n, i * n + n)));
+    const device = (n, t) => Array.from({ length: n }, (_, i) => ['Tra/Pos', 'Tra/Pos/Local'].map((k) => message(`/VMC/Ext/${k}`, 'sfffffff', `device${i}`, t, 0, 0, 0, 0, 0, 1))).flat();
+    const kinds = {
+        'in one, four bundles inside': (t) => [bundle(...some(pose(t), 18))],
+        'each message in a bundle of its own, in one': (t) => [bundle(...some(pose(t), 1))],
+        '14 devices after the face, plain': (t) => [...pose(t), ...device(14, t)],
+        '14 devices after the face, bundled': (t) => [...send.packets(pose(t)), ...some(device(14, t), 7)],
+        'devices every other frame': (t) => [bundle(...pose(t), ...(Math.round(t * 1000) % 2 ? device(30, t) : []))],
+    };
+    for (const [name, make] of Object.entries(kinds)) for (const hz of [60, 90]) for (const even of [true, false]) {
+        const { door, from, pass } = standIn();
+        let last = null, gap = 0, now = 0;
+        for (let i = 0; i < hz * 6; i += 1) {
+            for (const p of make(i / hz)) door.packet(p, from('a'));
+            if (door.at.head !== last) { if (now > 2000) gap = Math.max(gap, door.at.head - last); last = door.at.head; }
+            const ms = 1000 / hz + (even ? 0 : jitter());
+            now += ms; pass(ms);
+        }
+        assert.ok(gap > 0 && gap <= 250, `${name}, ${hz} a second${even ? '' : ', uneven'}: ${Math.round(gap)} ms without`);
+    }
+});
+
 test('nothing is ever sent back: not on a frame, noise or a second sender; the file has no send in it', async () => {
     const { door, sockets, from, pass } = standIn();
     await door.open({ port: 4231, net: 'pc' });
@@ -526,10 +552,27 @@ test('nothing coming for a while, then the same again: the face and head are sen
         for (let t = 600 + gap; t < 1200 + gap; t += 30) { come(t); step(t); }
         assert.ok(sent.length > 40 && sent.every(([hy, mo]) => hy === 30 && mo === 0.6), `${gap} ms, ${arm ? 'an arm' : 'nothing'}: ${JSON.stringify(sent.find(([hy]) => hy !== 30))}`);
     }
-    // One of the two gone while the other goes on: that one eases, however long since the last frame, a step at most each.
-    const webcam = makeParts(), other = makeParts(), shown = makeShown(), choice = { face: 'other', head: 'other', hands: 'webcam' };
-    see(other.head, { hy: 30 }, 0); see(other.face, { mo: 0.8 }, 0);
-    assert.equal(mix(webcam, other, choice, 0, shown).mo, 0.8);
-    see(other.head, { hy: 30 }, 2000);
-    assert.equal(mix(webcam, other, choice, 2000, shown).mo.toFixed(2), '0.70');
+    // Only the head comes back: the face eases on from where the overlay has it, a step at most; once that's at rest by itself, it never shows again.
+    for (const [gap, mo] of [[1000, '0.70'], [1800, '0.70'], [1810, '0.00'], [600000, '0.00']]) {
+        const webcam = makeParts(), other = makeParts(), shown = makeShown(), choice = { face: 'other', head: 'other', hands: 'webcam' };
+        see(other.head, { hy: 30 }, 0); see(other.face, { mo: 0.8 }, 0);
+        assert.equal(mix(webcam, other, choice, 0, shown).mo, 0.8);
+        see(other.head, { hy: 30 }, gap);
+        const f = mix(webcam, other, choice, gap, shown);
+        assert.deepEqual([f.mo.toFixed(2), f.hy], [mo, 30], `${gap} ms`);
+    }
+});
+
+test("a source picked that hasn't been heard for minutes: its old face is never sent; the one showing eases out", () => {
+    const webcam = makeParts(), other = makeParts(), shown = makeShown(), choice = { face: 'other', head: 'other', hands: 'other' };
+    see(webcam.face, { mo: 1 }, 0);
+    for (let t = 300000; t <= 301000; t += 30) { see(other.head, { hy: 5 }, t); see(other.face, { mo: 0.2 }, t); mix(webcam, other, choice, t, shown); }
+    let last = 0.2;
+    for (let t = 301030; t < 302500; t += 30) {
+        see(other.head, { hy: 5 }, t); see(other.face, { mo: 0.2 }, t);
+        const f = mix(webcam, other, { ...choice, face: 'webcam' }, t, shown);
+        assert.ok(f.mo <= last && f.hy === 5, `${t}: ${f.mo}`);
+        last = f.mo;
+    }
+    assert.equal(last, 0);
 });

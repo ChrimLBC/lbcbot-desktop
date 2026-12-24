@@ -241,6 +241,7 @@ async function fitWebcam() {
     const r = await api.start().catch(() => null);
     if (run !== state.run) return;
     if (!r || !r.ok) { fail(run, { why: "LBCBot isn't allowed to use the camera.", blocked: !!(r && r.blocked) }); return; }
+    if (!other.needsWebcam()) { state.phase = 'on'; paint(); return; } // (the other tracker given all of it meanwhile)
     if (r.noCamera) { lose(run, { why: "LBCBot isn't allowed to use the camera.", blocked: r.blocked }); return; }
     await startWebcam(run, null);
 }

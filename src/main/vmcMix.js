@@ -12,6 +12,8 @@
 
 /** `STEP_MS`: the most easing one frame does, however long since the last. */
 const FRESH_MS = 300, OUT_MS = 800, IN_MS = 200, STEP_MS = 100;
+/** The overlay with no face coming: held for a second, then out over 0.8 (trackFrame's TRACK_HOLD_MS and TRACK_OUT_MS). */
+const RESTED_MS = 1800;
 const HEAD_KEYS = ['hy', 'hp', 'hr', 'lx', 'ly', 'lz'];
 const FACE_KEYS = ['ex', 'ey', 'bl', 'br', 'mo', 'aa', 'ih', 'ou', 'ee', 'oh', 'bu', 'bd', 'ha', 'an', 'sa', 're', 'su'];
 /** What the frame's parts are chosen by: both arms go by one choice. */
@@ -20,8 +22,8 @@ const CHOICES = ['face', 'head', 'hands'];
 const makePart = () => ({ v: null, at: -Infinity });
 /** A source's parts: the face, the head and each arm. */
 const makeParts = () => ({ face: makePart(), head: makePart(), l: makePart(), r: makePart() });
-/** How much of the face and of the head the last frame with either showed (0..1), and when that was; null: none yet. */
-const makeShown = () => ({ face: 0, head: 0, at: null });
+/** The face and the head as the last frame with either sent them: the values, how much of them (0..1), and when that was; null: none yet. */
+const makeShown = () => ({ face: { v: null, w: 0 }, head: { v: null, w: 0 }, at: null });
 
 const fresh = (part, now) => part.v !== null && now - part.at <= FRESH_MS;
 
@@ -31,7 +33,7 @@ function see(part, v, now) { part.v = v; part.at = now; }
 /**
  * The frame now from the two sources' parts (makeParts') and `choice`, each of CHOICES 'webcam' or 'other'; null when nothing is coming. `shown`
  * (makeShown's, kept from frame to frame): the easing goes on from what the overlay was last sent, never from what it wasn't. While no face and no head
- * comes it holds the last by itself and eases it out, so on their return they're sent as they were left.
+ * comes it holds the last by itself and eases it out, so on their return they're sent as they were left; after RESTED_MS it's at rest, and all starts over.
  */
 function mix(webcam, other, choice, now, shown = makeShown()) {
     const from = (what) => (choice[what] === 'other' ? other : webcam);
@@ -42,18 +44,17 @@ function mix(webcam, other, choice, now, shown = makeShown()) {
     const someone = fresh(parts.face, now) || fresh(parts.head, now);
     if (!someone && !any) return null;
     if (someone) {
-        const ms = shown.at === null ? null : Math.min(STEP_MS, now - shown.at);
+        const rested = shown.at === null || now - shown.at > RESTED_MS, ms = rested ? 0 : Math.min(STEP_MS, now - shown.at);
         for (const k of ['head', 'face']) {
-            const to = fresh(parts[k], now) ? 1 : 0;
-            shown[k] = ms === null ? to : to ? Math.min(1, shown[k] + ms / IN_MS) : Math.max(0, shown[k] - ms / OUT_MS);
+            const s = shown[k], here = fresh(parts[k], now);
+            if (here) s.v = parts[k].v;
+            if (rested) s.w = here ? 1 : 0; else s.w = here ? Math.min(1, s.w + ms / IN_MS) : Math.max(0, s.w - ms / OUT_MS);
         }
         shown.at = now;
     } else {
         out.fl = 1;
     }
-    for (const [part, keys, w] of [[parts.head, HEAD_KEYS, shown.head], [parts.face, FACE_KEYS, shown.face]]) {
-        for (const k of keys) out[k] = w && part.v ? (part.v[k] || 0) * w : 0;
-    }
+    for (const [{ v, w }, keys] of [[shown.head, HEAD_KEYS], [shown.face, FACE_KEYS]]) for (const k of keys) out[k] = v ? (v[k] || 0) * w : 0;
     return out;
 }
 
