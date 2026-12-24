@@ -405,7 +405,6 @@ class Vtuber {
         this.ring.event('start', settingsOf(settings), this.mono());
         this.tapEvent('start', settingsOf(settings));
         this.rate.reset();
-        this.forgetTimes();
         this.moods.clear();
         this.registerHotkeys(hotkeys);
         this.publish();
@@ -481,7 +480,7 @@ class Vtuber {
                 bridge,
                 // (An overlay the last read didn't have, or no read: undefined, and the list is read again, at most every 30 s.)
                 follows: (id) => (this.following.has(id) ? true : this.known && this.known.has(id) ? false : undefined),
-                onChange: () => { this.forgetTimes(); this.publish(); }, // (another OBS's, perhaps)
+                onChange: () => { this.forgetTimes(); this.publish(); }, // (a Stop too, or another OBS's: how long frames take is read afresh)
                 onUnknown: () => { if (this.now() - this.lastRead > REREAD_MS) this.refresh(); },
                 onLog: this.onLog,
                 setTimer: this.setTimer,

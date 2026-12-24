@@ -676,8 +676,9 @@ test('how long the frames take, for the page: the middle age as sent and OBS\'s 
     for (const n of [4, 5]) { v.frame(FACE, readAt(n, v.now(), 40)); await flush(); tick(40); }
     assert.equal(v.timing().agedMs, 40, 'answering again: read afresh, not mixed with the times from before');
     v.stop();
-    await v.start();
-    assert.equal(v.timing().agedMs, null, 'a new run starts its own');
+    const started = v.start();
+    assert.equal(v.timing().agedMs, null, 'a new run starts its own, before it has looked at OBS again');
+    await started;
 });
 
 test('a frame no OBS had room for says no age in the record: it never went', async () => {
