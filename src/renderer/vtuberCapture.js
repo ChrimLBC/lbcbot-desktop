@@ -224,12 +224,20 @@ function setPace(cam, p) {
     const tell = (exposure) => { if (!stopping && !cam.dead) send({ type: 'pace', k: cam.k, rate: p.rate, slow: p.slow, exposure }); };
     if (!p.act) { tell(null); return; }
     const ask = (c) => cam.track.applyConstraints({ advanced: [c] });
-    if (p.act === 'back') { ask({ exposureMode: cam.wasMode || 'continuous' }).then(() => tell('back'), () => tell('back failed')); return; }
+    if (p.act === 'back') { exposureBack(cam).then(() => tell('back'), () => tell('back failed')); return; }
     const caps = cam.track.getCapabilities ? cam.track.getCapabilities() : {}, time = P.exposureFor(cam.fps, caps);
     if (time === null) { cam.pace.set(false); tell('not offered'); return; }
-    const mode = cam.track.getSettings().exposureMode;
-    if (!cam.wasMode && mode && caps.exposureMode.includes(mode)) cam.wasMode = mode;
+    // (What it had, for `exposureBack`: its time too where it was already set by hand, or the mode alone would leave it short.)
+    const was = cam.track.getSettings();
+    if (!cam.was) cam.was = was.exposureMode === 'manual' && was.exposureTime > 0 ? { exposureMode: 'manual', exposureTime: was.exposureTime } : { exposureMode: 'continuous' };
     ask({ exposureMode: 'manual', exposureTime: time }).then(() => tell('set'), () => { cam.pace.set(false); tell('refused'); });
+}
+
+/** The exposure the camera had before this session set it (nothing, if it never did). */
+function exposureBack(cam) {
+    const was = cam.was;
+    cam.was = null;
+    return was && cam.track ? cam.track.applyConstraints({ advanced: [was] }) : Promise.resolve();
 }
 
 /**
@@ -327,6 +335,8 @@ async function stopAll() {
             while (cam.n < cam.standin.made() && performance.now() - t0 < 500) await new Promise((r) => setTimeout(r, 4));
         }
         if (cam.reader) await cam.reader.cancel().catch(() => {});
+        // (Its own exposure back, so the next program to open it doesn't find a dark picture; a stuck driver never holds up the stop.)
+        if (cam.was && !cam.dead) await Promise.race([exposureBack(cam).catch(() => {}), new Promise((r) => setTimeout(r, 300))]);
         if (cam.track) cam.track.stop();
         if (cam.standin) cam.standin.stop();
         if (!cam.dead && cam.encoder && cam.encoder.state === 'configured') await cam.encoder.flush().catch(() => {});

@@ -41,7 +41,29 @@ test('a slow camera is set once, and is no longer slow', () => {
     assert.strictEqual(r.said.at(-1).slow, false);
 });
 
-test('no faster for it: the automatic exposure back, and never set again', () => {
+test('a hiccup, short stalls, or frames lost on the way never change a healthy camera', () => {
+    for (const gap of [200e3, 400e3, 500e3, 2e6]) {
+        const pace = makePace({ fps: 30 });
+        for (let i = 0, ts = 0; i < 900; i += 1) { ts += i === 200 || i === 420 ? gap : 1e6 / 30; const p = pace.frame(Math.round(ts)); assert.ok(!p || !p.act, `${gap}`); }
+    }
+    const pace = makePace({ fps: 30 });
+    for (let i = 0; i < 900; i += 1) { if (i % 4 === 3) continue; const p = pace.frame(Math.round((i * 1e6) / 30)); assert.ok(!p || !p.act); }
+});
+
+test('timestamps in steps of 16 ms, as his C920 gives them, read as slow', () => {
+    const pace = makePace({ fps: 30 }), acts = [];
+    for (let i = 0; i < 100; i += 1) { const p = pace.frame(Math.floor((i * 56) / 16) * 16000); if (p && p.act) acts.push(p.act); }
+    assert.strictEqual(acts[0], 'set');
+});
+
+test('faster but not yet at its rate: the short exposure stays', () => {
+    const r = drive(60, (cam) => (cam.set ? 24 : 17));
+    assert.deepStrictEqual(r.acts, ['set']);
+    assert.strictEqual(r.cam.set, true);
+    assert.strictEqual(r.said.at(-1).slow, true);
+});
+
+test('no faster for it: the exposure it had back, and never set again', () => {
     const r = drive(60, () => 18);
     assert.deepStrictEqual(r.acts, ['set', 'back']);
     assert.strictEqual(r.cam.set, false);
