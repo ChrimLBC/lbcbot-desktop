@@ -16,9 +16,11 @@ const FRONT = cam({ R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] }), SIDE = cam(
 const BODY = { 11: [0.18, 0, AT], 12: [-0.18, 0, AT], 13: [0.24, 0.24, AT - 0.14], 14: [-0.24, 0.25, AT - 0.08], 15: [0.02, 0.16, AT - 0.28], 16: [0, 0.2, AT - 0.13] };
 const rest = (j) => (j < 11 ? [0.01 * (j - 5), -0.22, AT - 0.08] : j > 22 ? [j % 2 ? 0.12 : -0.12, 0.5 + 0.01 * j, AT] : [j % 2 ? 0.05 : -0.05, 0.15, AT - 0.2]);
 const person = () => Array.from({ length: 33 }, (_, j) => BODY[j] || rest(j));
+// (A living picture never reads the same twice: 0.1 mm of jitter.)
+let js = 7; const jit = () => { js = (js * 16807) % 2147483647; return (js / 2147483647 - 0.5) * 2e-4; };
 const through = (c, pts) => pts.map(([x, y, z]) => {
     const X = c.R[0] * x + c.R[1] * y + c.R[2] * z + c.t[0], Y = c.R[3] * x + c.R[4] * y + c.R[5] * z + c.t[1], Z = c.R[6] * x + c.R[7] * y + c.R[8] * z + c.t[2];
-    return { x: ((X / Z) * c.f + c.cx + 0.5) / c.w, y: ((Y / Z) * c.f + c.cy + 0.5) / c.h, z: 0, visibility: 0.95, presence: 0.95 };
+    return { x: jit() + ((X / Z) * c.f + c.cx + 0.5) / c.w, y: ((Y / Z) * c.f + c.cy + 0.5) / c.h, z: 0, visibility: 0.95, presence: 0.95 };
 });
 /** The front's reading: the picture's points as they are, its 3D ones with the arms' depths guessed far too flat. */
 const frontOf = (pts) => ({ landmarks: through(FRONT, pts), worldLandmarks: pts.map(([x, y, z]) => ({ x, y, z: 0.3 * (z - AT), visibility: 0.95 })) });
@@ -58,6 +60,8 @@ test('a side view that is missing, old, blind, nonsense or the front\'s own pict
     untouched(play(two(), 60, (i, t) => ({ l: through(SIDE, person()).map((p) => ({ ...p, x: NaN })), t })), 'not numbers');
     let seed = 7; const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
     untouched(play(two(), 300, (i, t) => ({ l: through(SIDE, person()).map((p) => ({ ...p, x: rnd(), y: rnd() })), t })), 'random points');
+    const frozen = play(two(), 90, (() => { let kept; return (i, t) => { if (i <= 60) kept = through(SIDE, person()); return { l: kept, t }; }; })());
+    assert.notStrictEqual(frozen[60].o, frozen[60].pose); untouched(frozen.slice(75), 'frozen');
     const same = two(); untouched(play(same, 60, (i, t) => ({ l: through(FRONT, person()), t })), 'the front\'s own picture');
     assert.ok(same.read.same);
 });
@@ -79,4 +83,26 @@ test('a wrist the front loses is held while the side view still sees it, 0.3 s a
     assert.ok(!shown.slice(70).some(Boolean), 'and let go after 0.3 s');
     const alone = play(makeTwoView({ front: FRONT, side: SIDE }), 90, (i, t) => (i < 60 ? sees(i, t) : null), lost);
     assert.ok(!alone[66].right, 'not without the side view');
+});
+
+test('the person leaning in takes the arms along with the body, not away from it', () => {
+    const at = (i) => { const u = Math.max(0, Math.min(1, (i - 60) / 24)), dz = -0.3 * u * u * (3 - 2 * u); return person().map(([x, y, z]) => [x, y, z + dz]); }; // (30 cm in 0.8 s)
+    let worst = 0; const rel = (o, j) => o.worldLandmarks[j].z - o.worldLandmarks[j % 2 ? 11 : 12].z;
+    play(makeTwoView({ front: FRONT, side: SIDE }), 120, (i, t) => ({ l: through(SIDE, at(i - 0.15)), t: t - 5 }), (i) => frontOf(at(i))).forEach((r, i) => { if (i > 40) for (const k of [0, 1, 2, 3]) worst = Math.max(worst, Math.abs(r.z[k] - r.pose.worldLandmarks[k % 2 ? 12 : 11].z - (BODY[13 + k][2] - AT))); });
+    assert.ok(rel(frontOf(at(0)), 15) > -0.1 && worst < 0.05, `the worst was ${(100 * worst).toFixed(1)} cm off its place on the body`);
+});
+
+test('a clock that repeats, slips back a little or has no time holds the arms where they are; one set back starts again and comes good', () => {
+    for (const back of [0, 1, NaN, 60000]) {
+        const two = makeTwoView({ front: FRONT, side: SIDE }); let last = 0, used = 0;
+        for (let i = 0; i < 160; i += 1) {
+            const t = 100000 + (i === 60 && back !== 60000 ? 59 * DT - back : i * DT - (i >= 60 && back === 60000 ? back : 0));
+            two.side(through(SIDE, person()), t - 5);
+            const o = two.front(frontOf(person()), t), z = o.worldLandmarks[15].z;
+            assert.ok(Number.isFinite(z) && z > -0.5, `${back}: depth ${z} at ${i}`);
+            if (back !== 60000 && i > 40 && i < 80) { if (last) assert.ok(Math.abs(z - last) < 0.01, `${back}: jumped ${(100 * (z - last)).toFixed(1)} cm at ${i}`); last = z; }
+            if (i === 60) used = two.read.used;
+            if (i === 159) assert.ok(cmOff(o) < 1 && two.read.used > used + 80, `${back}: ${cmOff(o).toFixed(2)} cm off at the end, ${two.read.used - used} side readings used since`);
+        }
+    }
 });

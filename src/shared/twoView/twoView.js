@@ -38,7 +38,7 @@ export const SETTINGS = Object.freeze({
     back: 600, // (how fast what's known fades to the front's guess with nothing new, ms)
     margin: 1.5, stick: 0.5, // (how clear left or right must be, and how much the last way round counts)
     old: 120, ease: 200, hold: 300, // (a side reading too old to use, a weight's way in or out, how long a lost wrist's held, ms)
-    near: 4, body: 250, // (the steps of the grid either side of its likeliest place that count towards the depth; how fast the shoulders' depth is followed, ms)
+    near: 4, body: 250, turn: 400, // (the steps of the grid either side of its likeliest place that count towards the depth; how fast the shoulders' depth and pace are followed, and the one's against the other, ms)
     keep: 400, mass: 0.5, // (how long an arm's depth is kept with no crossing of its own that fits, ms; how much of what's known must be in one place)
     alike: 0.03, // (joints this near the front's own places on average, as a share of the picture, are the front's own picture)
     fits: 0.22, // (the share of the side's joints that must fit, over about a second; half as much again to come on)
@@ -79,23 +79,26 @@ export const makeTwoView = ({ front, side }, set) => {
     // reading as it is (0-5) and turned about (6-11): the depth along the front's line, by how much the lines miss, how far that is from what's usual for this joint, whether there's one.
     const fx = new Float64Array(6), fy = new Float64Array(6), fd = new Float64Array(6), fs = new Uint8Array(6);
     const cz = new Float64Array(12), cm = new Float64Array(12), cs = new Float64Array(12), usual = new Float64Array(6), ck = new Uint8Array(12);
-    // The body: the shoulders' depths (slowly followed), their width and the arms' bones' lengths as learned, the front's 3D units to a metre.
-    const shZ = new Float64Array(2), bone = new Float64Array(3);
-    let shOn = false, shAt = -Infinity, units = 0, wayWas = 0, fits = 0, shMiss = 0, same = 10, wasAt = -Infinity;
+    // The body: the shoulders' depths at this picture (shZ), at the side reading being used (shT), and as last read (shS, at shAt) with how fast the two go together (shV, m/s) and one against the other (shW); their width and the arms' bones' lengths as learned, the front's 3D units to a metre.
+    const shZ = new Float64Array(2), shS = new Float64Array(2), shT = new Float64Array(2), bone = new Float64Array(3);
+    let shV = 0, shW = 0, shOn = false, shAt = -Infinity, units = 0, wayWas = 0, fits = 0, shMiss = 0, same = 10, wasAt = -Infinity;
     // What's known of each arm: how likely each place on its grid is, its depth now (elbow past shoulder, wrist past elbow), when a
     // crossing last put it right; and each joint's weight.
     const P = [new Float64Array(NE * NF), new Float64Array(NE * NF)], T = new Float64Array(NE * NF), kern = new Float64Array(2 * KR + 1), le = new Float64Array(NE), lh = new Float64Array(NH), me = new Float64Array(NE), mh = new Float64Array(NH), gE = new Float64Array(NE), gF = new Float64Array(NF);
     const known = [false, false], est = new Float64Array(4), at = new Float64Array(4).fill(-Infinity), mass = new Float64Array(4), w = new Float64Array(4), share = new Float64Array(4), pace = new Float64Array(4), times = new Float64Array(6), own = new Float64Array(4), moved = new Float64Array(4), then = new Float64Array(4), bad = new Float64Array(4), odds = new Float64Array(4);
     const lastSeen = new Float64Array(2).fill(-Infinity), meet = new Float64Array(2).fill(-Infinity), held = new Uint8Array(2), vis = new Float64Array(2), pres = new Float64Array(2);
+    const lastX = new Float64Array(6).fill(NaN), lastY = new Float64Array(6).fill(NaN);
     let gridAt = -Infinity, good = false;
     // What's handed back: the front's own points but for the four joints'.
     const mine = J.slice(2).map(() => ({ x: 0, y: 0, z: 0 })), mineL = J.slice(4).map(() => ({ x: 0, y: 0, z: 0, visibility: 0, presence: 0 })), out = { landmarks: new Array(33), worldLandmarks: new Array(33) };
     const read = { weight: w, fits: 0, same: false, moved: false, turned: false, used: 0, left: 0 };
 
     const seen = (p) => !!p && (p.visibility === undefined || p.visibility >= S.sure) && (p.presence === undefined || p.presence >= S.sure);
-    /** The shoulders' line's depth at `x` (both in the same units), from the left (x0, z0) and the right (x1, z1): level where they're one behind the other. */
-    const lineAt = (x, x0, z0, x1, z1) => { const dx = x0 - x1, m = (z0 + z1) / 2; return Math.abs(dx) < 0.3 * Math.abs(z0 - z1) + 1e-6 ? m : m + ((x - (x0 + x1) / 2) * (z0 - z1)) / dx; };
+    /** The shoulders' line's depth at `x` (both in the same units), from the left (x0, z0) and the right (x1, z1); going over to level as they come one behind the other (from 55° of turn to 73°). */
+    const lineAt = (x, x0, z0, x1, z1) => { const dx = x0 - x1, dz = z0 - z1, full = smooth(clamp((Math.abs(dx) / (Math.abs(dz) + 1e-6) - 0.3) / 0.4, 0, 1)); return (z0 + z1) / 2 + (full > 0 ? (full * (x - (x0 + x1) / 2) * dz) / dx : 0); };
 
+    /** The shoulders' depths at `t`, going on as they were for 0.15 s at most. */
+    const shouldersAt = (t, to) => { const s = clamp(t - shAt, -150, 150) / 1000; for (let a = 0; a < 2; a += 1) to[a] = shS[a] + (a ? shV - shW : shV + shW) * s; };
     /** The front's points at `t`, between its two readings either side. False when it has none there. */
     const frontAt = (t) => {
         let a = -1, b = -1;
@@ -160,7 +163,7 @@ export const makeTwoView = ({ front, side }, set) => {
     /** How likely arm `a`'s crossings the way round `o`, `late` seconds before the grid's time, are on what's known: put into le and lh. Returns the chance. */
     const chance = (a, o, late) => {
         const E = o + 2 + a, W = o + 4 + a, off = (S.depth * S.depth + (S.speed * late) ** 2), p = P[a];
-        const de = along(a) * (own[a] - then[a]), ce = cz[E] - shZ[a] + de, ch = cz[W] - shZ[a] + de + along(2 + a) * (own[2 + a] - then[2 + a]), ke = fs[2 + a] && ck[E] === 1, kh = fs[4 + a] && ck[W] === 1, m2e = cm[E] ** 2 / (S.miss ** 2 + 0.0006 / (1 + times[2 + a])), m2h = cm[W] ** 2 / (S.miss ** 2 + 0.0006 / (1 + times[4 + a]));
+        const de = along(a) * (own[a] - then[a]), ce = cz[E] - shT[a] + de, ch = cz[W] - shT[a] + de + along(2 + a) * (own[2 + a] - then[2 + a]), ke = fs[2 + a] && ck[E] === 1, kh = fs[4 + a] && ck[W] === 1, m2e = cm[E] ** 2 / (S.miss ** 2 + 0.0006 / (1 + times[2 + a])), m2h = cm[W] ** 2 / (S.miss ** 2 + 0.0006 / (1 + times[4 + a]));
         for (let i = 0; i < NE; i += 1) le[i] = odds[a] + (ke ? like(((i - CE) * B - ce) ** 2 / off + m2e) : 0);
         for (let k = 0; k < NH; k += 1) lh[k] = odds[2 + a] + (kh ? like(((k - CH) * B - ch) ** 2 / off + m2h) : 0);
         let c = 0;
@@ -210,9 +213,10 @@ export const makeTwoView = ({ front, side }, set) => {
         if (!shOn) {
             const a = ck[0] === 1 && ck[1] === 1 ? shoulders(0) : 0, b = ck[6] === 1 && ck[7] === 1 ? shoulders(6) : 0, o = b > a ? 6 : 0;
             if (Math.max(a, b) < 0.03 + 3 * Math.min(a, b)) return;
-            shZ[0] = cz[o]; shZ[1] = cz[o + 1]; shOn = true; shAt = t; wayWas = o / 6;
+            shS[0] = cz[o]; shS[1] = cz[o + 1]; shV = 0; shW = 0; shOn = true; shAt = t; wayWas = o / 6; shouldersAt(now, shZ);
             return;
         }
+        shouldersAt(t, shT);
         // (A crossing that was wrong is likely wrong still: a misread lasts.)
         const same2 = Math.exp((-gone * 1000) / S.lasts);
         for (let i = 0; i < 4; i += 1) { const u = i < 2 ? S.badE : S.badW; bad[i] = clamp(u + (bad[i] - u) * same2, 0.02, 0.95); odds[i] = (S.wrong * bad[i]) / (1 - bad[i]); }
@@ -222,12 +226,22 @@ export const makeTwoView = ({ front, side }, set) => {
             const f = away[0] > away[1] ? 0 : 1; if (Math.hypot(px[q * 6 + 4] - px[q * 6 + 5], py[q * 6 + 4] - py[q * 6 + 5]) * away[f] < S.onNear) odds[2 + f] = Math.max(odds[2 + f], S.wrong * 4);
         }
         // (The front's own depths as they were at the side's moment: how they've changed since says how the arm has moved since.)
-        for (let a = 0; a < 2; a += 1) { const lz = (j) => lineAt(fx[j] * shZ[a], fx[0] * shZ[0], shZ[0], fx[1] * shZ[1], shZ[1]) + fd[j]; then[a] = lz(2 + a) - shZ[a]; then[2 + a] = lz(4 + a) - shZ[a] - then[a]; }
+        for (let a = 0; a < 2; a += 1) { const lz = (j) => lineAt(fx[j] * shT[a], fx[0] * shT[0], shT[0], fx[1] * shT[1], shT[1]) + fd[j]; then[a] = lz(2 + a) - shT[a]; then[2 + a] = lz(4 + a) - shT[a] - then[a]; }
         let c0 = Math.log(shoulders(0)), c1 = Math.log(shoulders(6));
         for (let a = 0; a < 2; a += 1) if (known[a]) { c0 += Math.log(chance(a, 0, late)); c1 += Math.log(chance(a, 6, late)); }
         if (wayWas) c1 += S.stick; else c0 += S.stick;
         const way = c1 > c0 ? 1 : 0, o = 6 * way, clear = Math.abs(c0 - c1) >= S.margin;
         let both = 0, fit = 0;
+        // (The shoulders first, with how fast they go, so an arm is placed against where its shoulder is and not where it was: a person leans in and rolls back.)
+        if (clear && ck[o] === 1 && ck[o + 1] === 1) {
+            const s = (t - shAt) / 1000;
+            if (s > 0 && s < 1) {
+                const k = Math.exp((-s * 1000) / S.body), l = clamp(cz[o] - shT[0], -0.08, 0.08), r = clamp(cz[o + 1] - shT[1], -0.08, 0.08), m = (l + r) / 2, k2 = Math.exp((-s * 1000) / S.turn), n = (l - r) / 2, d = (1 - k2 * k2) * n;
+                shS[0] = shT[0] + (1 - k * k) * m + d; shS[1] = shT[1] + (1 - k * k) * m - d; shV = clamp(shV + ((1 - k) * (1 - k) * m) / s, -1.5, 1.5); shW = clamp(shW + ((1 - k2) * (1 - k2) * n) / s, -1, 1);
+            } else { shS[0] = cz[o]; shS[1] = cz[o + 1]; shV = 0; shW = 0; }
+            shT[0] = shS[0]; shT[1] = shS[1];
+            shAt = t; shouldersAt(now, shZ);
+        }
         if (clear) for (let a = 0; a < 2; a += 1) if (known[a]) take(a, o, late);
         for (let j = 2; j < 6; j += 1) if (fs[j] && ps[q * 6 + (way ? j ^ 1 : j)]) { both += 1; if (clear) fit += share[j - 2]; }
         if (both) fits += (fit / both - fits) * (1 - Math.exp(-gone / 0.8));
@@ -237,48 +251,66 @@ export const makeTwoView = ({ front, side }, set) => {
         wayWas = way; read.used += 1;
         for (let a = 0; a < 2; a += 1) if (ck[o + 4 + a] === 1 && cm[o + 4 + a] <= S.missMost / 2) meet[a] = t;
         if (ck[o] === 1 && ck[o + 1] === 1) {
-            const k = t - shAt < 1000 ? 1 - Math.exp(-(t - shAt) / S.body) : 1;
-            for (let a = 0; a < 2; a += 1) shZ[a] += (k < 1 ? clamp(cz[o + a] - shZ[a], -0.08, 0.08) : cz[o + a] - shZ[a]) * k;
             bone[0] = clamp(bone[0] + clamp(far(0, cz[o], 1, cz[o + 1]) - bone[0], -0.03, 0.03) * 0.03, 0.26, 0.5);
-            shAt = t;
         }
         // (The two views never put a joint in quite the same place on the body: what's usual is learned, and only what's more counts against it.)
         for (let j = 0; j < 6; j += 1) if (ck[o + j] === 1 && (j < 2 || share[j - 2] > 0.5)) { times[j] = Math.min(times[j] + 1, 99); usual[j] = clamp(usual[j] + clamp(cs[o + j] - usual[j], -0.03, 0.03) * Math.max(1 / (times[j] + 1), 1 - Math.exp(-gone / S.learn)), -S.usual, S.usual); }
         for (let a = 0; a < 2; a += 1) {
             const E = o + 2 + a, W = o + 4 + a;
             for (const i of [a, 2 + a]) if (share[i] > 0.5) at[i] = t;
-            if (share[a] > 0.7) bone[1] = clamp(bone[1] + clamp(far(a, shZ[a], 2 + a, cz[E]) - bone[1], -0.03, 0.03) * 0.02, 0.62 * bone[0], 0.98 * bone[0]);
+            if (share[a] > 0.7) bone[1] = clamp(bone[1] + clamp(far(a, shT[a], 2 + a, cz[E]) - bone[1], -0.03, 0.03) * 0.02, 0.62 * bone[0], 0.98 * bone[0]);
             if (share[a] > 0.7 && share[2 + a] > 0.7) bone[2] = clamp(bone[2] + clamp(far(2 + a, cz[E], 4 + a, cz[W]) - bone[2], -0.03, 0.03) * 0.02, 0.55 * bone[0], 0.9 * bone[0]);
         }
     };
     bone[0] = 0.36; bone[1] = 0.285; bone[2] = 0.255;
 
-    /** A reading that isn't one: nothing's known any more, and it's handed back as it is. */
-    const stop = (pose) => { head = -1; ht.fill(-Infinity); known[0] = false; known[1] = false; w.fill(0); gridAt = -Infinity; return pose; };
+    /** All of it forgotten but the person's own sizes: a new start. */
+    const restart = () => {
+        head = -1; shOn = false; shAt = -Infinity; wasAt = -Infinity; gridAt = -Infinity; fits = 0; shMiss = 0; same = 10; units = 0; good = false;
+        ht.fill(-Infinity); pt.fill(NaN); at.fill(-Infinity); lastSeen.fill(-Infinity); meet.fill(-Infinity); known.fill(false); w.fill(0); bad.fill(0); pace.fill(0); shV = 0; shW = 0; held.fill(0);
+    };
+    /** The front's reading (`h`: its place in the ring) with the arms' depths put in by their weights. The same object when there's none to put in. */
+    const put = (pose, L, D, h) => {
+        if (!(w[0] > 0 || w[1] > 0 || w[2] > 0 || w[3] > 0)) return pose;
+        const k = units || 1;
+        for (let j = 0; j < 33; j += 1) { out.landmarks[j] = L[j]; out.worldLandmarks[j] = D[j]; }
+        for (let i = 0; i < 4; i += 1) {
+            if (!(w[i] > 0)) continue;
+            const a = i & 1, z = shZ[a] + est[a] + (i > 1 ? est[2 + a] : 0), past = z - lineAt(hx[h + 2 + i] * z, hx[h] * shZ[0], shZ[0], hx[h + 1] * shZ[1], shZ[1]);
+            const p = D[J[2 + i]], m = mine[i], s = D[J[a]].z, most = k * (bone[1] + (i > 1 ? bone[2] : 0));
+            m.x = p.x; m.y = p.y; m.z = p.z + smooth(w[i]) * (clamp(lineAt(p.x, D[11].x, D[11].z, D[12].x, D[12].z) + k * past, s - most, s + most) - p.z); // (never past an arm's length)
+            if (!Number.isFinite(m.z)) { restart(); return pose; }
+            out.worldLandmarks[J[2 + i]] = m;
+            if (i > 1 && held[a]) { const q = L[15 + a], l = mineL[a]; l.x = q.x; l.y = q.y; l.z = q.z; l.visibility = vis[a]; l.presence = pres[a]; out.landmarks[15 + a] = l; }
+        }
+        return out;
+    };
     return {
         read,
         side(landmarks, t) {
             if (!landmarks || !Number.isFinite(t)) return;
+            // (The very same points again: a camera or a reader that has stopped. A living picture never reads the same twice.)
+            let again = true;
+            for (let j = 0; j < 6; j += 1) { const p = landmarks[J[j]], x = p ? p.x : NaN, y = p ? p.y : NaN; if (x !== lastX[j] || y !== lastY[j]) again = false; lastX[j] = x; lastY[j] = y; }
+            if (again) return;
             const q = tail; tail = (tail + 1) % Q; pt[q] = t;
             for (let j = 0; j < 6; j += 1) { const p = landmarks[J[j]]; ps[q * 6 + j] = seen(p) && Number.isFinite(p.x) && Number.isFinite(p.y) ? 1 : 0; if (ps[q * 6 + j]) unbend(lens[1], p, px, py, q * 6 + j); }
         },
         front(pose, t) {
             const L = pose && pose.landmarks, D = pose && pose.worldLandmarks;
-            if (!L || !D || !L[16] || !D[16] || !Number.isFinite(t)) return pose;
+            if (!L || !D || !L[16] || !D[16]) return pose;
+            for (let j = 0; j < 6; j += 1) { const p = L[J[j]], q = D[J[j]]; if (!Number.isFinite(p.x + p.y) || !Number.isFinite(q.x + q.y + q.z)) return pose; } // (not a reading: as it is, and nothing learned from it)
             const was = head < 0 ? -Infinity : ht[head], dt = clamp(t - was, 0, 100);
-            if (t <= was) return stop(pose); // (the clock went back: a new start)
+            // (No time, the same time or a little back: what's known stays, nothing moves on. Half a second back or more: the clock was set anew, and so is this.)
+            if (!(t > was)) { if (!(was - t >= 500)) return head < 0 ? pose : put(pose, L, D, head * 6); restart(); }
             const h0 = Math.max(0, head) * 6; head = (head + 1) % N; ht[head] = t;
             const h = head * 6;
-            for (let j = 0; j < 6; j += 1) {
-                const p = L[J[j]], q = D[J[j]], fine = Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(q.x + q.y + q.z);
-                hs[h + j] = fine && seen(p) ? 1 : 0;
-                if (fine) unbend(lens[0], p, hx, hy, h + j); else return stop(pose);
-            }
+            for (let j = 0; j < 6; j += 1) { hs[h + j] = seen(L[J[j]]) ? 1 : 0; unbend(lens[0], L[J[j]], hx, hy, h + j); }
             // A wrist the front has just lost (behind the other arm) is held on to while the side view's line still meets where the front thinks it is.
             for (let a = 0; a < 2; a += 1) {
                 const n = h + 4 + a, p = L[15 + a];
                 held[a] = 0;
-                if (hs[n]) { lastSeen[a] = t; vis[a] = p.visibility; pres[a] = p.presence; } else if (w[2 + a] > 0 && t - lastSeen[a] <= S.hold && t - meet[a] <= S.old && Number.isFinite(p.x) && Number.isFinite(p.y)) { held[a] = 1; hs[n] = 1; }
+                if (hs[n]) { lastSeen[a] = t; vis[a] = p.visibility; pres[a] = p.presence; } else if (w[2 + a] > 0 && t - lastSeen[a] <= S.hold && t - meet[a] <= S.old) { held[a] = 1; hs[n] = 1; }
             }
             // The front's 3D units to a metre (its shoulders' width in its own points against the real one, slowly), and its own depth past its shoulders' line.
             const span = Math.hypot(D[11].x - D[12].x, D[11].y - D[12].y);
@@ -286,7 +318,7 @@ export const makeTwoView = ({ front, side }, set) => {
             const k = units || 1;
             for (let j = 2; j < 6; j += 1) { const p = D[J[j]]; hd[h + j] = (p.z - lineAt(p.x, D[11].x, D[11].z, D[12].x, D[12].z)) / k; }
             // What's known, brought to this picture; then each side reading from before it, the oldest first.
-            const dg = (t - gridAt) / 1000; gridAt = t;
+            const dg = (t - gridAt) / 1000; gridAt = t; if (shOn) shouldersAt(t, shZ);
             if (shOn) for (let a = 0; a < 2; a += 1) { const lz = (j) => lineAt(hx[h + j] * shZ[a], hx[h] * shZ[0], shZ[0], hx[h + 1] * shZ[1], shZ[1]) + hd[h + j]; const e = lz(2 + a) - shZ[a]; step(a, dg, e, lz(4 + a) - shZ[a] - e, h, h0); bones(a, h); }
             share.fill(0);
             for (let n = 0; n < Q; n += 1) { const q = (tail + n) % Q; if (!(pt[q] <= t)) continue; if (t - pt[q] <= S.old) use(q, t); pt[q] = NaN; }
@@ -294,23 +326,11 @@ export const makeTwoView = ({ front, side }, set) => {
             read.fits = fits; read.same = same >= 8; read.moved = shMiss > S.missMost;
             good = fits >= S.fits * (good ? 1 : 1.5);
             const ok = shOn && units > 0 && good && !read.same && !read.moved && t - shAt < 1000;
-            let any = false;
             for (let i = 0; i < 4; i += 1) {
                 const fresh = known[i & 1] && t - wasAt <= S.old && t - Math.max(at[i & 1], at[2 + (i & 1)]) <= S.keep && mass[i] > S.mass, seenNow = hs[h + 2 + i] === 1;
                 w[i] = clamp(w[i] + (ok && fresh && seenNow ? dt : -dt) / S.ease, 0, 1);
-                if (w[i] > 0) any = true;
             }
-            if (!any) return pose;
-            for (let j = 0; j < 33; j += 1) { out.landmarks[j] = L[j]; out.worldLandmarks[j] = D[j]; }
-            for (let i = 0; i < 4; i += 1) {
-                if (!(w[i] > 0)) continue;
-                const a = i & 1, z = shZ[a] + est[a] + (i > 1 ? est[2 + a] : 0), past = z - lineAt(hx[h + 2 + i] * z, hx[h] * shZ[0], shZ[0], hx[h + 1] * shZ[1], shZ[1]);
-                const p = D[J[2 + i]], m = mine[i];
-                m.x = p.x; m.y = p.y; m.z = p.z + smooth(w[i]) * (lineAt(p.x, D[11].x, D[11].z, D[12].x, D[12].z) + k * past - p.z);
-                out.worldLandmarks[J[2 + i]] = m;
-                if (i > 1 && held[a]) { const q = L[15 + a], l = mineL[a]; l.x = q.x; l.y = q.y; l.z = q.z; l.visibility = vis[a]; l.presence = pres[a]; out.landmarks[15 + a] = l; }
-            }
-            return out;
+            return put(pose, L, D, h);
         },
     };
 };
