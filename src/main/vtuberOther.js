@@ -21,6 +21,8 @@ const DEFAULTS = Object.freeze({ on: false, port: PORT, net: 'pc', face: 'other'
 const LEAD_MS = 50;
 /** How often the page's light is looked at while the door is open, and how lately a part came to be arriving (ms). */
 const LOOK_MS = 250, ARRIVING_MS = 1000;
+/** The sender's own time goes with a frame while it was said this lately (ms). */
+const TIME_MS = 100;
 
 /** This tracker's saved settings, read back (or written) checked: what isn't right is the default. */
 function cleanOther(raw) {
@@ -125,8 +127,16 @@ class OtherTracker {
         if (now - this.webcamAt > LEAD_MS) this.onFrame();
     }
 
-    /** The frame now with no webcam's to go with, or null: nothing is coming. */
-    alone() { return mix(this.webcam, this.other, this.settings, this.now(), this.faded); }
+    /** The frame now with no webcam's to go with, or null: nothing is coming. Its time (`ct`, VT-37) is the other tracker's own, if it says one. */
+    alone() {
+        const f = this.mixed(), now = this.now(), { time, timeAt } = this.door;
+        // (Not while webcam frames go out between: theirs is another clock, and two in turn would say nothing.)
+        if (f && time !== null && now - timeAt <= TIME_MS && now - this.webcamAt > ARRIVING_MS) f.ct = time * 1000;
+        return f;
+    }
+
+    /** The two sources' parts as they are now, in one frame with no time in it; or null. */
+    mixed() { return mix(this.webcam, this.other, this.settings, this.now(), this.faded); }
 
     /** A webcam frame with the other tracker's parts in it: what goes to OBS. One with nothing in it (null, or not a frame) is as it was. */
     withWebcam(raw) {
@@ -137,7 +147,9 @@ class OtherTracker {
         if (!f.fl) { see(this.webcam.face, pick(FACE_KEYS), now); see(this.webcam.head, pick(HEAD_KEYS), now); }
         for (const s of ['l', 'r']) if (f[`a${s}`] > 0 || f[`n${s}`] > 0) see(this.webcam[s], pick(shared.track.armKeysOf(s)), now);
         this.webcamAt = now;
-        return this.alone();
+        const out = this.mixed();
+        if (out) out.ct = f.ct;
+        return out;
     }
 
     /** "Look straight ahead now": the head's turn as it is, to be taken as none; null when no head is coming. */

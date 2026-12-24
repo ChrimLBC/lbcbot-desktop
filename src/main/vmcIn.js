@@ -112,7 +112,8 @@ class VmcIn {
         this.pending = new Map(); // the face's values since the last Apply
         this.firsts = new Map(); // each face value as it first came
         this.appliedAt = -Infinity;
-        this.time = null; // the sender's clock, seconds
+        this.time = null; // the sender's clock, seconds, and when it last said it
+        this.timeAt = -Infinity;
         /** When each part last came, and whether it has ever moved. */
         this.at = { face: -Infinity, head: -Infinity, l: -Infinity, r: -Infinity };
         this.moved = { face: false, head: false, l: false, r: false };
@@ -290,7 +291,7 @@ class VmcIn {
             this.pending.set(m.name, m.n);
             this.news = true;
         } else if (m.kind === 'time') {
-            this.time = m.n;
+            this.time = m.n; this.timeAt = now;
         } else if (m.kind === 'apply') {
             this.setN += 1;
             this.appliedAt = now;

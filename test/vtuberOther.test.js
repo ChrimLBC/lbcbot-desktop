@@ -219,7 +219,7 @@ test('a run through the real link: the stand-in over a real port, the webcam bes
     const s = await sender(), second = await sender();
     // The face and head from the other tracker, the arms from the webcam at 30 a second.
     let on = true;
-    const webcam = (async () => { while (on) { v.frame({ ...FACE, ...ARM }); await wait(1000 / 30); } })();
+    const webcam = (async () => { let ct = 5000000; while (on) { v.frame({ ...FACE, ...ARM, ct }); ct += 33; await wait(1000 / 30); } })();
     cleanup.push(() => { on = false; });
     const other = setInterval(() => second.say(bundle(bone('Head', turn('y', 50)), apply())), 50);
     await play(s, { from: 13, seconds: 3 }); // (smiling)
@@ -232,6 +232,7 @@ test('a run through the real link: the stand-in over a real port, the webcam bes
     for (const { f } of late) {
         assert.ok(f.ha > 0.95 && Math.abs(f.hy) < 3 && f.br !== FACE.br, JSON.stringify(f)); // (theirs; the second sender's head at -50 never)
         assert.deepEqual([f.al, f.ulx, f.fly, 'ar' in f], [1, 0.6, 1, false]); // (the webcam's)
+        assert.ok(f.ct >= 5000000 && 'ag' in f === false, JSON.stringify(f)); // (the webcam's time: it leads)
     }
     // It goes quiet: no face, said (the overlay eases the last one out), the webcam's never in its place, its arms going on.
     await wait(1500);
@@ -248,6 +249,10 @@ test('a run through the real link: the stand-in over a real port, the webcam bes
     const alone = frames.splice(0), sp = (alone.at(-1).at - alone[0].at) / 1000;
     assert.ok(alone.length <= 30 * sp + 3 && alone.length >= 15 * sp, `${alone.length} in ${sp.toFixed(1)} s`);
     const w = alone.at(-1).f;
+    // (The other tracker's own time: from 3 s on, in step with when they went; none while a webcam frame was a second ago or less.)
+    const timed = alone.filter((x) => 'ct' in x.f);
+    assert.ok(timed.length > 10 && timed.every((x) => x.f.ct >= 3000 && x.f.ct <= 5000), JSON.stringify(timed[0]));
+    assert.ok(Math.abs((timed.at(-1).f.ct - timed[0].f.ct) - (timed.at(-1).at - timed[0].at)) < 60, JSON.stringify([timed[0], timed.at(-1)]));
     assert.ok(w.ar === 1 && w.nr === 1 && w.fry > 0.7 && w.urx < -0.9 && w.prz > 0.9 && w.an === 1, JSON.stringify(w));
     // "Look straight ahead now": the head as it is, saved.
     await play(s, { from: 18.8, seconds: 0.4 });
