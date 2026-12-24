@@ -72,7 +72,7 @@ function cleanMessage({ address, args }) {
  */
 function portsInUse(platform = process.platform, run = require('child_process').execFile) {
     if (platform !== 'win32') return Promise.resolve(new Set());
-    const netstat = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe');
+    const netstat = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe');
     return new Promise((resolve) => {
         run(netstat, ['-an', '-p', 'UDP'], { windowsHide: true, timeout: 3000, maxBuffer: 4 * 1024 * 1024 }, (error, out) => {
             const ports = new Set();
