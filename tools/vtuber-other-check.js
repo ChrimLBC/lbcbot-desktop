@@ -29,8 +29,8 @@ const { _electron } = (() => {
     throw new Error('playwright-core not found: set PLAYWRIGHT_CORE');
 })();
 
-let failed = 0;
-const check = (name, ok, extra) => { if (!ok) failed += 1; console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra !== undefined ? ` ${JSON.stringify(extra)}` : ''}`); };
+let failed = 0, step = 'the start';
+const check = (name, ok, extra) => { step = name; if (!ok) failed += 1; console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra !== undefined ? ` ${JSON.stringify(extra)}` : ''}`); };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (fn, ms) => { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v || Date.now() > end) return v; await wait(40); } };
 
@@ -84,8 +84,8 @@ function play(args) {
     const errors = [];
     try {
         const page = await app.firstWindow({ timeout: 20000 });
-        page.on('pageerror', (e) => errors.push(String(e.message || e)));
-        page.on('console', (m) => { if (m.type() === 'error' && !/XNNPACK|odml\.pa\.googleapis\.com/.test(m.text())) errors.push(m.text()); });
+        page.on('pageerror', (e) => errors.push(`${e.message || e} (after: ${step})`));
+        page.on('console', (m) => { if (m.type() === 'error' && !/XNNPACK|odml\.pa\.googleapis\.com/.test(m.text())) errors.push(`${m.text()} (after: ${step})`); });
         const hidden = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().every((w) => !w.isVisible()));
         check('no window on screen', hidden);
         // Only this computer's own address is ever really opened; any other is noted, and answers as if it had.
@@ -150,11 +150,21 @@ function play(args) {
         await page.click('#vt-go');
         check('Start: the webcam opens (its arms are wanted)', await until(async () => await phase() === 'on' && await cameras() === 1, 30000), { cameras: await cameras() });
         let p = play(['--parts', 'face,head', '--seconds', '60', '--face', 'iphone']);
-        const arriving = await says('vto-text', /^Arriving: face and head\.$/);
+        // (Timed by the page's own hand, with the longest it stood still meanwhile: a busy machine holds it up as the webcam's reader warms up.)
+        const light = await page.evaluate(() => new Promise((done) => {
+            const t0 = performance.now();
+            let before = t0, still = 0;
+            const look = () => {
+                const now = performance.now(), right = document.getElementById('vto-text').textContent === 'Arriving: face and head.';
+                still = Math.max(still, now - before); before = now;
+                if (right || now - t0 > 30000) done({ right, ms: Math.round(now - t0), still: Math.round(still) }); else setTimeout(look, 20);
+            };
+            look();
+        }));
         const from = performance.now(), had = obs.frames.length;
         await until(async () => obs.frames.length >= had + 10, 6000);
         const some = obs.frames.slice(-10).map((x) => x.f), took = Math.round(performance.now() - from);
-        check('arriving: "Arriving: face and head.", and frames reach OBS', arriving && some.length === 10 && some.some((f) => f.hy !== 0 || f.hp !== 0), { light: await text('vto-text'), tenIn: took, last: some.at(-1) });
+        check('arriving: "Arriving: face and head.", and frames reach OBS', light.right && light.ms - light.still < 6000 && some.length === 10 && some.some((f) => f.hy !== 0 || f.hp !== 0), { light: await text('vto-text'), ms: light.ms, still: light.still, tenIn: took, last: some.at(-1) });
         await shot('3-arriving-face-and-head');
 
         // All of it: the webcam is let go, and comes back when it's asked for.
