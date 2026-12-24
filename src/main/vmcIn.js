@@ -1,0 +1,306 @@
+'use strict';
+
+const path = require('path');
+const { readOsc, PACKET_MOST } = require('./osc');
+const { BONES, BLENDS, headTurn } = require('./vmcFrame');
+
+/**
+ * The door another tracker comes in by (VT-36): a UDP port, open only between `open()` and `close()`, that reads five VMC messages
+ * (https://protocol.vmc.info/marionette-spec: Bone/Pos, Blend/Val, Blend/Apply, OK, T) and drops everything else.
+ *
+ * <p>Anyone who can reach the port can write to it, so:
+ * - it listens on this computer alone (127.0.0.1) unless the person chose their network;
+ * - the first sender is kept (its address and port) until it has been quiet for QUIET_MS; anybody else is dropped meanwhile;
+ * - a packet over PACKET_BYTES is dropped unread, and a malformed one gives nothing (osc.js);
+ * - a number that isn't finite and a turn that isn't of length 1 are dropped;
+ * - names are looked up in a fixed list (Maps), and what's kept is the list's own name, never the text that came;
+ * - at most MESSAGES_MOST messages are read in any one second, the rest dropped unread;
+ * - nothing is ever sent back: there is no send in this file.
+ *
+ * <p>MESSAGES_MOST is fewer than a whole body's sender makes (about 110 a frame, 60 times a second). Dropped as they come, the ones at the end
+ * of each of its frames would never get in, so what's dropped is dropped a whole frame of the sender's at a time (`room`).
+ */
+
+const PACKET_BYTES = 64 * 1024, QUIET_MS = 5000;
+/** At most this many messages read in any one second: BURST at once, and HZ a second on top. */
+const MESSAGES_MOST = 2000, BURST = PACKET_MOST, HZ = MESSAGES_MOST - BURST;
+/** A sender's frame let go by with nothing in it to say where it ends: this long (ms). */
+const SKIP_MS = 34;
+/** Bones with no Blend/Apply after them make a frame once this has passed; frames are this far apart at least (60 a second). */
+const GATHER_MS = 20, FRAME_MS = 1000 / 60;
+/** A sender whose last Blend/Apply is this old doesn't send them: its face counts without. */
+const APPLY_MS = 1000;
+/** A turn's length may be this far from 1 (its square): a float's rounding, no more. */
+const UNIT_OFF = 0.02;
+/** A part counts once it has moved this much from how it first came (the cosine of half 2 degrees; a share of a face's shape). Most senders send a
+ *  whole body whatever they track, the rest of it still: arms nobody tracks would hold the avatar in a T-pose. */
+const MOVED_COS = Math.cos(Math.PI / 180), MOVED_SHAPE = 0.02;
+/** The addresses. A name no longer than the longest in either list. */
+const APPLY = Buffer.from('/VMC/Ext/Blend/Apply', 'latin1'), NAME_MOST = 40;
+const TAKEN = new Map([['/VMC/Ext/Bone/Pos', 'bone'], ['/VMC/Ext/Blend/Val', 'blend'], ['/VMC/Ext/Blend/Apply', 'apply'], ['/VMC/Ext/OK', 'ok'], ['/VMC/Ext/T', 'time']]);
+const HOSTS = { pc: '127.0.0.1', network: '0.0.0.0' };
+const FREE_TRIES = 20;
+
+const finite = (n) => typeof n === 'number' && Number.isFinite(n);
+
+/** A message as one of the five, checked: { kind, name, q | n }, or null: another, or not right. */
+function cleanMessage({ address, args }) {
+    const kind = TAKEN.get(address);
+    if (!kind) return null;
+    if (kind === 'apply' || kind === 'ok') return { kind };
+    if (kind === 'time') return finite(args[0]) && args[0] >= 0 ? { kind, n: args[0] } : null;
+    if (typeof args[0] !== 'string' || args[0].length > NAME_MOST) return null;
+    const low = args[0].toLowerCase();
+    if (kind === 'blend') {
+        const name = BLENDS.get(low), n = args[1];
+        return name !== undefined && finite(n) ? { kind, name, n: n < 0 ? 0 : n > 1 ? 1 : n } : null;
+    }
+    if (!BONES.has(low)) return null;
+    for (let i = 1; i <= 7; i += 1) if (!finite(args[i])) return null;
+    const [x, y, z, w] = args.slice(4, 8), len2 = x * x + y * y + z * z + w * w;
+    if (Math.abs(len2 - 1) > UNIT_OFF) return null;
+    const k = 1 / Math.sqrt(len2);
+    return { kind, name: low, q: [x * k, y * k, z * k, w * k] };
+}
+
+/**
+ * The ports something on this PC already listens on, Windows only. Windows lets a port open on 127.0.0.1 while another app has it on every
+ * address, and hands us what was meant for that app: opening it can't tell, so its own list is read. An empty Set where there's no need, or no answer.
+ */
+function portsInUse(platform = process.platform, run = require('child_process').execFile) {
+    if (platform !== 'win32') return Promise.resolve(new Set());
+    const netstat = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe');
+    return new Promise((resolve) => {
+        run(netstat, ['-an', '-p', 'UDP'], { windowsHide: true, timeout: 3000, maxBuffer: 4 * 1024 * 1024 }, (error, out) => {
+            const ports = new Set();
+            if (!error) for (const m of String(out).matchAll(/^\s*UDP\s+\S+:(\d+)\s/gm)) ports.add(Number(m[1]));
+            resolve(ports);
+        });
+    });
+}
+
+class VmcIn {
+    /**
+     * `onFrame()`: something new has come, at most 60 times a second; `onState()`: the door opened, closed or couldn't. `createSocket`: dgram's; `inUse`:
+     * portsInUse.
+     */
+    constructor({ onFrame = () => {}, onState = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
+        createSocket = (o) => require('dgram').createSocket(o), inUse = portsInUse } = {}) {
+        Object.assign(this, { onFrame, onState, now, setTimer, clearTimer, createSocket, inUse });
+        this.socket = null;
+        /** 'closed' | 'opening' | 'open' | 'taken' (another app has the port, or the system keeps it) */
+        this.state = 'closed';
+        this.free = null; // a port that's free, when this one is taken
+        this.looked = 0; // messages looked at, ever
+        this.gen = 0; // moved on by every open and close: one still waiting lands nowhere
+        this.timer = null;
+        this.forget();
+    }
+
+    /** Nobody has come yet. */
+    forget() {
+        this.who = null;
+        this.heardAt = -Infinity;
+        this.othersAt = -Infinity; // when somebody else was last turned away
+        this.bones = new Map(); // name -> { q, at, first, set }
+        this.blends = new Map();
+        this.pending = new Map(); // the face's values since the last Apply
+        this.firsts = new Map(); // each face value as it first came
+        this.appliedAt = -Infinity;
+        this.time = null; // the sender's clock, seconds
+        /** When each part last came, and whether it has ever moved. */
+        this.at = { face: -Infinity, head: -Infinity, l: -Infinity, r: -Infinity };
+        this.moved = { face: false, head: false, l: false, r: false };
+        this.tokens = BURST;
+        this.filledAt = this.now();
+        // The sender's frame being read: its number, how many messages it's had, how many a whole one has, and whether one is being let go by.
+        this.set = 1; this.setN = 0; this.usual = 0; this.setStart = true; this.skipFrom = null;
+        this.lastFrameAt = -Infinity;
+        this.news = false; // a bone or a face value since the last frame
+        if (this.timer) this.clearTimer(this.timer);
+        this.timer = null;
+    }
+
+    /* ---- The door ---- */
+
+    /** Open `port`, to this computer (`net` 'pc') or to the network ('network'); one that's open is closed first. Answers the state. */
+    async open({ port, net }) {
+        await this.close(true);
+        const gen = this.gen;
+        this.setState('opening');
+        const used = await this.inUse();
+        if (gen !== this.gen) return this.state;
+        const why = used.has(port) ? 'EADDRINUSE' : await this.bind(port, HOSTS[net === 'network' ? 'network' : 'pc'], gen);
+        if (gen !== this.gen) return this.state;
+        if (!why) return this.setState('open');
+        const free = await this.freeAfter(port, used);
+        if (gen !== this.gen) return this.state;
+        this.free = free;
+        return this.setState('taken');
+    }
+
+    /** Bind and keep: null, or why it couldn't. */
+    bind(port, address, gen) {
+        return new Promise((resolve) => {
+            const socket = this.createSocket({ type: 'udp4' });
+            this.socket = socket;
+            // (An error once it's open, the network gone from under it: the door is shut and the page says so.)
+            socket.on('error', (e) => {
+                if (this.socket === socket) this.socket = null;
+                try { socket.close(); } catch { /* closed */ }
+                resolve((e && e.code) || 'error');
+                if (gen === this.gen && this.state === 'open') { this.forget(); this.setState('taken'); }
+            });
+            socket.on('message', (buf, from) => { if (gen === this.gen && this.socket === socket) this.packet(buf, from); });
+            socket.bind({ port, address }, () => resolve(null));
+        });
+    }
+
+    /** The next port nobody has, tried on this computer alone (never the network: that's what Windows asks about). Null: none of the next 20. */
+    async freeAfter(port, used) {
+        for (let p = port + 1; p <= Math.min(65535, port + FREE_TRIES); p += 1) {
+            if (used.has(p)) continue;
+            const ok = await new Promise((resolve) => {
+                const s = this.createSocket({ type: 'udp4' });
+                s.on('error', () => { try { s.close(); } catch { /* closed */ } resolve(false); });
+                s.bind({ port: p, address: HOSTS.pc }, () => s.close(() => resolve(true)));
+            });
+            if (ok) return p;
+        }
+        return null;
+    }
+
+    /** Shut: the socket and the timer gone, everything that came forgotten. */
+    async close(quietly = false) {
+        this.gen += 1;
+        const s = this.socket;
+        this.socket = null;
+        this.free = null;
+        this.forget();
+        if (s) await new Promise((resolve) => { try { s.close(resolve); } catch { resolve(); } });
+        if (!quietly) this.setState('closed');
+    }
+
+    setState(state) {
+        const was = this.state;
+        this.state = state;
+        if (was !== state) this.onState(state);
+        return state;
+    }
+
+    /* ---- What comes in ---- */
+
+    /** One packet, from whoever sent it. */
+    packet(buf, from) {
+        const now = this.now(), who = `${from.address} ${from.port}`;
+        if (buf.length > PACKET_BYTES) return;
+        const quiet = now - this.heardAt > QUIET_MS;
+        if (this.who !== null && this.who !== who && !quiet) { this.othersAt = now; return; }
+        if (!this.room(buf, now)) return;
+        const { messages, looked } = readOsc(buf, Math.min(PACKET_MOST, Math.floor(this.tokens)));
+        this.tokens -= Math.max(1, looked);
+        this.looked += Math.max(1, looked);
+        const ours = messages.map(cleanMessage).filter(Boolean);
+        // (Only one that says something we read is a sender: noise never holds the door.)
+        if (!ours.length) { this.setN += looked; return; }
+        if (this.who !== who || quiet) { const { tokens, filledAt, usual } = this; this.forget(); Object.assign(this, { who, tokens, filledAt, usual }); }
+        this.heardAt = now;
+        this.setN += messages.length - ours.length;
+        this.setStart = false;
+        let apply = false;
+        for (const m of ours) apply = this.take(m, now) || apply;
+        if (apply) this.gathered(true); else if (this.news && !this.timer) this.wait(GATHER_MS);
+    }
+
+    /**
+     * Whether there's room to read this packet. Messages are read out of a bucket of BURST filled at HZ a second. At the start of a sender's frame
+     * with less left in it than a whole frame takes, that frame is let go by to its Blend/Apply (found without reading it) or for SKIP_MS.
+     */
+    room(buf, now) {
+        this.tokens = Math.min(BURST, this.tokens + (Math.max(0, now - this.filledAt) * HZ) / 1000);
+        this.filledAt = now;
+        if (this.skipFrom !== null) {
+            const ends = buf.includes(APPLY);
+            if (ends || now - this.skipFrom >= SKIP_MS) { this.skipFrom = null; this.setStart = true; }
+            if (ends || this.skipFrom !== null) return false;
+        }
+        if (this.setStart && this.tokens < Math.min(BURST, this.usual)) {
+            if (!buf.includes(APPLY)) this.skipFrom = now;
+            return false;
+        }
+        return this.tokens >= 1;
+    }
+
+    /** The sender's frame is whole: the next message begins another. */
+    endSet() {
+        this.usual = Math.min(BURST, this.setN);
+        this.setN = 0;
+        this.set += 1;
+        this.setStart = true;
+    }
+
+    /** One message, checked. Answers whether it's the end of the sender's frame. */
+    take(m, now) {
+        if (m.kind === 'bone') {
+            let b = this.bones.get(m.name);
+            // (The same bone again with no Apply between: a sender of bones only, at its next frame.)
+            if (b && b.set === this.set) {
+                this.endSet();
+                this.setStart = false;
+                if (this.tokens < this.usual) this.skipFrom = now;
+            }
+            if (!b) { b = { q: m.q, at: now, first: m.q, set: 0 }; this.bones.set(m.name, b); }
+            b.q = m.q; b.at = now; b.set = this.set;
+            this.news = true;
+            const part = BONES.get(m.name);
+            if (part) {
+                this.at[part] = now;
+                const f = b.first, q = m.q;
+                if (!this.moved[part] && Math.abs(f[0] * q[0] + f[1] * q[1] + f[2] * q[2] + f[3] * q[3]) < MOVED_COS) this.moved[part] = true;
+            }
+        } else if (m.kind === 'blend') {
+            if (!this.firsts.has(m.name)) this.firsts.set(m.name, m.n);
+            else if (Math.abs(m.n - this.firsts.get(m.name)) > MOVED_SHAPE) this.moved.face = true;
+            this.pending.set(m.name, m.n);
+            this.news = true;
+        } else if (m.kind === 'time') {
+            this.time = m.n;
+        } else if (m.kind === 'apply') {
+            this.setN += 1;
+            this.appliedAt = now;
+            this.endSet();
+            return true;
+        }
+        this.setN += 1;
+        return false;
+    }
+
+    wait(ms) { this.timer = this.setTimer(() => { this.timer = null; this.gathered(false); }, ms); }
+
+    /** Something has come, whole (`applied`) or waited for: a frame, unless the last was under a sixtieth of a second ago (then once it's past). */
+    gathered(applied) {
+        const now = this.now();
+        if (this.pending.size && (applied || now - this.appliedAt > APPLY_MS)) {
+            for (const [name, n] of this.pending) this.blends.set(name, n);
+            this.pending.clear();
+            this.at.face = now;
+        }
+        const left = FRAME_MS - (now - this.lastFrameAt);
+        if (left > 0.5) { if (!this.timer) this.wait(Math.ceil(left)); return; }
+        if (this.timer) { this.clearTimer(this.timer); this.timer = null; }
+        this.lastFrameAt = now;
+        this.news = false;
+        this.onFrame();
+    }
+
+    /** Whether a part came in the last `ms`, and has ever moved. */
+    came(part, ms) { return this.moved[part] && this.now() - this.at[part] <= ms; }
+
+    /** The head's turn from the chest now, or null when none has come in the last second. */
+    head() {
+        const now = this.now();
+        return this.came('head', 1000) ? headTurn((n) => { const b = this.bones.get(n); return b && now - b.at <= 1000 ? b.q : null; }) : null;
+    }
+}
+
+module.exports = { VmcIn, cleanMessage, portsInUse, PACKET_BYTES, QUIET_MS, MESSAGES_MOST, GATHER_MS, HOSTS };
