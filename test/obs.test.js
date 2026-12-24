@@ -590,6 +590,7 @@ class LayersClient extends FakeClient {
         }
         if (name === 'GetSceneItemTransform') return { sceneItemTransform: found.transform };
         if (name === 'SetSceneItemTransform') Object.assign(found.transform, req.sceneItemTransform);
+        if (name === 'SetSceneItemEnabled') found.sceneItemEnabled = req.sceneItemEnabled;
         if (name === 'SetSceneItemIndex') { scene.splice(scene.indexOf(found), 1); scene.splice(req.sceneItemIndex, 0, found); }
         if (name === 'SetInputSettings') Object.assign(this.inputs.get(req.inputName).settings, req.inputSettings);
         if (name === 'CreateInput' || name === 'CreateSceneItem') {
@@ -726,6 +727,56 @@ test('an overlay in a scene shown inside others gets its background in those, un
     const fresh = new LayersClient({ Game: ['Cap', 'Overlays'], Chat: ['Wallpaper', 'Overlays'], Overlays: [] }, { Cap: kind('game_capture'), Wallpaper: kind('image_source') });
     await inHalves(fresh, 'Overlays');
     assert.deepEqual(['Game', 'Chat', 'Overlays'].map((n) => fresh.names(n)), [[BACK, 'Cap', 'Overlays'], ['Wallpaper', BACK, 'Overlays'], [FRONT]]);
+});
+
+test('the background is never over the game or lost: scenes in scenes, shared overlays with a camera, a scene shown in another', async () => {
+    const CAP = kind('game_capture'), CAM = kind('dshow_input'), IMG = kind('image_source');
+    // [what is in OBS, the scene pressed, what it is then]
+    const cases = [
+        [{ Game: ['Cap', 'Overlays'], Overlays: ['Cam'] }, 'Overlays', { Game: [BACK, 'Cap', 'Overlays'], Overlays: ['Cam', FRONT] }],
+        [{ Game: ['Cap', 'Group 1'], 'Group 1': ['Overlays'], Overlays: [] }, 'Overlays', { Game: [BACK, 'Cap', 'Group 1'], Overlays: [FRONT] }],
+        [{ Game: ['Cap', 'Mid'], Mid: ['Overlays'], Overlays: ['Group 1'], 'Group 1': ['Alerts'] }, 'Game', { Game: [BACK, 'Cap', 'Mid'], Mid: ['Overlays'], Overlays: ['Group 1'] }],
+        [{ Game: ['Cap', 'Alerts'], BRB: ['Wallpaper', 'Alerts'], Ending: ['BRB', 'Logo'] }, 'Game', { Game: [BACK, 'Cap', 'Alerts'], BRB: ['Wallpaper', BACK, 'Alerts'], Ending: ['BRB', 'Logo'] }],
+        [{ Main: ['Cap', 'Alerts'], Stream: ['Wallpaper', 'Main'] }, 'Stream', { Main: [BACK, 'Cap', 'Alerts'], Stream: ['Wallpaper', 'Main'] }],
+        [{ Game: ['Cap', 'Alerts', 'Popup'], Chat: ['Wallpaper', 'Alerts', 'Cam'] }, 'Game', { Game: [BACK, 'Cap', 'Alerts', 'Popup'], Chat: ['Wallpaper', BACK, 'Alerts', 'Cam'] }],
+    ];
+    for (const [scenes, press, then] of cases) {
+        const client = new LayersClient(scenes, { Cap: CAP, Popup: CAP, Cam: CAM, Wallpaper: IMG, Logo: IMG, ...(JSON.stringify(scenes).includes('Alerts') ? { Alerts: shows('a1') } : {}) });
+        const names = () => Object.fromEntries(Object.keys(then).map((n) => [n, client.names(n)]));
+        await inHalves(client, press);
+        assert.deepEqual(names(), then);
+        await inHalves(client, press);
+        assert.deepEqual(names(), then, 'pressed again');
+    }
+});
+
+test('wherever OBS stops answering, nothing is covered by a background, and pressing again ends as it would have', async () => {
+    const make = () => {
+        const client = new LayersClient({ Game: ['Cap', 'Alerts'], BRB: ['Wallpaper', 'Alerts', 'Logo'], Off: ['Alerts', 'Cam'] },
+            { Alerts: shows('a1', { width: 1280, height: 720 }), Cap: kind('game_capture'), Cam: kind('dshow_input'), Wallpaper: kind('image_source'), Logo: kind('image_source') });
+        client.scenes.BRB[1].transform.scaleX = 0.5;
+        client.scenes.Off[0].sceneItemEnabled = false;
+        return client;
+    };
+    const state = (c) => JSON.stringify([Object.values(c.scenes).map((items) => items.map((i) => [i.sourceName, i.sceneItemEnabled, i.transform])), [...c.inputs]]);
+    const whole = make();
+    await inHalves(whole);
+    const changes = whole.sent.filter(([n]) => !/^Get/.test(n)).length;
+    assert.ok(changes > 8);
+    for (let stop = 0; stop < changes; stop += 1) {
+        const client = make();
+        let n = 0;
+        client.fail = (name) => !/^Get/.test(name) && name !== 'SetSceneItemTransform' && (n += 1) > stop;
+        await inHalves(client).catch(() => {});
+        for (const items of Object.values(client.scenes)) {
+            const shown = items.filter((i) => i.sceneItemEnabled).map((i) => i.sourceName);
+            const at = shown.indexOf(BACK);
+            assert.ok(at < 0 || shown.slice(0, at).every((name) => name === 'Wallpaper'), `stopped after ${stop}: ${shown}`);
+        }
+        client.fail = null;
+        await inHalves(client);
+        assert.equal(state(client), state(whole), `stopped after ${stop}`);
+    }
 });
 
 test('an overlay hidden with its group has its background hidden', async () => {

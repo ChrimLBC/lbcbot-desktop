@@ -697,8 +697,7 @@ class ObsBridge {
         }
 
         if (kinds.has(name)) {
-            const itemId = await this.findSceneItemId(targetScene, name);
-            if (itemId == null) {
+            if (!(await this.readScene(targetScene)).some((i) => i.holds.has(name))) {
                 await this.obs.call('CreateSceneItem', { sceneName: targetScene, sourceName: name, sceneItemEnabled: true });
             }
             await this.obs.call('SetInputSettings', { inputName: name, inputSettings: settings, overlay: true });
@@ -746,9 +745,10 @@ class ObsBridge {
         const behindName = back ? back.name : named('behind');
         const frontName = front ? front.name : named('in front of');
 
-        // The scenes it needs a background in: this one, and every other that has the source about to become only the front.
-        const into = [target, ...(front && front === whole ? [...scenes.keys()].filter((n) => scenes.get(n).some((i) => i.own.has(whole.name))) : [])];
-        const homes = [...new Set(into.flatMap((scene) => homesOf(scene, scenes)))];
+        // The scenes the front half is in: every one, if its source is only now becoming that; else the ones this scene shows. Its background goes with each.
+        const owners = front ? [...scenes.keys()].filter((n) => scenes.get(n).some((i) => i.own.has(frontName))) : [];
+        const here = seenIn(target, frontName) ? owners.filter((n) => n === target || seenIn(target, n)) : [target];
+        const homes = [...new Set([...here, ...(front && front === whole ? owners : [])].flatMap((scene) => homesOf(scene, scenes)))];
 
         // Both the size the front one has. (OBS leaves out a setting still at its default: so does the back one, then.)
         const size = front ? sizeOf(front.settings) : { width: width || 1920, height: height || 1080 };
@@ -756,9 +756,9 @@ class ObsBridge {
         if (back) await this.obs.call('SetInputSettings', { inputName: behindName, inputSettings: behindSettings, overlay: true });
         let made = Boolean(back);
         for (const scene of homes) {
-            await this.goBehindGame(scene, { target, behindName, frontName, items: scenes.get(scene), add: (sceneItemEnabled) => {
-                const create = made ? ['CreateSceneItem', { sceneName: scene, sourceName: behindName, sceneItemEnabled }]
-                    : ['CreateInput', { sceneName: scene, inputName: behindName, inputKind: 'browser_source', inputSettings: behindSettings, sceneItemEnabled }];
+            await this.goBehindGame(scene, { target, behindName, frontName, items: scenes.get(scene), add: () => {
+                const create = made ? ['CreateSceneItem', { sceneName: scene, sourceName: behindName, sceneItemEnabled: false }]
+                    : ['CreateInput', { sceneName: scene, inputName: behindName, inputKind: 'browser_source', inputSettings: behindSettings, sceneItemEnabled: false }];
                 made = true;
                 return this.obs.call(...create);
             } });
@@ -775,7 +775,7 @@ class ObsBridge {
         const leftover = wholes.find((s) => s.name !== frontName && seenIn(target, s.name));
         return {
             created: !front, sceneName: target, inputName: frontName, behindName,
-            game: homesOf(target, scenes).every((scene) => scenes.get(scene).some((i) => i.tier != null)),
+            game: [target, ...here.flatMap((scene) => homesOf(scene, scenes))].some((scene) => scenes.get(scene).some((i) => i.tier != null)),
             leftover: leftover ? leftover.name : null,
         };
     }
@@ -798,20 +798,26 @@ class ObsBridge {
     }
 
     /**
-     * A scene's items, bottom first, each with the names in it: `own`, itself or what its group has, and `holds`, those and what a scene shown
-     * there has (one level, which is where people put a game with its border, or an overlay they share between scenes). `tier` is the likeliest
-     * capture among them: 0 a game, 1 a window, a screen or another PC, 2 a camera or a capture card, null none.
+     * A scene's items, bottom first, each with the names in it: `own`, itself or what its group has; `holds`, those and what a scene shown there
+     * has, however deep (a game with its border, overlays shared between scenes); and `shown`, those of them that aren't hidden. `tier` is the
+     * likeliest capture among them: 0 a game, 1 a window, a screen or another PC, 2 a camera or a capture card, null none.
      */
-    async readScene(sceneName) {
-        const list = async (request, name) => ((await this.obs.call(request, { sceneName: name })).sceneItems || []);
+    async readScene(sceneName, { group = false, read = new Map() } = {}) {
+        if (read.has(sceneName)) return read.get(sceneName);
+        read.set(sceneName, []); // (never round in circles, should OBS ever let a scene show itself)
+        const { sceneItems = [] } = await this.obs.call(group ? 'GetGroupSceneItemList' : 'GetSceneItemList', { sceneName });
         const out = [];
-        for (const item of (await list('GetSceneItemList', sceneName)).sort((a, b) => (a.sceneItemIndex || 0) - (b.sceneItemIndex || 0))) {
-            const isScene = !item.isGroup && item.sourceType === 'OBS_SOURCE_TYPE_SCENE';
-            const inside = item.isGroup ? await list('GetGroupSceneItemList', item.sourceName) : isScene ? await list('GetSceneItemList', item.sourceName) : [];
-            const names = [item, ...inside].map((i) => i.sourceName);
-            const tiers = [item, ...inside].map((i) => captureTier(i.inputKind)).filter((t) => t != null);
-            out.push({ ...item, inside, own: new Set(isScene ? [item.sourceName] : names), holds: new Set(names), tier: tiers.length ? Math.min(...tiers) : null });
+        for (const item of [...sceneItems].sort((a, b) => (a.sceneItemIndex || 0) - (b.sceneItemIndex || 0))) {
+            const isGroup = Boolean(item.isGroup);
+            const inside = isGroup || item.sourceType === 'OBS_SOURCE_TYPE_SCENE' ? await this.readScene(item.sourceName, { group: isGroup, read }) : [];
+            const names = (key) => new Set([item.sourceName, ...inside.flatMap((i) => [...i[key]])]);
+            const tiers = [captureTier(item.inputKind), ...inside.map((i) => i.tier)].filter((t) => t != null);
+            out.push({
+                ...item, own: isGroup ? names('own') : new Set([item.sourceName]), holds: names('holds'),
+                shown: item.sceneItemEnabled === false ? new Set() : names('shown'), tier: tiers.length ? Math.min(...tiers) : null,
+            });
         }
+        read.set(sceneName, out);
         return out;
     }
 
@@ -819,39 +825,47 @@ class ObsBridge {
     async readScenes(sceneName) {
         const { scenes = [] } = await this.obs.call('GetSceneList');
         const read = new Map();
-        for (const name of new Set([sceneName, ...scenes.map((s) => s.sceneName)])) read.set(name, await this.readScene(name));
-        return read;
+        const all = new Map();
+        for (const name of new Set([sceneName, ...scenes.map((s) => s.sceneName)])) all.set(name, await this.readScene(name, { read }));
+        return all;
     }
 
     /**
-     * Put the back half in a scene, by `add` where it isn't there yet: below everything the scene captures. With no capture there it goes just
-     * below the front half, over whatever that covers, as the one source did; and one already there stays where it was put.
+     * Put the back half in a scene, by `add` where it isn't there yet: below everything the scene captures, and always below the front half. With
+     * no capture there it is just below that, over whatever the one source covered. One already there and below them stays where it was put.
+     *
+     * It is added hidden, placed, and only then shown, so it is never over a live scene; one found hidden while the overlay shows is one OBS
+     * stopped answering in the middle of, and is finished.
      */
     async goBehindGame(sceneName, { target, behindName, frontName, items, add }) {
         // (The front half, or the scene it is about to be added to.)
-        const isFront = (i) => i.holds.has(frontName) || i.sourceName === target;
-        const has = items.some((i) => i.holds.has(behindName));
-        if (!has) {
-            // Hidden where the overlay is hidden, and placed as it is. (In a group or a scene of its own, a place is counted from that.)
-            const partner = items.find(isFront);
-            const itself = partner && partner.inside.find((i) => i.sourceName === frontName);
-            const { sceneItemId } = await add([partner, itself].every((i) => !i || i.sceneItemEnabled !== false));
-            if (partner && partner.sourceName === frontName) await this.placeLike(sceneName, partner.sceneItemId, sceneItemId);
-        }
+        const frontIn = (names) => names.has(frontName) || (sceneName !== target && names.has(target));
+        const partner = items.find((i) => frontIn(i.holds));
+        const shown = !partner || frontIn(partner.shown);
+        const held = items.some((i) => i.holds.has(behindName));
+        const there = items.find((i) => i.sourceName === behindName);
+        const unfinished = !held || (Boolean(there) && there.sceneItemEnabled === false && shown);
+        const { sceneItemId } = held ? there || {} : await add();
+        // (In a group or a scene of its own, a place is counted from that.)
+        if (unfinished && partner && partner.sourceName === frontName) await this.placeLike(sceneName, partner.sceneItemId, sceneItemId);
         const now = await this.readScene(sceneName);
         const at = now.findIndex((i) => i.sourceName === behindName);
-        let to = now.findIndex((i) => i.tier != null);
-        if (to < 0 && !has) to = now.findIndex(isFront);
+        const to = now.findIndex((i) => i.tier != null || frontIn(i.holds));
         if (to >= 0 && at > to) await this.obs.call('SetSceneItemIndex', { sceneName, sceneItemId: now[at].sceneItemId, sceneItemIndex: to });
+        if (unfinished && shown) await this.obs.call('SetSceneItemEnabled', { sceneName, sceneItemId, sceneItemEnabled: true });
     }
 
-    /** Move a source above the game: the topmost game capture, or window or screen, or camera, the first of those the scene has. */
+    /**
+     * Move a source above the game (a game capture, or with none a window or screen) when it is below all of it. Over one of them already, it is
+     * where the streamer put it; and so it is below a camera, which can well go over an overlay.
+     */
     async goInFrontOfGame(sceneName, sourceName) {
         const items = await this.readScene(sceneName);
         const now = items.findIndex((i) => i.sourceName === sourceName);
         const best = Math.min(...items.map((i) => (i.tier == null ? Infinity : i.tier)));
-        const highest = items.reduce((top, i, n) => (i.tier === best ? n : top), -1);
-        if (now >= 0 && now < highest) await this.obs.call('SetSceneItemIndex', { sceneName, sceneItemId: items[now].sceneItemId, sceneItemIndex: highest });
+        const games = best > 1 ? [] : items.flatMap((i, n) => (i.tier === best ? [n] : []));
+        if (now < 0 || !games.length || games[0] < now) return;
+        await this.obs.call('SetSceneItemIndex', { sceneName, sceneItemId: items[now].sceneItemId, sceneItemIndex: games[games.length - 1] });
     }
 
     /** Put a new item where another is (moved, scaled, cropped). Only looks: OBS refusing it is no reason to stop. */
@@ -925,13 +939,19 @@ function shownBy(settings, url) {
 }
 
 /**
- * Where an overlay's background goes for it to show in `scene`: there, or, when that is a scene of overlays shown in others with the game in
- * those (it captures nothing itself), in each of them, since inside it the background could only be over the game.
+ * Where the background goes of an overlay in `scene`: there; or, when that is a scene of overlays shown in others with the game in those, in
+ * each of them, since inside it the background could only be over the game. (One with no game of its own that shows it too has it as well.)
  */
 function homesOf(scene, scenes) {
-    if (scenes.get(scene).some((i) => i.tier != null)) return [scene];
-    const around = [...scenes].filter(([name, items]) => name !== scene && items.some((i) => i.sourceName === scene)).map(([name]) => name);
-    return around.length ? around : [scene];
+    const best = (items) => Math.min(...items.map((i) => (i.tier == null ? Infinity : i.tier)));
+    const holding = (outer, name) => scenes.get(outer).some((i) => i.holds.has(name));
+    const around = [...scenes.keys()].filter((name) => name !== scene && holding(name, scene));
+    const own = best(scenes.get(scene));
+    const withGame = around.filter((name) => best(scenes.get(name).filter((i) => !i.holds.has(scene))) < own);
+    if (!withGame.length) return [scene];
+    const rest = around.filter((name) => !withGame.includes(name) && !withGame.some((g) => holding(g, name)));
+    const homes = [...withGame, ...rest];
+    return homes.filter((name) => !homes.some((other) => other !== name && holding(name, other))); // (once, where one shows another)
 }
 
 /** An overlay's URL for one half of it. */

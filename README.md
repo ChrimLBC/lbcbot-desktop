@@ -51,8 +51,8 @@ background, "(in front of the game)" everything else. Each page draws, subscribe
 the URL's packed `data`), so an alert is seen and heard once. A source that already showed the whole overlay becomes the
 front half, under the same name and size, and its background joins it in every scene it is in. Where that is a scene of
 overlays shown inside others, the background goes in those, under their game. The game is found by its kind of capture: a
-game capture first, then a window, a screen or NDI, then a camera or capture card, in the scene or one level into a group
-or nested scene. With none in the scene the background goes just below the front half, and the card says so.
+game capture first, then a window, a screen or NDI, then a camera or capture card, in the scene or in a group or
+nested scene. With none in the scene the background goes just below the front half, and the card says so.
 **The website has to know about halves first:** one that doesn't draws the whole overlay in both.
 
 ## GreenSplit (speedrun timer)
