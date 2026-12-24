@@ -32,9 +32,9 @@ const GATHER_MS = 20, FRAME_MS = 1000 / 60;
 const APPLY_MS = 1000;
 /** A turn's length may be this far from 1 (its square): a float's rounding, no more. */
 const UNIT_OFF = 0.02;
-/** A part counts once it has moved this much from how it first came (the cosine of half 2 degrees; a share of a face's shape). Most senders send a
+/** A part counts once it has moved this much from how it first came (the cosine of half of 1 degree; a share of a face's shape). Most senders send a
  *  whole body whatever they track, the rest of it still: arms nobody tracks would hold the avatar in a T-pose. */
-const MOVED_COS = Math.cos(Math.PI / 180), MOVED_SHAPE = 0.02;
+const MOVED_COS = Math.cos(Math.PI / 360), MOVED_SHAPE = 0.02;
 /** The addresses. A name no longer than the longest in either list. */
 const APPLY = Buffer.from('/VMC/Ext/Blend/Apply', 'latin1'), NAME_MOST = 40;
 const TAKEN = new Map([['/VMC/Ext/Bone/Pos', 'bone'], ['/VMC/Ext/Blend/Val', 'blend'], ['/VMC/Ext/Blend/Apply', 'apply'], ['/VMC/Ext/OK', 'ok'], ['/VMC/Ext/T', 'time']]);

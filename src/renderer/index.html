@@ -492,6 +492,52 @@
                 </div>
             </section>
 
+            <!-- Other tracker (VT-36): another app's face, head or arms in place of the webcam's. main/vtuberOther.js has the port; vtuberOther.js. -->
+            <section class="card vto" id="vto">
+                <div class="row vto-head">
+                    <label for="vto-on"><b>Other tracker</b><span>Another app moves your avatar: a face app on your phone, a hand tracker or a body suit. It has to be able to send &quot;VMC&quot;: look for that word in its settings.</span></label>
+                    <input type="checkbox" id="vto-on" />
+                </div>
+                <div class="vto-line">
+                    <span class="vto-line__name">Listen to</span>
+                    <div class="vto-seg" role="radiogroup" aria-label="Listen to">
+                    <label><input type="radio" name="vto-net" data-key="net" value="pc" /><span>Only this PC</span></label>
+                    <label><input type="radio" name="vto-net" data-key="net" value="network" /><span>Phones and PCs on my network</span></label>
+                </div>
+                </div>
+                <p class="hint vto-ask" id="vto-ask" hidden></p>
+                <div id="vto-body" hidden>
+                    <div class="vto-light" role="status">
+                        <span class="dot dot--off" id="vto-dot"></span>
+                        <span class="vto-light__text" id="vto-text"></span>
+                        <button type="button" class="obs-link" id="vto-free" hidden></button>
+                        <button type="button" class="obs-link" id="vto-again" hidden>Try again</button>
+                    </div>
+                    <div class="vto-line">
+                        <span class="vto-line__name">Type into that app</span>
+                        <span class="vto-type">Address <code id="vto-address"></code></span>
+                        <label class="vto-type">Port <input type="number" id="vto-port" min="1024" max="65535" step="1" inputmode="numeric" /></label>
+                    </div>
+                    <div class="vto-line"><span class="vto-line__name">Face</span><div class="vto-seg" role="radiogroup" aria-label="Face">
+                            <label><input type="radio" name="vto-face" data-key="face" value="webcam" /><span>Webcam</span></label>
+                            <label><input type="radio" name="vto-face" data-key="face" value="other" /><span>Other tracker</span></label>
+                        </div></div>
+                    <div class="vto-line"><span class="vto-line__name">Head</span><div class="vto-seg" role="radiogroup" aria-label="Head">
+                            <label><input type="radio" name="vto-head" data-key="head" value="webcam" /><span>Webcam</span></label>
+                            <label><input type="radio" name="vto-head" data-key="head" value="other" /><span>Other tracker</span></label>
+                        </div></div>
+                    <div class="vto-line"><span class="vto-line__name">Arms and hands</span><div class="vto-seg" role="radiogroup" aria-label="Arms and hands">
+                            <label><input type="radio" name="vto-hands" data-key="hands" value="webcam" /><span>Webcam</span></label>
+                            <label><input type="radio" name="vto-hands" data-key="hands" value="other" /><span>Other tracker</span></label>
+                        </div></div>
+                    <div class="row vto-more">
+                        <button type="button" id="vto-ahead" title="Look at the screen, then press: the way your head is now is straight ahead for this tracker">Look straight ahead now</button>
+                        <label class="vto-swap" title="For an app that shows you as a mirror does: your left arm moves the wrong one without this"><span>Swap left and right</span><input type="checkbox" id="vto-swap" /></label>
+                    </div>
+                    <p class="hint">From the waist up only: legs and walking aren't used, even from a whole-body suit.</p>
+                </div>
+            </section>
+
             <!-- The Capture card (test tools, CAP-2): record every camera at once for the depth model's sessions. Each camera with a preview, a
                  check to include it and the Front pick; Record and Stop; while it records the time, each camera's frames a second and drops,
                  the disk left and the move prompter (→ next, ← back, Space pause). main/vtuberCapture.js records; vtuberCaptureCard.js. -->

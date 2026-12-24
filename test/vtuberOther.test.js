@@ -9,7 +9,7 @@ const { Vtuber } = require('../src/main/vtuber');
 const { cleanOther, needsWebcam, addressesOf, DEFAULTS } = require('../src/main/vtuberOther');
 const send = require('../tools/vmc-send');
 
-const { bundle, bone, blend, apply, turn } = send;
+const { bundle, bone, apply, turn } = send;
 /** The ports these use, on this computer alone. */
 const PORT = 4231;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));

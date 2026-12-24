@@ -12,10 +12,13 @@
  * <p>The arms and hands (VT-10): "Arms" adds MediaPipe's Pose Landmarker and "Hands" its Hand Landmarker on the same frames, each read from
  * the app's files as the face's model is. Switched while it runs, a new tracker is made with them beside the one running, which carries on
  * until the new one takes over (the camera isn't stopped).
+ *
+ * <p>Another tracker (VT-36, vtuberOther.js) can have the face, the head or the arms. With nothing left for the webcam to do, it's let go (fitWebcam).
  */
 import { makeFaceTracker } from '../shared/tracker/faceTracker.js';
 import { initCaptureCard } from './vtuberCaptureCard.js';
 import { readingOf } from './vtuberReading.js';
+import { initOther } from './vtuberOther.js';
 
 const api = window.lbcbot.vtuber;
 const $ = (id) => document.getElementById(id);
@@ -88,6 +91,9 @@ const state = {
     counted: -1,
 };
 
+/** The other tracker's half of the page (vtuberOther.js), once the page is wired. */
+let other = null;
+
 /* ---- Reading the app's own files (file://: no fetch) ------------------------------------------------------------------------------ */
 
 const readBytes = (url) => new Promise((resolve, reject) => {
@@ -102,7 +108,8 @@ const readBytes = (url) => new Promise((resolve, reject) => {
 /** What the tracker reads besides the face, from the settings: the arms (Pose), and the hands with them. */
 const trackOptions = () => {
     const s = state.settings || {};
-    return { moods: s.smile ? 'smile' : 'none', arms: s.arms !== false, hands: s.arms !== false && !!s.hands };
+    const arms = s.arms !== false && (!other || other.webcamArms()); // (another tracker's arms: the webcam's needn't be read)
+    return { moods: s.smile ? 'smile' : 'none', arms, hands: arms && !!s.hands };
 };
 /** (What only a new tracker can change: the smile's a running one's setMoods.) */
 const readsOf = (o) => `${o.arms}/${o.hands}`;
@@ -179,6 +186,12 @@ async function start(cameraId = null) {
         fail(run, r && r.blocked ? { why: "LBCBot isn't allowed to use the camera.", blocked: true } : { why: "The camera didn't start." });
         return;
     }
+    if (other.needsWebcam()) await startWebcam(run, cameraId);
+    else { state.phase = 'on'; paint(); }
+}
+
+/** The webcam and its tracker, for this run (main has started, and asked the system for the camera). */
+async function startWebcam(run, cameraId) {
     let stream;
     try {
         stream = await openCamera(cameraId || (state.settings && state.settings.cameraId));
@@ -207,6 +220,28 @@ async function start(cameraId = null) {
     // (The smile switched while it started: this one takes it. Arms or Hands switched: the tracker with them takes over once it's loaded.)
     tracker.setMoods(trackOptions().moods);
     if (readsOf(trackOptions()) !== reads) retrack();
+    if (!other.needsWebcam()) fitWebcam(); // (the other tracker given all of it meanwhile)
+}
+
+/** What's left for the webcam to do may have changed while it runs: it's let go when that's nothing, opened when it's something again. */
+async function fitWebcam() {
+    if (state.phase !== 'on') return;
+    if (!other.needsWebcam()) {
+        if (!state.stream) return;
+        state.run += 1;
+        release();
+        paint();
+        return;
+    }
+    if (state.stream) { if (state.loading || !state.tracker || readsOf(state.tracker.reads) !== readsOf(trackOptions())) retrack(); return; }
+    const run = ++state.run;
+    state.phase = 'starting';
+    paint();
+    // (Main again: on a Mac the system is asked for the camera only now.)
+    const r = await api.start().catch(() => null);
+    if (run !== state.run) return;
+    if (!r || !r.ok) { fail(run, { why: "LBCBot isn't allowed to use the camera.", blocked: !!(r && r.blocked) }); return; }
+    await startWebcam(run, null);
 }
 
 /** Read frames from this camera (the last one, if any, let go). */
@@ -407,6 +442,7 @@ async function setReads(patch) {
         return;
     }
     paint();
+    if (!other.needsWebcam() || !state.stream) { fitWebcam(); return; } // (with another tracker on, the arms may have been the webcam's last work)
     retrack();
 }
 
@@ -608,6 +644,10 @@ function paint() {
     else if (on) setPill($('vt-state'), state.face ? 'Tracking' : 'No face', state.face ? 'on' : 'warn');
     else setPill($('vt-state'), '', 'off');
 
+    // Another tracker's say (VT-36): in the picture's corner when the face isn't the webcam's, and in the picture's place when the webcam is off.
+    if (on && other && other.pill()) setPill($('vt-state'), ...other.pill());
+    if (on && !state.stream) { $('vt-empty').hidden = false; $('vt-why').textContent = other ? other.why() : ''; }
+
     // The camera: a list only when there's a choice.
     const sel = $('vt-camera');
     const chosen = (state.settings && state.settings.cameraId) || '';
@@ -688,6 +728,7 @@ function paint() {
     $('vt-hands').checked = arms && !!(state.settings && state.settings.hands);
     $('vt-hands-switch').classList.toggle('is-away', !arms);
     $('vt-hands').disabled = !arms;
+    if (other) other.paint();
 }
 
 /* ---- Wiring ------------------------------------------------------------------------------------------------------------------------ */
@@ -754,6 +795,7 @@ function wire() {
     window.addEventListener('keydown', onKey, true);
     navigator.mediaDevices.addEventListener('devicechange', listCameras);
     api.onStatus((s) => { state.status = s; paint(); });
+    other = initOther({ api, state, paint, fitWebcam });
 }
 
 /** For the page's own checks (tools/vtuber-check.js): what it has done, in numbers. */
@@ -778,6 +820,7 @@ window.vtuberStats = () => {
     // stopped. Always, as a Start still waiting reports not tracking yet.)
     const stopped = await api.stop();
     if (stopped) state.status = stopped;
+    state.status = (await api.other.here().catch(() => null)) || state.status; // (another tracker's port opens, if its switch is on)
     state.ready = true;
     paint();
     listCameras();
