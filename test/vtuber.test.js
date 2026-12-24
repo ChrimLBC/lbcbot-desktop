@@ -17,14 +17,17 @@ const urlOf = (overlayId, host = 'https://lbcbot.com') => `${host}/component-vie
 
 /**
  * An OBS stand-in with scenes: `scenes` name -> items; `inputs` name -> url. It answers what ShownWatch asks and records each call.
- * `hold` keeps every CallVendorRequest unanswered (OBS busy).
+ * `hold` keeps every CallVendorRequest unanswered (OBS busy) until `answer()`.
  */
 class FakeObs extends EventEmitter {
     constructor({ scenes, inputs, program = 'Main', preview = null, hold = false }) {
         super();
         Object.assign(this, { scenes, inputs: { ...inputs }, program, preview, hold });
         this.calls = [];
+        this.held = [];
     }
+
+    answer() { for (const go of this.held.splice(0)) go({}); }
 
     async connect() {}
 
@@ -41,7 +44,7 @@ class FakeObs extends EventEmitter {
                 if (!this.scenes[args.sceneName]) throw new Error('No source was found');
                 return { sceneItems: this.scenes[args.sceneName].map((i) => ({ ...i })) };
             case 'GetInputSettings': return { inputSettings: { url: this.inputs[args.inputName] || '' } };
-            case 'CallVendorRequest': return this.hold ? new Promise(() => {}) : { vendorName: 'obs-browser', requestType: 'emit_event', responseData: {} };
+            case 'CallVendorRequest': return this.hold ? new Promise((go) => { this.held.push(go); }) : { vendorName: 'obs-browser', requestType: 'emit_event', responseData: {} };
             default: return {};
         }
     }
@@ -667,7 +670,7 @@ test('how long the frames take, for the page: the middle age as sent and OBS\'s 
     assert.equal(delayOf(0, v.timing()), null, 'nothing answered yet: no figure');
     for (const [n, readMs] of [[1, 10], [2, 30], [3, 20]]) { v.frame(FACE, readAt(n, v.now(), readMs)); await flush(); tick(40); }
     assert.equal(v.timing().agedMs, 20);
-    v.rtts = [6, 6, 6];
+    [...v.times.values()][0].rtts = [6, 6, 6];
     assert.equal(delayOf(4.5, v.timing()), 27, 'late to hand 4.5, 20 old as sent, half of a round trip of 6: 27.5, said as at least 27');
     assert.equal(delayOf(4.5, null), null);
     // (OBS stuck: three frames in flight, the rest let go, no answer. The old times aren't said for ever.)
@@ -679,6 +682,42 @@ test('how long the frames take, for the page: the middle age as sent and OBS\'s 
     const started = v.start();
     assert.equal(v.timing().agedMs, null, 'a new run starts its own, before it has looked at OBS again');
     await started;
+});
+
+test('two OBSs show the avatar: the page\'s figure is the quicker one\'s, so "at least" holds for both; one that goes quiet no longer counts', async () => {
+    const { v, client, bridge, flush, tick } = setup({ obsOptions: { hold: true } });
+    const far = new FakeObs({ scenes: scenesWith(), inputs: INPUTS, hold: true });
+    const other = new ObsBridge({ client: far, settings: () => ({ obsUrl: 'ws://127.0.0.1:4456' }), name: () => 'Other PC' });
+    other.connected = true;
+    v.bridges = () => [other, bridge];
+    await v.start();
+    await flush();
+    const both = async (n) => {
+        assert.equal(v.frame(FACE, readAt(n, v.now(), 20)), 'sent');
+        tick(2); client.answer(); await flush();
+        tick(58); far.answer(); await flush();
+    };
+    for (let n = 1; n <= 3; n += 1) await both(n);
+    assert.deepEqual({ ...v.timing(), frames: 0 }, { frames: 0, medianMs: 2, p95Ms: 2, agedMs: 20 });
+    // (The near one stuck, the far one going on: the far one's figure, not the near one's from before.)
+    for (let n = 4; n <= 50; n += 1) { v.frame(FACE, readAt(n, v.now(), 20)); tick(60); far.answer(); await flush(); }
+    assert.equal(v.timing().medianMs, 60);
+    v.stop();
+});
+
+test('an answer that comes after a Stop and a new Start is not among the new run\'s times', async () => {
+    const { v, client, flush, tick } = setup({ obsOptions: { hold: true } });
+    await v.start();
+    await flush();
+    for (let n = 1; n <= 3; n += 1) v.frame(FACE, readAt(n, v.now(), 90));
+    v.stop();
+    await v.start();
+    await flush();
+    tick(400);
+    client.answer();
+    await flush();
+    assert.deepEqual([v.timing().medianMs, v.timing().agedMs], [0, null]);
+    v.stop();
 });
 
 test('a frame no OBS had room for says no age in the record: it never went', async () => {

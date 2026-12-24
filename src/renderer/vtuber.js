@@ -87,6 +87,7 @@ const state = {
     /** "Camera to avatar: at least … ms" (null: not known), and when main was last asked for its part of it. */
     delay: null,
     delayAt: -Infinity,
+    delayGone: 0,
     /** The face's blendshape names as main last had them (the record's), '' none yet this run. */
     namesSent: '',
     /** The last "Save the last 2 minutes": { ok, name, file } or null; and the frame counter's last painted number. */
@@ -226,6 +227,7 @@ function useStream(stream) {
     Object.assign(state, { stream, reader });
     state.clock.again(); // (another camera, another clock)
     state.stats.late = [];
+    state.delay = null;
     if (old.reader) old.reader.cancel().catch(() => {});
     stopStream(old.stream);
     paint();
@@ -393,6 +395,9 @@ function count() {
 async function askDelay(now) {
     if (!sending() || now - state.delayAt < DELAY_EVERY_MS) return;
     state.delayAt = now;
+    // (Not asked again within two seconds, as when the camera hangs or the page was out of view: the last figure goes.)
+    clearTimeout(state.delayGone);
+    state.delayGone = setTimeout(() => { state.delay = null; paint(); }, 2 * DELAY_EVERY_MS);
     const run = state.run, timing = await api.timing().catch(() => null);
     if (run !== state.run) return;
     const ms = state.stats.late.length ? delayOf(medianOf(state.stats.late), timing) : null;

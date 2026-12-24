@@ -352,10 +352,8 @@ class Vtuber {
         this.scratch = {};
         this.shared = null;
         this.sent = 0;
-        /** The last 300 OBS answered this run: how long it took to answer each, and how old each was as it went (ms); when it last answered (mono). */
-        this.rtts = [];
-        this.ages = [];
-        this.answeredAt = -Infinity;
+        /** Each OBS's last 300 answers: how long each took, how old the frame was as it went (ms), and when the last came (mono). See timesOf. */
+        this.times = new Map();
     }
 
     /** The web app's frame format and calibration check (src/shared), loaded once. */
@@ -535,8 +533,8 @@ class Vtuber {
             const slot = this.inFlight.get(bridge);
             if (slot.n >= IN_FLIGHT) continue;
             slot.n += 1;
-            const t0 = this.now();
-            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => { this.note(t0, out.ag); answered(); }, () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
+            const t0 = this.now(), times = this.timesOf(bridge);
+            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => { this.note(times, t0, out.ag); answered(); }, () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
             sent += 1;
         }
         this.sent += sent;
@@ -612,29 +610,37 @@ class Vtuber {
         this.registered = {};
     }
 
-    /** OBS answered a frame sent at `t0`, `ag` ms old as it went. (After a quiet spell the times are read afresh: it may be another OBS, or its network.) */
-    note(t0, ag) {
+    /** One OBS's own times, so that one on another PC isn't mixed with one on this. */
+    timesOf(bridge) {
+        if (!this.times.has(bridge)) this.times.set(bridge, { rtts: [], ages: [], answeredAt: -Infinity });
+        return this.times.get(bridge);
+    }
+
+    /** An OBS answered a frame sent at `t0`, `ag` ms old as it went (`times`: that OBS's). After a quiet spell they're read afresh: its network may be another. */
+    note(times, t0, ag) {
         const at = this.mono();
-        if (at - this.answeredAt > QUIET_MS) this.forgetTimes();
-        this.answeredAt = at;
-        for (const [list, ms] of [[this.rtts, this.now() - t0], [this.ages, ag]]) {
+        if (at - times.answeredAt > QUIET_MS) { times.rtts = []; times.ages = []; }
+        times.answeredAt = at;
+        for (const [list, ms] of [[times.rtts, this.now() - t0], [times.ages, ag]]) {
             if (ms === undefined) continue;
             list.push(ms);
             if (list.length > 300) list.shift();
         }
     }
 
-    forgetTimes() { this.rtts = []; this.ages = []; }
+    /** (An answer still to come goes to the times let go, never among the new ones.) */
+    forgetTimes() { this.times = new Map(); }
 
     /**
-     * The last 300 sent this run: the time from a frame's arrival here to OBS's answer to its emit_event (`medianMs`, `p95Ms`), and how old a
-     * frame is as it goes, from the picture in the page's hand (`agedMs`; null while OBS has answered none lately, or none said).
+     * How long frames take, from the last 300 an OBS answered since its times were last read afresh: the time from a frame's arrival here to
+     * its answer to the emit_event (`medianMs`, `p95Ms`), and how old a frame is as it goes, from the picture in the page's hand (`agedMs`;
+     * null while no OBS has answered lately, or no age is known). With more than one OBS: the quickest that answers, so "at least" holds for each.
      */
     timing() {
-        const sorted = (l) => [...l].sort((a, b) => a - b);
-        const list = sorted(this.rtts), ages = sorted(this.ages);
-        const at = (l, q) => (l.length ? l[Math.min(l.length - 1, Math.floor(q * l.length))] : 0);
-        return { frames: this.sent, medianMs: at(list, 0.5), p95Ms: at(list, 0.95), agedMs: ages.length && this.mono() - this.answeredAt <= QUIET_MS ? at(ages, 0.5) : null };
+        const at = (list, q) => { const l = [...list].sort((a, b) => a - b); return l.length ? l[Math.min(l.length - 1, Math.floor(q * l.length))] : 0; };
+        const all = [...this.times.values()].filter((t) => t.rtts.length), live = all.filter((t) => this.mono() - t.answeredAt <= QUIET_MS);
+        const [best] = (live.length ? live : all).map((t) => ({ t, ms: at(t.rtts, 0.5) })).sort((a, b) => a.ms - b.ms);
+        return { frames: this.sent, medianMs: best ? best.ms : 0, p95Ms: best ? at(best.t.rtts, 0.95) : 0, agedMs: live.length && best.t.ages.length ? at(best.t.ages, 0.5) : null };
     }
 
     get status() {
