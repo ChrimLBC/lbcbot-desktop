@@ -350,7 +350,9 @@ class Vtuber {
         this.scratch = {};
         this.shared = null;
         this.sent = 0;
+        /** The last 300 sent this run: how long OBS took to answer each, and how old each was as it went (ms). */
         this.rtts = [];
+        this.ages = [];
     }
 
     /** The web app's frame format and calibration check (src/shared), loaded once. */
@@ -400,6 +402,8 @@ class Vtuber {
         this.ring.event('start', settingsOf(settings), this.mono());
         this.tapEvent('start', settingsOf(settings));
         this.rate.reset();
+        this.rtts = [];
+        this.ages = [];
         this.moods.clear();
         this.registerHotkeys(hotkeys);
         this.publish();
@@ -510,13 +514,16 @@ class Vtuber {
 
     send(raw, kept) {
         if (raw == null) return kept ? 'none' : 'bad';
-        const { readTrack, packTrack } = this.shared.track;
+        const { readTrack, packTrack, NO_TIME } = this.shared.track;
         const f = readTrack(raw, this.scratch);
         if (!f) return 'bad';
+        f.ag = NO_TIME; // (main's to say, once it goes: never the page's)
         const targets = [...this.watches].filter(([bridge, w]) => w.shown.length && bridge.connected).map(([bridge]) => bridge);
         // (Not sent: the frame as the page made it, checked.)
         if (!targets.length) { if (kept) kept.frame = packTrack(f); return 'none-shown'; }
         if (!this.rate.take()) { if (kept) kept.frame = packTrack(f); return 'capped'; }
+        // (How old it is as it goes (VT-37): the tracker's read, then what's passed since by the computer's clock, which the page and main share.)
+        if (kept) { const [, , wall, readMs] = kept.t; f.ag = readMs + Math.max(0, this.now() - wall); }
         const out = packTrack(this.moods.apply(f));
         if (kept) kept.frame = out;
         const m0 = this.mono();
@@ -532,6 +539,7 @@ class Vtuber {
             sent += 1;
         }
         this.sent += sent;
+        if (sent && out.ag !== undefined) { this.ages.push(out.ag); if (this.ages.length > 300) this.ages.shift(); }
         if (!sent && kept) kept.frame = packTrack(f);
         return sent ? 'sent' : 'busy';
     }
@@ -609,11 +617,15 @@ class Vtuber {
         if (this.rtts.length > 300) this.rtts.shift();
     }
 
-    /** The time from a frame's arrival here to OBS's answer to its emit_event, the last 300: { frames, medianMs, p95Ms }. */
+    /**
+     * The last 300 sent this run: the time from a frame's arrival here to OBS's answer to its emit_event (`medianMs`, `p95Ms`), and how old a
+     * frame is as it goes, from the picture in the page's hand (`agedMs`; null while OBS has answered none, or none said).
+     */
     timing() {
-        const list = [...this.rtts].sort((a, b) => a - b), k = list.length;
-        const at = (q) => (k ? list[Math.min(k - 1, Math.floor(q * k))] : 0);
-        return { frames: this.sent, medianMs: at(0.5), p95Ms: at(0.95) };
+        const sorted = (l) => [...l].sort((a, b) => a - b);
+        const list = sorted(this.rtts), ages = sorted(this.ages);
+        const at = (l, q) => (l.length ? l[Math.min(l.length - 1, Math.floor(q * l.length))] : 0);
+        return { frames: this.sent, medianMs: at(list, 0.5), p95Ms: at(list, 0.95), agedMs: list.length && ages.length ? at(ages, 0.5) : null };
     }
 
     get status() {

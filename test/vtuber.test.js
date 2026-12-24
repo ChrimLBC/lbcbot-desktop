@@ -628,3 +628,92 @@ test('a setting changed while it records is noted in the record; with no folder 
     assert.deepEqual(await none.v.saveRecord(), { ok: false, why: 'off' });
     none.v.stop();
 });
+
+// ---- The frame's two times (VT-37) ----
+
+const clocks = () => import('../src/renderer/vtuberReading.js');
+/** A reading whose picture came to hand on the wall clock's `wall` less its read of `readMs`. */
+const readAt = (n, wall, readMs) => { const r = readingFor(n); r.t[2] = wall; r.t[3] = readMs; return r; };
+
+test("a frame's two times: the page's `ct` goes as it is; `ag` is main's own, the read and the wait since; neither where it isn't known, and the version stays", async () => {
+    const { v, client, flush, tick } = setup();
+    await v.start();
+    await flush();
+    tick(9);
+    assert.equal(v.frame({ ...FACE, ct: 4210.4 }, readAt(1, 1_000_000, 14.2)), 'sent');
+    await flush();
+    tick(40);
+    assert.equal(v.frame({ ...FACE, ct: 4243, ag: 3 }), 'sent', 'no reading (an older page): how old it is is not known, whatever the page says');
+    await flush();
+    tick(40);
+    assert.equal(v.frame(FACE, readAt(3, 1_000_089 + 5000, 12)), 'sent', "the computer's clock set back meanwhile: the read alone, never below it");
+    await flush();
+    tick(40);
+    assert.equal(v.frame({ ...FACE, ct: -1 }, readAt(4, NaN, NaN)), 'sent');
+    await flush();
+    tick(40);
+    assert.equal(v.frame({ ...FACE, ct: 'soon' }, readAt(5, 0, 5)), 'sent', 'a time that cannot be is left out, and the frame still goes');
+    const got = vendorCalls(client).map((a) => a.requestData.event_data);
+    assert.deepEqual(got.map((f) => [f.v, f.hy, f.ct, f.ag]), [[1, 12.3, 4210, 23], [1, 12.3, 4243, undefined], [1, 12.3, undefined, 12], [1, 12.3, undefined, undefined], [1, 12.3, undefined, undefined]]);
+    assert.ok(!('ct' in got[2]) && !('ag' in got[1]));
+});
+
+test('how long the frames take, for the page: the middle age as sent and OBS\'s round trip, this run\'s alone; not known till OBS has answered', async () => {
+    const { v, flush, tick } = setup();
+    const { delayOf } = await clocks();
+    await v.start();
+    await flush();
+    assert.equal(v.timing().agedMs, null);
+    assert.equal(delayOf(0, v.timing()), null, 'nothing answered yet: no figure');
+    for (const [n, readMs] of [[1, 10], [2, 30], [3, 20]]) { v.frame(FACE, readAt(n, v.now(), readMs)); await flush(); tick(40); }
+    assert.equal(v.timing().agedMs, 20);
+    v.rtts = [6, 6, 6];
+    assert.equal(delayOf(4.5, v.timing()), 27, 'late to hand 4.5, 20 old as sent, half of a round trip of 6: 27.5, said as at least 27');
+    assert.equal(delayOf(4.5, null), null);
+    v.stop();
+    await v.start();
+    assert.equal(v.timing().agedMs, null, 'a new run starts its own');
+});
+
+test("the camera's time of a frame on the page's clock: the quickest frame's gap, a late frame's lateness taken off", async () => {
+    const { cameraClock } = await clocks();
+    const c = cameraClock(1000), late = [0, 12, 3, 30, 0, 7], out = late.map((l, i) => c.read(5e6 + i * 33, 1500 + i * 33 + l));
+    assert.deepEqual(out.map((x) => x.late), late);
+    assert.deepEqual(out.map((x) => x.ct), late.map((_, i) => 500 + i * 33), 'evenly apart as the camera made them, however they came to hand');
+    // (Nine held up 300 ms and in hand together: each its own time still.)
+    const bunch = Array.from({ length: 9 }, (_, i) => c.read(5e6 + (6 + i) * 33, 1500 + 6 * 33 + 300));
+    assert.deepEqual(bunch.map((x) => x.ct), bunch.map((_, i) => 500 + (6 + i) * 33));
+});
+
+test('a camera whose stamp says nothing: 0, none, or one that goes back is the time in hand, and the next good ones are read afresh', async () => {
+    const { cameraClock } = await clocks();
+    for (const bad of [0, NaN, undefined, -5]) assert.deepEqual(cameraClock(100).read(bad, 160), { ct: 60, late: 0 });
+    const c = cameraClock(0);
+    c.read(9e6, 100); c.read(9e6 + 33, 140);
+    assert.equal(c.read(0, 170).ct, 170);
+    assert.equal(c.read(9e6 + 100, 200).ct, 200, 'the fit from before a stamp of 0 still holds');
+    assert.deepEqual(c.read(50, 260), { ct: 260, late: 0 }, 'back to a small stamp: a camera opened again');
+    assert.deepEqual(c.read(83, 313), { ct: 293, late: 20 }, '…and it is fitted from there');
+});
+
+test('a sleep, another camera, and a camera clock a little slow over hours: a frame is never read as minutes late', async () => {
+    const { cameraClock } = await clocks();
+    const c = cameraClock(0);
+    for (let i = 0; i < 100; i += 1) c.read(7e6 + i * 33, 1000 + i * 33);
+    // (The page's clock went on two hours while the camera's stood; and the other way round.)
+    assert.deepEqual(c.read(7e6 + 3333, 7_200_000 + 4333), { ct: 7_204_333, late: 0 });
+    assert.equal(c.read(7e6 + 3366 + 7_200_000, 7_200_000 + 4366).late, 0);
+    // (Another camera, its clock 200 ms on from this one's: unsaid, that would read as 200 ms late.)
+    const d = cameraClock(0);
+    d.read(5000, 1000); d.read(5033, 1033);
+    d.again();
+    assert.deepEqual(d.read(4866, 1066), { ct: 1066, late: 0 });
+    const e = cameraClock(0);
+    e.read(5000, 1000); e.again();
+    assert.deepEqual(e.read(5033 - 200, 1033), { ct: 1033, late: 0 });
+    // (Six hours at 30 a second on a clock 100 parts in a million slow: 2.2 s behind by the end.)
+    const slow = cameraClock(0);
+    let worst = 0;
+    for (let i = 0; i < 6 * 3600 * 30; i += 1) { const at = (i * 100) / 3; worst = Math.max(worst, slow.read(1 + at * (1 - 1e-4), at + 50).late); }
+    assert.ok(worst < 2.5, `${worst}`);
+});

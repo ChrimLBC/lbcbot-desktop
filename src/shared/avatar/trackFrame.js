@@ -23,6 +23,10 @@
  * A frame with neither arm nor hand seen leaves them out and is sent as version 1, so an overlay from before reads it as it always did.
  *   fl          (VT-25a) 1: no face in this frame, only an arm or hand: its face numbers are the last face's, held, and the overlay holds its face
  *               and eases it to its idle as with no frame at all, while the arms go on. Sent only when 1 (none: a face).
+ *   ct ag       (VT-37) two times, whole ms, in either version, each left out when it isn't known. `ct`: when the camera's frame was made, since
+ *               tracking began, on the sender's own clock, as near as can be told (the camera's own fixed delay isn't in it: nothing says what
+ *               that is). `ag`: how old the frame was as it was sent, from the picture in the tracker's hand. An overlay from before
+ *               drops both, and a frame from before has neither, so the version stays.
  * Nothing else: no text, no names, no URLs, no moves. obs-browser hands the page `{}` for anything that isn't an object, and its JSON keeps
  * no arrays of numbers, so the frame has none.
  *
@@ -59,13 +63,24 @@ export const TRACK_KEYS = Object.freeze({
     ha: [0, 1, 2], an: [0, 1, 2], sa: [0, 1, 2], re: [0, 1, 2], su: [0, 1, 2],
     fl: [0, 1, 0],
     ...ARM_KEYS,
+    // (A week of tracking; ten seconds from hand to sent. Past either, it isn't a time.)
+    ct: [0, 604800000, 0], ag: [0, 10000, 0],
 });
-const KEYS = Object.keys(TRACK_KEYS);
+/** The frame's two times (ms) are out of the avatar's numbers' way: one that isn't there, or can't be, is NO_TIME, never 0 (a time as good as any). */
+export const NO_TIME = -1;
+const TIME_KEYS = ['ct', 'ag'];
+const KEYS = Object.keys(TRACK_KEYS).filter((k) => !TIME_KEYS.includes(k));
 /** The frame's mood keys, by the VRM mood each is. */
 export const TRACK_MOODS = Object.freeze({ happy: 'ha', angry: 'an', sad: 'sa', relaxed: 're', surprised: 'su' });
 
-/** A frame of a face at rest: every number 0. */
-export const blankTrack = () => Object.fromEntries(KEYS.map((k) => [k, 0]));
+/** A frame of a face at rest: every number 0, its times not known. */
+export const blankTrack = () => Object.fromEntries([...KEYS.map((k) => [k, 0]), ...TIME_KEYS.map((k) => [k, NO_TIME])]);
+
+/** A frame's time `k`, or NO_TIME: a number in its range (never clamped into it: a wrong time is worse than none). */
+const timeOf = (f, k) => {
+    const n = f && own.call(f, k) ? f[k] : NO_TIME;
+    return typeof n === 'number' && n >= TRACK_KEYS[k][0] && n <= TRACK_KEYS[k][1] ? n : NO_TIME;
+};
 
 const clampTo = (n, [lo, hi]) => (n < lo ? lo : n > hi ? hi : n);
 const SUM_VOWELS = ['aa', 'ih', 'ou', 'ee', 'oh'], SUM_MOODS = ['ha', 'an', 'sa', 're', 'su'];
@@ -97,7 +112,7 @@ const fitArms = (o) => {
 
 /**
  * A frame read from an event's `detail` into `out` (one object, filled again each frame): each number clamped to its range, one that isn't a
- * finite number read as 0, anything else in it ignored. Null (out untouched) for anything that isn't a version-1 frame: not a plain object, an
+ * finite number read as 0 (a time: as NO_TIME), anything else in it ignored. Null (out untouched) for anything that isn't a version-1 frame: not a plain object, an
  * array, a string (never parsed), another version.
  */
 export const readTrack = (detail, out) => {
@@ -107,6 +122,7 @@ export const readTrack = (detail, out) => {
         const k = KEYS[i], n = own.call(detail, k) && (arms || !isArmKey(k)) ? detail[k] : 0;
         out[k] = typeof n === 'number' && Number.isFinite(n) ? clampTo(n, TRACK_KEYS[k]) : 0;
     }
+    out.ct = timeOf(detail, 'ct'); out.ag = timeOf(detail, 'ag');
     // (As the tracker sends them: the five vowels share one mouth and the five moods one face, each set summing to 1 at most, so a frame can't
     // stack whole-face shapes the tracker never would.)
     fitSum(out, SUM_VOWELS); fitSum(out, SUM_MOODS);
@@ -136,7 +152,45 @@ export const packTrack = (frame) => {
             out[k] = Math.round(n * p) / p || 0;
         }
     }
+    for (const k of TIME_KEYS) { const n = timeOf(frame, k); if (n !== NO_TIME) out[k] = Math.round(n); }
     return out;
+};
+
+// ---- How late a frame is, with no clock shared (VT-37). ----
+
+/** The quickest frame is the quickest of about the last this long (ms). */
+export const CLOCK_SPAN_MS = 20000;
+/** A frame this much later than the quickest (ms) isn't late: its clock has jumped (a computer that slept, a camera or a tracker started again). */
+export const CLOCK_JUMP_MS = 1000;
+
+/**
+ * How much later than the quickest each frame came (ms, 0 the quickest), from its own time and when it came in, on two clocks that needn't agree:
+ * one less the other is what the clocks are apart plus the way here, so the least of it is the quickest way, and what a frame has over that is
+ * its own. What every frame takes alike can't be told. `late(t, at)`: `t` the frame's time on its sender's clock, `at` when it came in on this
+ * one (both ms); 0 for a frame with no time (NO_TIME). `again()`: another clock from here on (a camera changed).
+ *
+ * <p>The least is that of the last 10 to 20 s (CLOCK_SPAN_MS, in two halves), not of all time: two computers' clocks run apart by a few ms a
+ * minute at worst, and against a least from hours ago every frame would read later and later. A frame's time going back, or one later than
+ * CLOCK_JUMP_MS, starts over from that frame; a clock that jumped the other way is the new least at once.
+ */
+export const makeTrackClock = () => {
+    let least = Infinity, before = Infinity, halfAt = -Infinity, lastT = -Infinity, lastAt = -Infinity;
+    const again = () => { least = Infinity; before = Infinity; halfAt = -Infinity; lastT = -Infinity; lastAt = -Infinity; };
+    return {
+        again,
+        late(t, at) {
+            if (!(t >= 0) || !Number.isFinite(t) || !Number.isFinite(at)) return 0;
+            const apart = at - t;
+            if (t < lastT || apart - Math.min(least, before) > CLOCK_JUMP_MS) again();
+            if (at - halfAt >= CLOCK_SPAN_MS / 2) {
+                // (Nothing for that long: what came before is as old as a least of hours ago.)
+                before = at - lastAt >= CLOCK_SPAN_MS / 2 ? Infinity : least;
+                least = apart; halfAt = at;
+            } else if (apart < least) least = apart;
+            lastT = t; lastAt = at;
+            return apart - Math.min(least, before);
+        },
+    };
 };
 
 // ---- The avatar's side: how long a face that's gone is held, how a move and the camera share the head, and the frame turned into its terms. ----

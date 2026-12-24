@@ -1586,9 +1586,10 @@ button:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-
 .vt-obs { display: flex; align-items: center; gap: 8px; min-height: 29px; margin-top: 8px; color: var(--muted); font-size: 13px; }
 .vt-obs.is-empty { visibility: hidden; }
 .vt-obs__text { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.vt-obs__delay { flex: 0 0 auto; margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .vt-obs__go { margin: 0; }
 .vt-obs__refresh { flex: 0 0 auto; margin-left: auto; }
-.vt-obs__go[hidden], .vt-obs__refresh[hidden] { display: none; }
+.vt-obs__delay[hidden], .vt-obs__go[hidden], .vt-obs__refresh[hidden] { display: none; }
 
 .vt-moods__meta { opacity: 1; color: var(--muted); }
 .vt-moods__grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
