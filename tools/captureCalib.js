@@ -246,7 +246,7 @@ function trackOf(rows, cam, { minVis = 0.7, dot = false, despike = 0.35 } = {}) 
             if (hands.length >= 2) { const [a, b] = hands; sides = d(a, wl) + d(b, wr) <= d(a, wr) + d(b, wl) ? [[a, 'l'], [b, 'r']] : [[a, 'r'], [b, 'l']]; }
             else sides = [[hands[0], d(hands[0], wl) <= d(hands[0], wr) ? 'l' : 'r']];
         } else {
-            sides = hands.slice(0, 2).map((hd) => [hd, hd.label === 'Right' ? 'l' : 'r']);
+            sides = hands.slice(0, 2).map((hd) => [hd, hd.label === 'Right' ? 'r' : 'l']); // (the reader's word is the person's own side on the camera's own, unmirrored picture: 87-90% of frames, 2026-12-24)
             if (sides.length === 2 && sides[0][1] === sides[1][1]) sides = [sides[0]];
         }
         for (const [hd, side] of sides) hd.img.forEach((q, i2) => put(HAND_BASE[side] + i2, q[0], q[1]));

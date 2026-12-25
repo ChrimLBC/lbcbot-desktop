@@ -276,3 +276,11 @@ test('the calibration id names the reader, the version and the settings', () => 
     assert.notEqual(a, C.calibId('paper-33ad2ebb-s7', { frames: 200, focal: 'sweep' }));
     assert.notEqual(a, C.calibId('paper-33ad2ebb-s7', { frames: 300, focal: 'sweep' }, C.SOLVER_VERSION + 1));
 });
+
+test('a hand read with no wrist beside it goes by the reader\'s word: the person\'s own side', () => {
+    const img = Array.from({ length: 21 }, () => [0.25, 0.5, 0]);
+    for (const [label, base] of [['Left', 23], ['Right', 44]]) {
+        const t = C.trackOf([{ at: 0, w: 100, h: 100, pose: null, hands: [{ img, label, score: 0.9 }] }], { k: 1, fps: 30, w: 100, h: 100 }, { despike: 0 });
+        assert.deepStrictEqual([t.ok[23], t.ok[44]], [base === 23 ? 1 : 0, base === 44 ? 1 : 0], label);
+    }
+});
