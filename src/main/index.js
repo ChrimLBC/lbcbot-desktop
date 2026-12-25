@@ -1527,7 +1527,8 @@ function debounce(fn, ms) {
 }
 
 function buildServices() {
-    lbcbot = new LbcBot({ onLog: log });
+    // Refused while nobody was asking (a dropped connection coming back): the account menu says to sign in again.
+    lbcbot = new LbcBot({ onLog: log, onRefused: () => pushState() });
 
     updater = new Updater({
         onLog: log,
