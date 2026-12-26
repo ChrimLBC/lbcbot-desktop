@@ -42,11 +42,11 @@ function summaryOf(p) {
 /* ---- Reading and changing --------------------------------------------------------------------------------------------------------- */
 
 async function read() {
-    const had = JSON.stringify(data.windows);
-    data = await api.get() || data;
+    const now = await api.get();
+    // (A read that failed says so, and what was there last stays to pick from.)
+    if (now) data = { ...now, windows: now.windows || data.windows };
     render();
-    // (An app opened or headphones connected while the editor is open: there to pick at once.)
-    if (editing && !listening && JSON.stringify(data.windows) !== had) redrawEditor();
+    if (editing) refill();
 }
 
 async function use(id) {
@@ -191,7 +191,7 @@ function openEditor(id) {
     closeEditor();
     const p = presetOf(id);
     if (!p) return;
-    editing = { id, draft: structuredClone(p), node: tplEl('div', 'snd-edit'), timer: null };
+    editing = { id, draft: structuredClone(p), node: tplEl('div', 'snd-edit'), lists: [], timer: null };
     drawEditor();
     render();
 }
@@ -226,42 +226,51 @@ function option(value, text, parent) {
 /** The devices to pick from, the connected ones first; `none`: what no device of its own is called here. */
 function deviceSelect(chosen, none, onPick) {
     const select = tplEl('select');
-    const all = devices().slice();
-    if (chosen && !all.some((d) => d.id === chosen.id)) all.push({ ...chosen, connected: false });
-    // (Two with the same short name are told apart by their full ones.)
-    const nameOf = (d) => (all.filter((x) => x.short === d.short).length > 1 ? d.name : d.short);
-    if (none) option('', none, select);
-    for (const d of all.filter((x) => x.connected)) option(d.id, nameOf(d), select);
-    const away = all.filter((x) => !x.connected);
-    if (away.length) {
-        const group = tplEl('optgroup');
-        group.label = 'Not connected';
-        for (const d of away) option(d.id, nameOf(d), group);
-        select.append(group);
-    }
-    select.value = chosen ? chosen.id : '';
+    let picked = chosen;
+    let all = [];
     select.addEventListener('change', () => {
         const d = all.find((x) => x.id === select.value);
-        onPick(d ? { id: d.id, name: d.name, short: d.short } : null);
+        picked = d ? { id: d.id, name: d.name, short: d.short } : null;
+        onPick(picked);
     });
-    return select;
+    return windowsList(select, () => {
+        all = devices().slice();
+        if (picked && !all.some((d) => d.id === picked.id)) all.push({ ...picked, connected: false });
+        // (Two with the same short name are told apart by their full ones.)
+        const nameOf = (d) => (all.filter((x) => x.short === d.short).length > 1 ? d.name : d.short);
+        select.textContent = '';
+        if (none) option('', none, select);
+        for (const d of all.filter((x) => x.connected)) option(d.id, nameOf(d), select);
+        const away = all.filter((x) => !x.connected);
+        if (away.length) {
+            const group = tplEl('optgroup');
+            group.label = 'Not connected';
+            for (const d of away) option(d.id, nameOf(d), group);
+            select.append(group);
+        }
+        select.value = picked ? picked.id : '';
+    });
 }
 
-/** Drawn again as it is, whatever had the keyboard keeping it. */
-function redrawEditor() {
-    const all = () => [...editing.node.querySelectorAll('input, select, button')];
-    const at = all().indexOf(document.activeElement);
-    const caret = at >= 0 && document.activeElement.type === 'text' ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
-    drawEditor();
-    const node = all()[at];
-    if (!node) return;
-    node.focus();
-    if (caret) node.setSelectionRange(...caret);
+/** An app opened or headphones connected while the editor is open: in its lists at once. One in use (open, perhaps) waits until it's left. */
+function refill() {
+    for (const { list, fill } of editing.lists) {
+        if (list === document.activeElement) list.addEventListener('blur', fill, { once: true });
+        else fill();
+    }
+}
+
+/** A dropdown whose choices come from Windows: `fill` draws them, now and at each refill. */
+function windowsList(list, fill) {
+    editing.lists.push({ list, fill });
+    fill();
+    return list;
 }
 
 function drawEditor() {
     const { draft, node } = editing;
     node.textContent = '';
+    editing.lists = [];
 
     const name = tplEl('input');
     name.type = 'text';
@@ -284,12 +293,17 @@ function drawEditor() {
     draft.apps.forEach((a) => apps.append(appRow(a)));
     const add = tplEl('select', 'snd-add');
     add.setAttribute('aria-label', 'Add an app');
-    const others = (data.windows ? data.windows.apps : []).filter((a) => !draft.apps.some((x) => x.exe === a.exe));
-    option('', others.length ? 'Add an app' : 'Open an app to add it', add);
-    for (const a of others) option(a.exe, a.name, add);
-    add.disabled = !others.length;
+    let others = [];
+    windowsList(add, () => {
+        others = (data.windows ? data.windows.apps : []).filter((a) => !draft.apps.some((x) => x.exe === a.exe));
+        add.textContent = '';
+        option('', others.length ? 'Add an app' : 'Open an app to add it', add);
+        for (const a of others) option(a.exe, a.name, add);
+        add.disabled = !others.length;
+    });
     add.addEventListener('change', () => {
         const app = others.find((a) => a.exe === add.value);
+        if (!app) return;
         const last = draft.apps[draft.apps.length - 1];
         draft.apps.push({ exe: app.exe, name: app.name, device: last ? last.device : null, volume: volumeNow(app.exe) });
         changed({});

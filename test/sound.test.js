@@ -152,6 +152,31 @@ test('an app sent somewhere by a preset since deleted goes back to the default w
     s.stop();
 });
 
+test('saving the setup now still sends an earlier preset’s closed app back; one already in place is remembered too', async () => {
+    const w = windows(), s = sound(w);
+    w.apps[1].device = MONITOR; // (Chrome, by hand, where the preset has it)
+    const a = add(s, { apps: [{ exe: 'chrome.exe', device: monitor }] });
+    await s.use(a);
+    s.remove(a);
+    const [chrome] = w.apps.splice(1, 1);
+    await s.capture();
+    w.apps.push(chrome);
+    await s.look();
+    assert.equal(chrome.device, null);
+    s.stop();
+});
+
+test('Undo says nothing of an app the switch never moved, and a volume refused does not stop it', async () => {
+    const w = windows(), s = sound(w);
+    const p = add(s, { volumes: true, apps: [{ exe: 'amarectv.exe', name: 'AmaRecTV', device: null, volume: 0.5 }] });
+    await s.use(p);
+    w.apps.shift();
+    w.ask = ((ask) => async (op, a) => { if (op === 'volume') throw new Error('no'); return ask(op, a); })(w.ask);
+    assert.deepEqual(await s.undo(), { ok: true, failed: [] });
+    assert.deepEqual(w.defaults, windows().defaults);
+    assert.equal(s.status.inUse, null);
+});
+
 test('an Undo Windows refuses can be tried again', async () => {
     const w = windows(), s = sound(w);
     const p = add(s, {});
@@ -175,6 +200,7 @@ test('a shortcut switches, is one preset’s only, and says when another app has
     assert.deepEqual(s.status.taken, [a]);
     s.holdShortcuts(false);
     s.put({ ...s.presets[0], name: 'Saved while recording' });
+    assert.deepEqual(s.status.taken, [a]);
     assert.equal(s.keys.size, 0);
     s.holdShortcuts(true);
     assert.equal(s.keys.size, 1);

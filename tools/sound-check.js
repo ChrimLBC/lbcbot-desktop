@@ -97,6 +97,14 @@ function standIn() {
         await page.locator('#snd-first').click();
         await page.keyboard.type('Spyro / AmaRec');
         check('the setup now: its default, calls and apps', [await field('Default output').inputValue(), await field('Calls').inputValue(), await page.locator('.snd-app__name').allTextContents()].map((v) => (Array.isArray(v) ? v : v.slice(-2, -1))), ['1', '2', ['Google Chrome', 'OBS Studio', 'Spotify']]);
+        // An app opened, and headphones connected, while the editor is open: there to pick; one gone again isn't.
+        const reread = async () => { await page.evaluate(() => window.dispatchEvent(new Event('focus'))); await page.waitForTimeout(150); };
+        await page.locator('#snd-name').focus();
+        await app.evaluate(() => { global.__soundHelper.apps.push({ exe: 'new.exe', name: 'New Game', device: null, volume: 1 }); global.__soundHelper.devices[2].connected = true; });
+        await reread();
+        check('opened since: in the lists', [await page.locator('.snd-add option[value="new.exe"]').count(), await page.locator('.snd-edit optgroup').count(), await page.evaluate(() => document.activeElement.id)], [1, 0, 'snd-name']);
+        await app.evaluate(() => { global.__soundHelper.apps.pop(); global.__soundHelper.devices[2].connected = false; });
+        await reread();
         await page.locator('.snd-add').selectOption('discord.exe');
         await shot('2-editor');
         await page.getByLabel('Set app volumes too').check();
