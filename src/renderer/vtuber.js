@@ -14,6 +14,7 @@
  * until the new one takes over (the camera isn't stopped).
  */
 import { makeFaceTracker } from '../shared/tracker/faceTracker.js';
+import { prettyKeys as pretty, readKeys } from './keys.js';
 import { initCaptureCard } from './vtuberCaptureCard.js';
 import { readingOf } from './vtuberReading.js';
 
@@ -498,32 +499,7 @@ async function calibrate() {
 }
 
 const MAC = () => state.platform === 'darwin';
-
-/** A shortcut as the keyboard shows it: ⌃⇧1 on a Mac, Ctrl+Shift+1 elsewhere. */
-function prettyKeys(accel) {
-    if (!accel) return '';
-    const mac = MAC();
-    const names = mac
-        ? { Control: '⌃', Ctrl: '⌃', Alt: '⌥', Option: '⌥', Shift: '⇧', Command: '⌘', Cmd: '⌘', Super: '⌘', Meta: '⌘' }
-        : { Control: 'Ctrl', Ctrl: 'Ctrl', Alt: 'Alt', Shift: 'Shift', Super: 'Win', Meta: 'Win', Command: 'Win' };
-    const parts = accel.split('+').map((p) => names[p] || (/^num\d$/.test(p) ? `Num${p.slice(3)}` : p));
-    return parts.join(mac ? '' : '+');
-}
-
-/** The key Electron names, from where it is on the keyboard (not what it types, which Shift changes). */
-function keyOf(e) {
-    const c = e.code || '';
-    if (/^Digit\d$/.test(c)) return c.slice(5);
-    if (/^Key[A-Z]$/.test(c)) return c.slice(3);
-    if (/^F(?:[1-9]|1\d|2[0-4])$/.test(c)) return c;
-    if (/^Numpad\d$/.test(c)) return `num${c.slice(6)}`;
-    const named = {
-        Space: 'Space', Tab: 'Tab', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', Home: 'Home', End: 'End',
-        PageUp: 'PageUp', PageDown: 'PageDown', Insert: 'Insert', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
-        Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Backquote: '`', Backslash: '\\',
-    };
-    return named[c] || '';
-}
+const prettyKeys = (accel) => pretty(accel, MAC());
 
 let listening = null; // { mood, chip }
 
@@ -558,18 +534,10 @@ function onKey(e) {
     e.preventDefault();
     e.stopPropagation();
     const { mood, chip } = listening;
-    const mods = [];
-    if (e.ctrlKey) mods.push('Control');
-    if (e.altKey) mods.push('Alt');
-    if (e.shiftKey) mods.push('Shift');
-    if (e.metaKey) mods.push(MAC() ? 'Command' : 'Super');
-    if (e.key === 'Escape' && !mods.length) { endListen(); return; }
-    if ((e.key === 'Backspace' || e.key === 'Delete') && !mods.length) { endListen(); saveKeys(mood, ''); return; }
-    const key = keyOf(e);
-    if (!key) { chip.textContent = mods.length ? `${prettyKeys(`${mods.join('+')}+X`).slice(0, -1)}…` : 'Press keys'; return; }
-    if (!mods.some((m) => m !== 'Shift')) { chip.textContent = MAC() ? 'Add ⌃ ⌥ or ⌘' : 'Add Ctrl or Alt'; return; }
+    const { cancel, accel, hint } = readKeys(e, MAC());
+    if (hint) { chip.textContent = hint; return; }
     endListen();
-    saveKeys(mood, [...mods, key].join('+'));
+    if (!cancel) saveKeys(mood, accel);
 }
 
 /* ---- Painting ---------------------------------------------------------------------------------------------------------------------- */

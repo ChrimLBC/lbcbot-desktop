@@ -66,6 +66,8 @@ const PANE_REFRESH = {
     templates: () => refreshTemplates(),
     overlays: () => refreshOverlays(),
     dashboards: () => refreshDashboards(),
+    // (sound.js, a module, listens.)
+    sound: () => window.dispatchEvent(new Event('sound-pane')),
     settings: () => { refreshPlatforms(); setTimeout(maybeAutoOpenObsAdd); },
 };
 

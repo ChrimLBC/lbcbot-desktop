@@ -55,6 +55,25 @@ game capture first, then a window, a screen or NDI, then a camera or capture car
 nested scene. With none in the scene the background goes just below the front half, and the card says so.
 **The website has to know about halves first:** one that doesn't draws the whole overlay in both.
 
+## Sound (Windows)
+
+Presets of Windows' sound: the default output, the one calls use (Windows keeps it apart), the device each app plays on
+and, if wanted, each app's volume. A click on the Sound page switches, and so do a preset's shortcut (which a Stream Deck
+key can press) and the icon in the notification area, there once a preset exists. "Save current setup" makes a preset of
+how Windows is now.
+
+- **A switch is whole or nothing.** If a device the preset needs isn't connected, it says which and changes nothing.
+- **Every app a preset doesn't list goes back to the default**, if another preset lists it or it has a device of its own.
+- **Closed apps are moved when they open.** Windows only takes an app's device while it runs, so the app looks every 5 s
+  while one is awaited, moves it once and then leaves it alone.
+- **Devices are found by id, then by name:** headphones paired again are a new device to Windows.
+- Presets stay on this computer (`settings.json`).
+
+`src/main/sound.js` is all of the logic. `src/native/sound.cs` is the part that talks to Windows: compiled and run by the
+PowerShell every Windows has, only while it's needed, so there is no native module to build. It uses two undocumented
+Windows interfaces, as EarTrumpet and SoundSwitch do; a Windows update could change them, and the page then says why.
+`tools/sound-check.js` drives the page over a stand-in for Windows' sound.
+
 ## GreenSplit (speedrun timer)
 
 [GreenSplit](https://greensplit.net) is a desktop speedrun timer. Like OBS it runs on the streamer's PC, and like OBS
@@ -311,7 +330,7 @@ download ("cannot be opened"/"not verified"); right-click → Open, or System Se
   Not retried, so it is one per attempt.
 - **GreenSplit's LiveSplit adapter has no authentication** (GreenSplit's design): anything on the machine — or the
   network, with "Allow other devices" on — can drive the timer, with or without this app.
-- **No tray mode** — closing the window quits, so the bridge stops. Fine for "launch it when you stream", wrong for
+- **No tray mode** — the notification-area icon (Sound, above) only switches presets: closing the window quits, so the bridge stops. Fine for "launch it when you stream", wrong for
   "always on".
 - **No audio deck yet.** Browser-based song playback still lives in the website's `/song-queue` tab
   (`BrowserPlayer.js`), and TTS still plays inside the overlay browser source. Owning audio properly is the obvious

@@ -116,6 +116,23 @@ contextBridge.exposeInMainWorld('lbcbot', {
         },
     },
 
+    // The Sound page (main/sound.js), on Windows only: presets of its output devices and volume mixer.
+    sound: process.platform !== 'win32' ? null : {
+        get: () => ipcRenderer.invoke('sound-get'),
+        capture: () => ipcRenderer.invoke('sound-capture'),
+        save: (preset, at) => ipcRenderer.invoke('sound-save', preset, at),
+        remove: (id) => ipcRenderer.invoke('sound-remove', id),
+        use: (id) => ipcRenderer.invoke('sound-use', id),
+        undo: () => ipcRenderer.invoke('sound-undo'),
+        // (While a shortcut is recorded the held ones let go, so its keys reach the page.)
+        holdKeys: (on) => ipcRenderer.invoke('sound-hold-keys', on),
+        onChange: (handler) => {
+            const listener = (_event, status) => handler(status);
+            ipcRenderer.on('sound-status', listener);
+            return () => ipcRenderer.removeListener('sound-status', listener);
+        },
+    },
+
     // Push channels. Each returns an unsubscribe so a re-render cannot stack duplicate listeners.
     onState: (handler) => {
         const listener = (_event, payload) => handler(payload);

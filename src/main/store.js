@@ -80,6 +80,8 @@ const DEFAULTS = {
      * through saveVtuber.
      */
     vtuber: {},
+    /** The Sound page (sound.js): `{ presets, used, waiting }`, this computer's devices and apps. Sent nowhere; written only through saveSound. */
+    sound: {},
     /** The app's test tools (CAP-2): the VTuber page's Capture card. Off until switched on in Settings, on this machine. */
     testTools: false,
 };
@@ -87,7 +89,7 @@ const DEFAULTS = {
 /** Keys only this module writes: a renderer's settings patch never reaches them, and `settings()` never answers them. */
 const PRIVATE = ['credential', 'obsPassword', 'obsPasswords', 'greensplitToken', 'accounts', 'activeAccount'];
 /** Keys a renderer may read but not write: they change only through their own calls. */
-const LOCKED = ['obsConnections', 'vtuber', 'capture'];
+const LOCKED = ['obsConnections', 'vtuber', 'capture', 'sound'];
 const without = (object, keys) => Object.fromEntries(Object.entries(object || {}).filter(([key]) => !keys.includes(key)));
 
 let cache = null;
@@ -276,6 +278,17 @@ module.exports = {
     saveCapture(patch) {
         read();
         cache.capture = { ...(cache.capture || {}), ...patch };
+        write();
+    },
+
+    /** The Sound page's presets, as saved (sound.js reads them checked). */
+    sound() {
+        return read().sound || {};
+    },
+
+    saveSound(value) {
+        read();
+        cache.sound = value;
         write();
     },
 

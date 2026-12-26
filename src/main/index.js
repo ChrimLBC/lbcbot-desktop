@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, shell, screen, session, desktopCapturer, systemPreferences, globalShortcut, webContents, MessageChannelMain, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, screen, session, desktopCapturer, systemPreferences, globalShortcut, webContents, MessageChannelMain, powerSaveBlocker, Tray, Menu, nativeImage } = require('electron');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const store = require('./store');
@@ -19,6 +19,7 @@ const { launchUpdate, markStore, readPendingCache } = require('./updateLaunch');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { Vtuber, followingOf } = require('./vtuber');
+const { SoundPresets, SoundHelper } = require('./sound');
 const { RECORD_DIR } = require('./vtuberRecord');
 const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage, cleanPrefs, prefsOut } = require('./vtuberCapture');
 const { CaptureReport } = require('./vtuberCaptureReport');
@@ -101,6 +102,9 @@ let captureBadge = false, captureAwake = false;
 let lbcbot = null;
 /** The VTuber page's main half (vtuber.js): its frames to OBS, its hotkeys, its saved settings. */
 let vtuber = null;
+/** The Sound page's presets and their icon in the notification area: Windows only. */
+let sound = null;
+let soundTray = null;
 /** VTuber capture's recording engine (vtuberCapture.js): one session at a time, in its own hidden window. CAP-2's card drives it from main. */
 let capture = null, captureReport = null, quitAfterCapture = false;
 /** Where the sessions are kept (the recorder's root; CAP-7p's phone videos go into the same folders). */
@@ -255,6 +259,22 @@ let updatingWindow = null;
 let appStarted = false;
 
 /**
+ * The window in front: the app's own, or the updating one during the launch check. With the app's window closed and a
+ * dashboard still open, it is opened again, as the dock's activate does.
+ */
+function showApp() {
+    const live = (w) => (w && !w.isDestroyed() ? w : null);
+    const win = live(mainWindow) || live(updatingWindow);
+    if (!win) {
+        if (appStarted && !isQuitting) createWindow();
+        return;
+    }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+}
+
+/**
  * UPD-1: an update downloaded last time installs now, before anything else starts — never as the app closes (see
  * updateLaunch.js for why). Only on a copy that installs its own updates (Windows, a Linux AppImage), and only with a mark.
  *
@@ -268,19 +288,7 @@ async function updateBeforeOpening() {
         app.quit();
         return { stop: true };
     }
-    app.on('second-instance', () => {
-        // The window in front: the app's own, or the updating one during the launch check. With the app's window closed
-        // and a dashboard still open, a launch opens it again, as the dock's activate does.
-        const live = (w) => (w && !w.isDestroyed() ? w : null);
-        const win = live(mainWindow) || live(updatingWindow);
-        if (!win) {
-            if (appStarted && !isQuitting) createWindow();
-            return;
-        }
-        if (win.isMinimized()) win.restore();
-        win.show();
-        win.focus();
-    });
+    app.on('second-instance', showApp);
     const marks = markStore(app.getPath('userData'));
     if (!marks.exists()) return { stop: false };
     // eslint-disable-next-line global-require
@@ -603,6 +611,41 @@ function testShortcuts() {
         register: (accel, fn) => (held.has(accel) ? false : (held.set(accel, fn), true)),
         unregister: (accel) => { held.delete(accel); },
     };
+}
+
+/** Test mode's Windows: the check's own (`global.__soundHelper`), so a check run never moves the sound of whoever is using this computer. */
+const testSound = () => ({
+    ask: async (op, more) => { if (!global.__soundHelper) throw new Error('No sound in a test run.'); return global.__soundHelper.ask(op, more); },
+    stop: () => {},
+});
+
+/** The Sound page's presets in the notification area (Windows), once there is one: a click switches. */
+function showSoundTray() {
+    const { presets, inUse, waiting } = sound.status;
+    if (!presets.length || isQuitting) {
+        if (soundTray) soundTray.destroy();
+        soundTray = null;
+        return;
+    }
+    const menu = [
+        ...presets.map((p) => ({
+            // (An & would underline the letter after it.)
+            label: p.name.replace(/&/g, '&&'), type: 'checkbox', checked: p.id === inUse,
+            click: () => { sound.use(p.id, { loud: true }).then(showSoundTray); },
+        })),
+        { type: 'separator' },
+        { label: 'Open LBCBot', click: showApp },
+        { label: 'Quit', click: () => app.quit() },
+    ];
+    // (A check run has no icon on screen: it reads the menu.)
+    if (TEST.hidden) { global.__soundTray = menu; return; }
+    if (!soundTray) {
+        soundTray = new Tray(nativeImage.createFromPath(APP_ICON).resize({ width: 32, height: 32, quality: 'best' }));
+        soundTray.on('click', () => soundTray.popUpContextMenu());
+    }
+    const used = presets.find((p) => p.id === inUse);
+    soundTray.setToolTip(`LBCBot${used ? `: ${used.name}` : ''}${waiting.length ? ' (waiting for an app to open)' : ''}`.slice(0, 120));
+    soundTray.setContextMenu(Menu.buildFromTemplate(menu));
 }
 
 /**
@@ -1575,6 +1618,7 @@ function buildServices() {
     // The VTuber page's frames go out through the OBS connections above (vtuber.js), to the overlays that follow a face. Its record (the
     // last 2 minutes, saved on a press) goes to the app's own data folder, never to a path the page names.
     const recordDir = path.join(app.getPath('userData'), RECORD_DIR);
+    const shortcuts = TEST.hidden ? testShortcuts() : globalShortcut;
     vtuber = new Vtuber({
         record: {
             dir: recordDir,
@@ -1594,12 +1638,24 @@ function buildServices() {
             const result = await lbcbot.getOverlays();
             return result.ok ? followingOf(result.data) : null;
         },
-        shortcuts: TEST.hidden ? testShortcuts() : globalShortcut,
+        shortcuts,
         load: () => store.vtuber(),
         save: (value) => store.saveVtuber(value),
         onStatus: (status) => send('vtuber-status', status),
         onLog: log,
     });
+
+    if (process.platform === 'win32') {
+        sound = new SoundPresets({
+            helper: TEST.hidden ? testSound() : new SoundHelper({ onLog: log }),
+            load: () => store.sound(),
+            save: (value) => store.saveSound(value),
+            shortcuts,
+            onChange: () => { send('sound-status', sound.status); showSoundTray(); },
+            tell: (title, content) => { if (soundTray) soundTray.displayBalloon({ title, content, iconType: 'warning' }); },
+            onLog: log,
+        });
+    }
 
     greensplit = new GreenSplitBridge({
         settings: () => store.settings(),
@@ -2088,7 +2144,22 @@ function registerIpc() {
     });
     ipcMain.handle('vtuber-refresh', async (event) => (fromOwnWindow(event) ? vtuber.refresh() : null));
     ipcMain.handle('vtuber-mood', async (event, mood) => (fromOwnWindow(event) ? vtuber.pressMood(mood) : null));
-    ipcMain.handle('vtuber-hold-keys', async (event, on) => (fromOwnWindow(event) ? vtuber.holdKeys(on === true) : null));
+    // (Either page recording a shortcut: both let theirs go.)
+    const holdKeys = (on) => {
+        if (sound) sound.holdShortcuts(on === true);
+        return vtuber.holdKeys(on === true);
+    };
+    ipcMain.handle('vtuber-hold-keys', async (event, on) => (fromOwnWindow(event) ? holdKeys(on) : null));
+    if (sound) {
+        const handleSound = (channel, answer) => ipcMain.handle(channel, async (event, ...args) => (fromOwnWindow(event) ? answer(...args) : null));
+        handleSound('sound-get', () => sound.read());
+        handleSound('sound-capture', () => sound.capture());
+        handleSound('sound-save', (preset, at) => sound.put(preset, Number.isInteger(at) && at >= 0 ? at : null));
+        handleSound('sound-remove', (id) => sound.remove(String(id)));
+        handleSound('sound-use', (id) => sound.use(String(id)));
+        handleSound('sound-undo', () => sound.undo());
+        handleSound('sound-hold-keys', async (on) => { await holdKeys(on); return sound.status; });
+    }
     ipcMain.handle('vtuber-camera-settings', async (event) => {
         const url = CAMERA_SETTINGS[process.platform];
         if (fromOwnWindow(event) && url) await shell.openExternal(url);
@@ -2355,6 +2426,10 @@ app.whenReady().then(async () => {
     watchTwitchSessionCookie();
     createWindow();
     appStarted = true;
+    if (sound) {
+        sound.start();
+        showSoundTray();
+    }
     if (launch.window) {
         // The updating window goes once the app's own window has its page (or after 5 s): never a moment with neither.
         const splash = launch.window;
@@ -2434,6 +2509,8 @@ app.on('before-quit', (event) => {
 // (The VTuber page's hotkeys are the system's while it tracks: given back on the way out, whatever stopped it.)
 app.on('will-quit', () => {
     if (vtuber) vtuber.stop();
+    if (sound) sound.stop();
+    if (soundTray) soundTray.destroy();
     globalShortcut.unregisterAll();
 });
 

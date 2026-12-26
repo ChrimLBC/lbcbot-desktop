@@ -6,7 +6,8 @@
  * Every file under `src/` is written to `.pack/src/`, and `build.files` packs that folder as `src/` in place of the source. Each `.js` goes
  * through esbuild's `transform` on its own, never a bundle: `require` paths, `__dirname`, the HTML's `<script>` tags and the preloads all
  * stay exactly where they were, and top-level names are left alone (esbuild renames only inside a file's own scopes when no format is
- * set), so a renderer's classic scripts still share their globals. Everything that isn't `.js` is copied as it is; a `.map` is never copied.
+ * set), so a renderer's classic scripts still share their globals. Everything that isn't `.js` is copied as it is (`src/native/sound.cs`
+ * without its comments); a `.map` is never copied.
  *
  * `src/` itself is never touched, so a build can't leave a minified working tree behind. `tools/` and `test/` aren't in `build.files` and
  * never reach the package.
@@ -42,6 +43,9 @@ function minifySource(code, file) {
     }).code;
 }
 
+/** C# without its comments and blank lines. (A `//` inside a string isn't told apart: sound.cs has none.) */
+const stripCSharp = (code) => code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '').replace(/^\s*\n/gm, '');
+
 function minifyTree({ src = SRC, out = OUT } = {}) {
     fs.rmSync(out, { recursive: true, force: true });
     let minified = 0;
@@ -61,7 +65,8 @@ function minifyTree({ src = SRC, out = OUT } = {}) {
             before += Buffer.byteLength(code);
             after += Buffer.byteLength(small);
         } else {
-            fs.copyFileSync(from, to);
+            if (rel.endsWith('.cs')) fs.writeFileSync(to, stripCSharp(fs.readFileSync(from, 'utf8')));
+            else fs.copyFileSync(from, to);
             copied += 1;
         }
     }
