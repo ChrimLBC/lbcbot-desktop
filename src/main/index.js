@@ -188,7 +188,10 @@ function createWindow() {
     mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
     mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     // (A page that crashed has no camera: its hotkeys and OBS listeners let go, as on close. Loaded again, it starts stopped.)
+    // (One gone while it recorded a shortcut can't ask for the Sound page's back.)
+    const keysBack = () => { if (sound) sound.holdShortcuts(true); };
     mainWindow.webContents.on('render-process-gone', () => {
+        keysBack();
         if (vtuber) vtuber.stop();
         // (A capture session is shown only by this page: with it gone, the session stops (CAP-2).)
         if (capture && capture.s) capture.stop('the app window crashed');
@@ -197,10 +200,12 @@ function createWindow() {
     // (A new page in the window, once it has happened: 'did-navigate' is the main frame's, and comes after will-navigate's refusals, so a
     // navigation turned away never stops a recording; a hash change is did-navigate-in-page, not this.)
     mainWindow.webContents.on('did-navigate', () => {
+        keysBack();
         if (capture && capture.s) capture.stop('the app window reloaded');
     });
     mainWindow.on('closed', () => {
         mainWindow = null;
+        if (!isQuitting) keysBack();
         // (A capture session goes with the app's window: its hidden window would keep the app open.)
         if (capture) capture.stop('main window closed');
         // (The page's camera went with it: its hotkeys and OBS listeners go too.)

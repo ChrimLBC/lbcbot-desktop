@@ -24,8 +24,13 @@ let listening = null; // the shortcut button recording
 const rows = new Map();
 
 const devices = () => (data.windows ? data.windows.devices : []);
-/** Whether a preset's device is there now (paired again, headphones are a new device with the same name). Unknown counts as there. */
-const isHere = (device) => !device || !data.windows || devices().some((d) => d.connected && (d.id === device.id || d.name === device.name));
+/** Whether a preset's device is there now, as main finds it (findDevice). Unknown counts as there. */
+function isHere(device) {
+    if (!device || !data.windows) return true;
+    const byId = devices().find((d) => d.id === device.id);
+    const alike = devices().filter((d) => d.name === device.name);
+    return byId ? byId.connected : alike.length === 1 && alike[0].connected;
+}
 const presetOf = (id) => data.presets.find((p) => p.id === id);
 
 function summaryOf(p) {
@@ -37,12 +42,16 @@ function summaryOf(p) {
 /* ---- Reading and changing --------------------------------------------------------------------------------------------------------- */
 
 async function read() {
+    const had = JSON.stringify(data.windows);
     data = await api.get() || data;
     render();
+    // (An app opened or headphones connected while the editor is open: there to pick at once.)
+    if (editing && !listening && JSON.stringify(data.windows) !== had) redrawEditor();
 }
 
 async function use(id) {
     if (switching) return;
+    const { name } = presetOf(id);
     switching = id;
     refused = null;
     note = null;
@@ -52,7 +61,7 @@ async function use(id) {
     switching = null;
     if (!result.ok) refused = { id, error: result.error };
     else {
-        const text = result.failed.length ? `Couldn’t move ${result.failed.join(', ')}. Everything else switched.` : `Switched to ${presetOf(id).name}.`;
+        const text = result.failed.length ? `Couldn’t move ${result.failed.join(', ')}. Everything else switched.` : `Switched to ${name}.`;
         note = { text, bad: result.failed.length > 0, undo: () => api.undo() };
     }
     await read();
@@ -82,7 +91,8 @@ async function runUndo() {
     note = null;
     refused = null;
     const result = await undo();
-    if (result && !result.ok) note = { text: result.error, bad: true };
+    if (result && !result.ok) note = { text: result.error, bad: true, undo };
+    else if (result && result.failed && result.failed.length) note = { text: `Couldn’t move ${result.failed.join(', ')} back. Everything else is.`, bad: true };
     await read();
 }
 
@@ -237,6 +247,18 @@ function deviceSelect(chosen, none, onPick) {
     return select;
 }
 
+/** Drawn again as it is, whatever had the keyboard keeping it. */
+function redrawEditor() {
+    const all = () => [...editing.node.querySelectorAll('input, select, button')];
+    const at = all().indexOf(document.activeElement);
+    const caret = at >= 0 && document.activeElement.type === 'text' ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
+    drawEditor();
+    const node = all()[at];
+    if (!node) return;
+    node.focus();
+    if (caret) node.setSelectionRange(...caret);
+}
+
 function drawEditor() {
     const { draft, node } = editing;
     node.textContent = '';
@@ -366,6 +388,7 @@ if (api) {
     el('snd-undo').addEventListener('click', runUndo);
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', endListen);
+    window.addEventListener('beforeunload', () => { save(); });
     document.addEventListener('click', (e) => { if (listening && !listening.contains(e.target)) endListen(); }, true);
     // Opened, or come back to: a device may have been connected, or an app opened, since.
     window.addEventListener('sound-pane', read);

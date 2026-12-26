@@ -86,16 +86,17 @@ function presetFromState(state, name) {
     });
 }
 
-/** The device as Windows has it now: by its id, or, for headphones paired again since, by its name. */
+/** The device as Windows has it now: by its id, or, for one Windows no longer knows (headphones paired again), the only one of its name. */
 function findDevice(state, device) {
     const byId = state.devices.find((d) => d.id === device.id);
-    if (byId && byId.connected) return byId;
-    return state.devices.find((d) => d.connected && d.name === device.name) || byId || null;
+    if (byId) return byId;
+    const named = state.devices.filter((d) => d.name === device.name);
+    return named.length === 1 ? named[0] : null;
 }
 
 /**
  * What using `preset` takes: `{ missing: [names] }` when a device it needs isn't connected, or
- * `{ defaults, targets: [{ exe, name, device (an id, or null), volume (or null) }] }`. `known`: the other presets, whose apps go back to the default.
+ * `{ defaults, targets: [{ exe, name, device (or null), volume (or null) }] }`. `known`: more apps that go back to the default when it doesn't list them.
  */
 function planFor(preset, state, known = []) {
     const missing = new Set();
@@ -103,20 +104,20 @@ function planFor(preset, state, known = []) {
         if (!device) return null;
         const found = findDevice(state, device);
         if (!found || !found.connected) { missing.add(shortName(device.name)); return null; }
-        return found.id;
+        return named(found.id, found.name);
     };
     const output = idOf(preset.output);
     const calls = preset.calls ? idOf(preset.calls) : output;
     const targets = preset.apps.map((a) => ({ exe: a.exe, name: a.name, device: idOf(a.device), volume: preset.volumes ? a.volume : null }));
     if (missing.size) return { missing: [...missing] };
     const listed = new Set(targets.map((t) => t.exe));
-    const others = [...state.apps.filter((a) => a.device), ...known.flatMap((p) => p.apps)];
+    const others = [...state.apps.filter((a) => a.device), ...known];
     for (const a of others) {
         if (listed.has(a.exe)) continue;
         listed.add(a.exe);
         targets.push({ exe: a.exe, name: a.name, device: null, volume: null });
     }
-    return { defaults: { console: output, multimedia: output, communications: calls }, targets };
+    return { defaults: { console: output.id, multimedia: output.id, communications: calls.id }, targets };
 }
 
 const list = (names) => (names.length < 3 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
@@ -220,7 +221,7 @@ class SoundHelper {
 // ---- The presets ------------------------------------------------------------------------------------------------------
 
 /**
- * `load()`/`save(value)`: `{ presets, used, waiting }`, this machine's. `shortcuts`: Electron's globalShortcut. `onChange()`: something the
+ * `load()`/`save(value)`: `{ presets, used, waiting, sent }`, this machine's. `shortcuts`: Electron's globalShortcut. `onChange()`: something the
  * page or the tray shows has changed. `tell(title, body)`: a word for someone whose window isn't in front.
  */
 class SoundPresets {
@@ -230,18 +231,22 @@ class SoundPresets {
         this.presets = cleanPresets(kept.presets);
         /** The preset last used, as it was then: `{ id, was }`. Changed since, it's no longer the one in use. */
         this.used = kept.used && typeof kept.used === 'object' ? { id: String(kept.used.id), was: String(kept.used.was) } : null;
-        /** The apps still to be moved once they open: `[{ exe, name, device, volume, moved }]`. */
-        this.waiting = (Array.isArray(kept.waiting) ? kept.waiting : []).filter((w) => w && EXE.test(w.exe || '') && (w.device === null || DEVICE_ID.test(w.device || '')))
-            .map((w) => ({ exe: w.exe, name: text(w.name, 120), device: w.device, volume: typeof w.volume === 'number' ? w.volume : null, moved: w.moved === true }));
+        const apps = (raw) => (Array.isArray(raw) ? raw : []).filter((a) => a && EXE.test(a.exe || ''));
+        /** The apps the preset in use has still to move, once they open: `[{ exe, name, device, volume, moved }]`. */
+        this.waiting = apps(kept.waiting)
+            .map((w) => ({ exe: w.exe, name: text(w.name, 120), device: cleanDevice(w.device), volume: typeof w.volume === 'number' ? w.volume : null, moved: w.moved === true }));
+        /** The apps given a device of their own: Windows keeps it, so they're known even once closed and in no preset. exe → name. */
+        this.sent = new Map(apps(kept.sent).map((a) => [a.exe, text(a.name, 120)]));
         this.before = null; // what Undo puts back
         this.busy = Promise.resolve();
         this.timer = null;
         this.held = [];
+        this.recording = false; // the page records a shortcut
         this.taken = new Set();
     }
 
     start() {
-        this.holdShortcuts(true);
+        this.registerShortcuts();
         this.watch();
     }
 
@@ -253,8 +258,9 @@ class SoundPresets {
     }
 
     keep() {
-        this.save({ presets: this.presets, used: this.used, waiting: this.waiting });
+        this.save({ presets: this.presets, used: this.used, waiting: this.waiting, sent: [...this.sent].map(([exe, name]) => ({ exe, name })) });
         this.onChange();
+        this.watch();
     }
 
     /** One change to Windows at a time, in the order asked. */
@@ -264,12 +270,22 @@ class SoundPresets {
         return done;
     }
 
-    get status() {
+    /** The preset in use: the last one switched to, unless it was changed or deleted since. */
+    get inUse() {
         const used = this.used && this.presets.find((p) => p.id === this.used.id);
+        return used && lookOf(used) === this.used.was ? used : null;
+    }
+
+    /** What is still to be moved. (Kept while its preset is changed or deleted, for when that's undone; the next switch replaces it.) */
+    get awaited() {
+        return this.inUse ? this.waiting : [];
+    }
+
+    get status() {
         return {
             presets: this.presets,
-            inUse: used && lookOf(used) === this.used.was ? used.id : null,
-            waiting: this.waiting.filter((w) => !w.moved && w.device).map((w) => w.name),
+            inUse: this.inUse && this.inUse.id,
+            waiting: this.awaited.filter((w) => !w.moved && w.device).map((w) => w.name),
             taken: [...this.taken],
             canUndo: !!this.before,
         };
@@ -302,6 +318,8 @@ class SoundPresets {
             if (!preset) return { ok: false, error: 'Windows has no sound output right now.' };
             this.presets = [...this.presets, preset];
             this.used = { id: preset.id, was: lookOf(preset) };
+            this.waiting = [];
+            for (const a of preset.apps) this.sent.set(a.exe, a.name);
             this.keep();
             return { ok: true, id: preset.id };
         } catch (e) {
@@ -317,7 +335,7 @@ class SoundPresets {
         if (i < 0 && (at === null || this.presets.length >= MAX_PRESETS)) return { ok: false, error: 'That preset is gone.' };
         const others = this.presets.map((p) => (preset.shortcut && p.id !== preset.id && p.shortcut === preset.shortcut ? { ...p, shortcut: '' } : p));
         this.presets = i < 0 ? [...others.slice(0, at), preset, ...others.slice(at)] : others.map((p, k) => (k === i ? preset : p));
-        this.holdShortcuts(true);
+        this.registerShortcuts();
         this.keep();
         return { ok: true, preset };
     }
@@ -327,7 +345,7 @@ class SoundPresets {
         if (at < 0) return { ok: false };
         const [preset] = this.presets.slice(at, at + 1);
         this.presets = this.presets.filter((p) => p.id !== id);
-        this.holdShortcuts(true);
+        this.registerShortcuts();
         this.keep();
         return { ok: true, preset, at };
     }
@@ -347,7 +365,7 @@ class SoundPresets {
 
     async change(preset) {
         const state = await this.helper.ask('state');
-        const plan = planFor(preset, state, this.presets);
+        const plan = planFor(preset, state, [...this.presets.flatMap((p) => p.apps), ...[...this.sent].map(([exe, name]) => ({ exe, name }))]);
         if (plan.missing) return { ok: false, error: `${list(plan.missing)} ${plan.missing.length > 1 ? 'aren’t' : 'isn’t'} connected. Nothing was changed.` };
         const before = { defaults: state.defaults, apps: [], waiting: this.waiting, used: this.used };
         const failed = [];
@@ -358,14 +376,14 @@ class SoundPresets {
             for (const t of plan.targets) {
                 const app = state.apps.find((a) => a.exe === t.exe);
                 if (!running.has(t.exe)) { waiting.push({ ...t, moved: false }); continue; }
-                const was = { exe: t.exe, device: app ? app.device : null, volume: app && t.volume !== null && app.volume >= 0 ? app.volume : null };
+                const was = { exe: t.exe, name: t.name, device: app && app.device ? named(app.device, '') : null, volume: app && t.volume !== null && app.volume >= 0 ? app.volume : null };
                 before.apps.push(was);
                 // (Already there: left alone, so its sound doesn't skip.)
-                if (app && app.device === t.device) continue;
+                if (app && app.device === (t.device && t.device.id)) continue;
                 const moved = await this.route(t);
                 if (!moved) failed.push(t.name);
                 // (One with no sound open isn't among the state's apps: where it went is known only now.)
-                else if (!app) was.device = moved.was || null;
+                else if (!app && moved.was) was.device = named(moved.was, '');
             }
             await this.helper.ask('defaults', plan.defaults);
         } catch (e) {
@@ -377,15 +395,17 @@ class SoundPresets {
         this.waiting = waiting;
         await this.setVolumes(plan.targets.filter((t) => t.volume !== null && running.has(t.exe)));
         this.keep();
-        this.watch();
         return { ok: true, failed, waiting: this.status.waiting };
     }
 
     /** Send an app to a device (null: the default). Null when Windows wouldn't, or it isn't open. */
-    async route({ exe, device }) {
+    async route({ exe, name, device }) {
         try {
-            const said = await this.helper.ask('route', { exe, device });
-            return said.count > 0 ? said : null;
+            const said = await this.helper.ask('route', { exe, device: device && device.id });
+            if (!said.count) return null;
+            if (device) this.sent.set(exe, name);
+            else this.sent.delete(exe);
+            return said;
         } catch { return null; }
     }
 
@@ -403,7 +423,7 @@ class SoundPresets {
     /** Whether the app has its sound open on the device it was sent to. */
     sounds(state, { exe, device }) {
         const app = state.apps.find((a) => a.exe === exe);
-        return !!app && app.on.includes(device || state.defaults.multimedia);
+        return !!app && app.on.includes(device ? device.id : state.defaults.multimedia);
     }
 
     /** Put Windows back as it was before the last switch. */
@@ -411,24 +431,25 @@ class SoundPresets {
         return this.turn(async () => {
             const { before } = this;
             if (!before) return { ok: false, error: 'Nothing to undo.' };
-            this.before = null;
             try {
-                await this.restore(before, true);
+                const failed = await this.restore(before, true);
+                this.before = null;
+                this.used = before.used;
+                this.waiting = before.waiting;
                 this.onLog('Sound: put back as it was.');
-                return { ok: true };
+                return { ok: true, failed };
             } catch (e) {
                 return { ok: false, error: e.message };
             } finally {
-                this.used = before.used;
-                this.waiting = before.waiting;
                 this.keep();
-                this.watch();
             }
         });
     }
 
+    /** Answers the names of the apps that couldn't be put back (closed since, say). */
     async restore(before, volumes) {
-        for (const a of before.apps) await this.route(a);
+        const failed = [];
+        for (const a of before.apps) if (!(await this.route(a))) failed.push(a.name);
         const { devices } = await this.helper.ask('state');
         // (One unplugged since can't be the default again.)
         const back = Object.fromEntries(Object.entries(before.defaults).filter(([, id]) => id && devices.some((d) => d.id === id && d.connected)));
@@ -436,12 +457,13 @@ class SoundPresets {
         const loud = volumes ? before.apps.filter((a) => a.volume !== null) : [];
         if (loud.length) await this.wait(SETTLE_MS);
         for (const a of loud) await this.helper.ask('volume', { exe: a.exe, volume: a.volume });
+        return failed;
     }
 
     /** While apps are still to be moved, look every few seconds whether one has opened. Each is moved once: changed by hand after, it stays. */
     watch() {
         clearTimeout(this.timer);
-        if (this.stopped || !this.waiting.length) return;
+        if (this.stopped || !this.awaited.length) return;
         this.timer = setTimeout(() => { this.turn(() => this.look()).catch(() => {}).then(() => this.watch()); }, WATCH_MS);
         if (this.timer.unref) this.timer.unref();
     }
@@ -451,14 +473,23 @@ class SoundPresets {
         const running = new Set(state.running);
         const still = [];
         let changed = false;
-        for (const w of this.waiting) {
-            if (!running.has(w.exe)) { still.push(w); continue; }
+        for (const w of this.awaited) {
+            const app = state.apps.find((a) => a.exe === w.exe);
+            const device = w.device && findDevice(state, w.device);
+            if (!running.has(w.exe) || (w.device && !(device && device.connected))) { still.push(w); continue; }
+            const to = { ...w, device: device && named(device.id, device.name) };
             if (!w.moved) {
-                const app = state.apps.find((a) => a.exe === w.exe);
-                if (!(app && app.device === w.device) && !(await this.route(w))) { still.push(w); continue; }
+                let was = app ? app.device : null;
+                if (!app || was !== (device && device.id)) {
+                    const said = await this.route(to);
+                    if (!said) { still.push(w); continue; }
+                    if (!app) was = said.was;
+                }
+                this.undoes(w, { device: was ? named(was, '') : null });
                 changed = true;
-                if (w.volume !== null) still.push({ ...w, moved: true });
-            } else if (this.sounds(state, w)) {
+                if (w.volume !== null) still.push({ ...to, moved: true });
+            } else if (this.sounds(state, to)) {
+                if (app.volume >= 0) this.undoes(w, { volume: app.volume });
                 await this.helper.ask('volume', { exe: w.exe, volume: w.volume });
                 changed = true;
             } else still.push(w);
@@ -466,12 +497,25 @@ class SoundPresets {
         if (changed) { this.waiting = still; this.keep(); }
     }
 
-    /** Hold the presets' shortcuts (or let them go, while the page records one). */
+    /** An app moved after the switch: Undo puts it back too, as it was found. */
+    undoes({ exe, name }, was) {
+        if (!this.before) return;
+        const kept = this.before.apps.find((a) => a.exe === exe);
+        if (!kept) this.before.apps.push({ exe, name, device: null, volume: null, ...was });
+        else if ('volume' in was && kept.volume === null) kept.volume = was.volume;
+    }
+
+    /** Hold the presets' shortcuts, or let them go while the page records one: its keys must reach it, whatever is saved meanwhile. */
     holdShortcuts(on) {
+        this.recording = !on;
+        this.registerShortcuts();
+    }
+
+    registerShortcuts() {
         for (const accel of this.held) { try { this.shortcuts.unregister(accel); } catch { /* gone already */ } }
         this.held = [];
         this.taken.clear();
-        if (!on) return;
+        if (this.recording) return;
         for (const p of this.presets) {
             if (!p.shortcut) continue;
             let ok = false;

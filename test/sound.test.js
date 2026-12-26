@@ -81,7 +81,10 @@ test('a device that is off: nothing changes and it says which; paired again, its
     await s.turn(() => {});
     assert.equal(s.told, 'P wasn’t used: WH-1000XM4 isn’t connected. Nothing was changed.');
     assert.deepEqual(w.log, []);
+    // (Another output of the same name is not it, while Windows still lists the one it was made with.)
     w.devices.push({ id: id(4), name: headphones.name, connected: true });
+    assert.equal((await s.use(p)).ok, false);
+    w.devices.splice(2, 1);
     assert.equal((await s.use(p)).ok, true);
     assert.equal(appOf(w, 'chrome.exe').device, id(4));
 });
@@ -115,6 +118,52 @@ test('an app that is closed is moved once when it opens, its volume once it play
     s.stop(); again.stop();
 });
 
+test('an app moved as it opened: to headphones paired again, back with Undo, and not for a preset that is gone', async () => {
+    const w = windows(), s = sound(w);
+    w.devices[2].connected = true;
+    const p = add(s, { volumes: true, apps: [{ exe: 'discord.exe', name: 'Discord', device: headphones, volume: 0.4 }] });
+    await s.use(p);
+    w.devices[2] = { ...headphones, id: id(4), connected: false };
+    w.apps.push({ exe: 'discord.exe', name: 'Discord', device: null, volume: 1 });
+    await s.look();
+    assert.equal(appOf(w, 'discord.exe').device, null);
+    w.devices[2].connected = true;
+    const gone = s.remove(p);
+    await s.look();
+    assert.equal(appOf(w, 'discord.exe').device, null);
+    s.put(gone.preset, gone.at);
+    await s.look(); await s.look();
+    assert.deepEqual([appOf(w, 'discord.exe').device, appOf(w, 'discord.exe').volume], [id(4), 0.4]);
+    assert.deepEqual(await s.undo(), { ok: true, failed: [] });
+    assert.deepEqual([appOf(w, 'discord.exe').device, appOf(w, 'discord.exe').volume], [null, 1]);
+    s.stop();
+});
+
+test('an app sent somewhere by a preset since deleted goes back to the default with the next one, closed or not', async () => {
+    const w = windows(), s = sound(w);
+    const a = add(s, { apps: [{ exe: 'chrome.exe', device: monitor }] }), b = add(s, { name: 'Q' });
+    await s.use(a);
+    s.remove(a);
+    const [chrome] = w.apps.splice(1, 1);
+    await s.use(b);
+    w.apps.push(chrome);
+    await s.look();
+    assert.equal(chrome.device, null);
+    s.stop();
+});
+
+test('an Undo Windows refuses can be tried again', async () => {
+    const w = windows(), s = sound(w);
+    const p = add(s, {});
+    await s.use(p);
+    w.broken = true;
+    assert.equal((await s.undo()).ok, false);
+    assert.equal(s.status.inUse, p);
+    w.broken = false;
+    assert.equal((await s.undo()).ok, true);
+    assert.deepEqual(w.defaults, windows().defaults);
+});
+
 test('a shortcut switches, is one preset’s only, and says when another app has it', async () => {
     const w = windows(), s = sound(w);
     const a = add(s, { shortcut: 'Control+Alt+1' }), b = add(s, { name: 'Q', output: monitor, shortcut: 'Control+Alt+1' });
@@ -125,7 +174,10 @@ test('a shortcut switches, is one preset’s only, and says when another app has
     s.put({ ...s.presets[0], shortcut: 'Alt+T' });
     assert.deepEqual(s.status.taken, [a]);
     s.holdShortcuts(false);
+    s.put({ ...s.presets[0], name: 'Saved while recording' });
     assert.equal(s.keys.size, 0);
+    s.holdShortcuts(true);
+    assert.equal(s.keys.size, 1);
 });
 
 test('a changed preset is no longer in use, a renamed one is; a deleted one goes back where it was', async () => {
