@@ -883,7 +883,7 @@ function openSongPlayer() {
     if (!songWindow) {
         // (No answer for the default browser on Linux: the usual ones are looked for.)
         const askDefault = async () => (app.getApplicationInfoForProtocol ? (await app.getApplicationInfoForProtocol('https://')).path : '');
-        songWindow = new SongWindow({ userData: app.getPath('userData'), askDefault, log });
+        songWindow = new SongWindow({ userData: app.getPath('userData'), askDefault, areas: () => screen.getAllDisplays().map((d) => d.workArea), log });
     }
     songWindow.open(url).catch((error) => { log(`Song player: ${error.message}`); return false; })
         .then((how) => { if (!how) shell.openExternal(url); });

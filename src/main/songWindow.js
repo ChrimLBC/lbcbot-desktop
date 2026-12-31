@@ -53,7 +53,23 @@ async function pickBrowser({ platform = process.platform, env = process.env, exi
     return usual(platform, env).find((at) => exists(at)) || null;
 }
 
-const argsFor = (url, dir, first) => [
+/**
+ * The size and place the window was last given, or null for the usual ones. Read from the browser's own settings, which keep them but
+ * find them again only for an address without a dot: they're filed under the address, split at its dots.
+ * @param {{x: number, y: number, width: number, height: number}[]} areas each screen there is now, without its taskbar
+ */
+function placeOf(dir, url, areas) {
+    try {
+        const { hostname, pathname } = new URL(url), kept = JSON.parse(fs.readFileSync(path.join(dir, 'Default', 'Preferences'), 'utf8')).browser.app_window_placement;
+        const at = `${hostname}_${pathname}`.split('.').reduce((o, key) => o[key], kept);
+        const { left: x, top: y } = at, width = at.right - x, height = at.bottom - y;
+        // (Its title bar has to be where it can be taken hold of. Windows counts a few unseen pixels round a window as its own.)
+        const there = areas.some((a) => Math.min(x + width, a.x + a.width) - Math.max(x, a.x) >= 100 && y >= a.y - 8 && y <= a.y + a.height - 40);
+        return there && !at.maximized && width >= 300 && height >= 300 ? { x, y, width, height } : null;
+    } catch { return null; }
+}
+
+const argsFor = (url, dir, place) => [
     `--app=${url}`,
     `--user-data-dir=${dir}`,
     '--no-first-run',
@@ -63,8 +79,8 @@ const argsFor = (url, dir, first) => [
     '--disable-background-timer-throttling',
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
-    // (Only the first time: after that the browser keeps the window's own size and place, and this would overrule it.)
-    ...(first ? ['--window-size=440,680'] : []),
+    `--window-size=${place ? `${place.width},${place.height}` : '440,680'}`,
+    ...(place ? [`--window-position=${place.x},${place.y}`] : []),
 ];
 
 /**
@@ -97,8 +113,10 @@ const commandOf = (pid) => { try { return execFileSync('ps', ['-ww', '-o', 'comm
 /** Whether a browser is running on this profile folder, and its process where the system says. */
 function runningOn(dir, platform = process.platform, command = commandOf) {
     if (platform === 'win32') {
-        // (The browser holds this file open for itself alone, and Windows removes it with the browser.)
-        try { fs.closeSync(fs.openSync(path.join(dir, 'lockfile'), 'r+')); return null; } catch (e) { return e.code === 'ENOENT' ? null : { pid: null }; }
+        // (The browser holds this file open for itself alone, and Windows removes it with the browser. The next one's is another file.)
+        const file = path.join(dir, 'lockfile');
+        try { fs.closeSync(fs.openSync(file, 'r+')); return null; } catch (e) { if (e.code === 'ENOENT') return null; }
+        try { return { pid: null, file: fs.statSync(file, { bigint: true }).ino }; } catch { return null; }
     }
     // Elsewhere: a link named "<machine>-<process>". One left behind by a crash may name a process that is another program by now.
     try {
@@ -126,6 +144,8 @@ const folderOf = (program) => program.split(/[\\/]/).pop().replace(/\.exe$/i, ''
 const LOOK_MS = 100;
 /** How long a start is watched: until its window's browser has its folder, so that a second press meanwhile starts no second one. */
 const START_MS = 10000;
+/** How long one that was just closed is waited for (on Windows it holds its folder up to 1.4 s more). */
+const CLOSING_MS = 2500;
 /** A browser that ends this long with nobody on its folder didn't start. (Edge can start another in its place and end.) */
 const GONE_MS = 2000;
 
@@ -134,8 +154,8 @@ const GONE_MS = 2000;
  * @returns {Promise<'opened'|'forward'|false>} false when no browser here can: open the page as any link
  */
 class SongWindow {
-    constructor({ userData, askDefault, log = () => {}, platform = process.platform, pick = pickBrowser, running = runningOn, forward = bringForward, start = spawn, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
-        Object.assign(this, { root: path.join(userData, PROFILE_DIR), askDefault, log, platform, pick, running, forward, start, wait, busy: null });
+    constructor({ userData, askDefault, areas = () => [], log = () => {}, platform = process.platform, pick = pickBrowser, running = runningOn, forward = bringForward, start = spawn, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+        Object.assign(this, { root: path.join(userData, PROFILE_DIR), askDefault, areas, log, platform, pick, running, forward, start, wait, busy: null });
     }
 
     /** (A second press while the first is at work is the first's.) */
@@ -147,7 +167,7 @@ class SongWindow {
     async openNow(url) {
         const program = await this.pick({ platform: this.platform, askDefault: this.askDefault });
         if (!program) return false;
-        const dir = path.join(this.root, folderOf(program)), first = !fs.existsSync(dir);
+        const dir = path.join(this.root, folderOf(program));
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); // (it holds a sign-in)
         // Every browser's folder, not only today's default one's: the player may be open in the one before.
         for (const name of fs.readdirSync(this.root)) {
@@ -155,8 +175,10 @@ class SongWindow {
             if (on && await this.forward({ dir: at, pid: on.pid, platform: this.platform })) return 'forward';
         }
         // One that runs with no window to bring forward is asked for one the same way: a second start on its folder is handed to it, and ends.
-        const handed = !!this.running(dir, this.platform);
-        const child = this.start(program, argsFor(url, dir, first), { detached: true, stdio: 'ignore' });
+        // (On Windows it's most likely one just closed, on its way out: waited for, or the window's last size isn't written yet.)
+        for (let at = 0; this.platform === 'win32' && at < CLOSING_MS && this.running(dir, this.platform); at += LOOK_MS) await this.wait(LOOK_MS);
+        let old = this.running(dir, this.platform);
+        const child = this.start(program, argsFor(url, dir, placeOf(dir, url, this.areas())), { detached: true, stdio: 'ignore' });
         let ended = false;
         child.once('exit', () => { ended = true; });
         const started = await new Promise((resolve) => {
@@ -166,7 +188,9 @@ class SongWindow {
         if (!started) return false;
         child.unref(); // (it goes on playing when the app closes)
         for (let at = 0, gone = 0; at < START_MS; at += LOOK_MS) {
-            if (handed ? ended : this.running(dir, this.platform)) break;
+            const on = this.running(dir, this.platform);
+            if (!on || on.pid !== old?.pid || on.file !== old?.file) old = null; // (it was on its way out: ours is a start like any other)
+            if (old ? ended : on) break;
             if (ended && (gone += LOOK_MS) >= GONE_MS) { this.log(`Song player: ${path.basename(program)} closed at once`); return false; }
             await this.wait(LOOK_MS);
         }
@@ -174,4 +198,4 @@ class SongWindow {
     }
 }
 
-module.exports = { SongWindow, pickBrowser, argsFor, runningOn, programOf, folderOf, FORWARD_MAC, PROFILE_DIR };
+module.exports = { SongWindow, pickBrowser, argsFor, placeOf, runningOn, programOf, folderOf, FORWARD_MAC, PROFILE_DIR };
