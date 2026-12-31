@@ -18,6 +18,7 @@ const { macDownloadUrl } = require('./macFeed');
 const { launchUpdate, markStore, readPendingCache } = require('./updateLaunch');
 const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
+const { SongWindow } = require('./songWindow');
 const { Vtuber, followingOf } = require('./vtuber');
 const { RECORD_DIR } = require('./vtuberRecord');
 const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage, cleanPrefs, prefsOut } = require('./vtuberCapture');
@@ -873,8 +874,18 @@ const pathOf = (target) => {
         return null;
     }
 };
-/** Our own pages that open in the system browser rather than in-app. Must match routes.SONG_PLAYER in the web app. */
-const EXTERNAL_PATHS = ['/song-player'];
+/** Our own page that never opens in-app but in a window of its own (songWindow.js). Must match routes.SONG_PLAYER in the web app. */
+const SONG_PLAYER_PATH = '/song-player';
+let songWindow = null;
+function openSongPlayer(url) {
+    if (!songWindow) {
+        // (No answer for the default browser on Linux: the usual ones are looked for.)
+        const askDefault = async () => (app.getApplicationInfoForProtocol ? (await app.getApplicationInfoForProtocol('https://')).path : '');
+        songWindow = new SongWindow({ userData: app.getPath('userData'), askDefault, log });
+    }
+    songWindow.open(url).catch((error) => { log(`Song player: ${error.message}`); return false; })
+        .then((how) => { if (!how) shell.openExternal(url); });
+}
 
 /** Is this host the site (the configured one, or either production host while the old one redirects), so the OAuth callback leg is ours rather than a stray link. */
 const isOurs = (host) => sites.isSiteHost(host, store.endpoints().siteUrl);
@@ -911,12 +922,11 @@ const windowOpenPolicy = ({ url: target }) => {
     const host = hostOf(target || '');
     const ours = isOurs(host);
     /*
-     * Pages of ours that must NOT run in here: the song player. YouTube serves ads to any plain Chromium, this app
-     * included, and the streamer's YouTube Premium login or ad blocker lives in their own browser — which an app
-     * cannot borrow or embed. So the Media Queue card's "Your browser" opens the player in the system browser.
+     * The song player must NOT run in here: YouTube serves ads to any plain Chromium, this app included, Premium can't
+     * be signed in to in one, and OBS would hear the whole app with it. It gets a window of the streamer's own browser.
      */
-    if (ours && EXTERNAL_PATHS.includes(pathOf(target))) {
-        shell.openExternal(target);
+    if (onOurSite(target) && pathOf(target) === SONG_PLAYER_PATH) {
+        openSongPlayer(new URL(target).href);
         return { action: 'deny' };
     }
     // "Confirm it's you" can't be answered in here, so its box sends the person to the same page in their browser; a

@@ -210,6 +210,11 @@ deleting the account. This app can't, because the API refuses an app's credentia
 So the website's "Confirm it's you" box offers **Open in browser**, a link to the same page marked `#open-in-browser`,
 which `windowOpenPolicy` hands to the system browser (`sites.browserTarget`). The person finishes the action there.
 
+The song player (`/song-player`) opens in a window of its own (`src/main/songWindow.js`): the streamer's own browser as a
+plain window, with a profile of its own under this app's data, so YouTube is signed in to once and stays. It is a separate
+program on purpose: OBS captures sound per program, so an Application Audio Capture on the window titled **LBCBot Song Player** hears
+the songs and nothing else. A default browser that can't (Firefox, Safari) gives way to Edge or another that's there; with none, it opens as a tab.
+
 ## Releasing, and how an installed copy updates itself
 
 Two steps, in this order (DP-1, 12-13): the tag, then the Mac script on Chris's Mac.
