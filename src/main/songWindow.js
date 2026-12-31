@@ -62,10 +62,13 @@ function placeOf(dir, url, areas) {
     try {
         const { hostname, pathname } = new URL(url), kept = JSON.parse(fs.readFileSync(path.join(dir, 'Default', 'Preferences'), 'utf8')).browser.app_window_placement;
         const at = `${hostname}_${pathname}`.split('.').reduce((o, key) => o[key], kept);
-        const { left: x, top: y } = at, width = at.right - x, height = at.bottom - y;
+        const [x, y, right, bottom] = [at.left, at.top, at.right, at.bottom].map(Math.round), width = right - x, height = bottom - y;
         // (Its title bar has to be where it can be taken hold of. Windows counts a few unseen pixels round a window as its own.)
-        const there = areas.some((a) => Math.min(x + width, a.x + a.width) - Math.max(x, a.x) >= 100 && y >= a.y - 8 && y <= a.y + a.height - 40);
-        return there && !at.maximized && width >= 300 && height >= 300 ? { x, y, width, height } : null;
+        const there = areas.find((a) => Math.min(x + width, a.x + a.width) - Math.max(x, a.x) >= 100 && y >= a.y - 8 && y <= a.y + a.height - 40);
+        if (!there || at.maximized || width < 300 || height < 300) return null;
+        // (Wider or higher than the screen is now: as big as that, from its corner, or its close button is out of reach.)
+        const wide = width > there.width, high = height > there.height;
+        return { x: wide ? there.x : x, y: high ? there.y : y, width: wide ? there.width : width, height: high ? there.height : height };
     } catch { return null; }
 }
 
@@ -178,6 +181,8 @@ class SongWindow {
         // (On Windows it's most likely one just closed, on its way out: waited for, or the window's last size isn't written yet.)
         for (let at = 0; this.platform === 'win32' && at < CLOSING_MS && this.running(dir, this.platform); at += LOOK_MS) await this.wait(LOOK_MS);
         let old = this.running(dir, this.platform);
+        // (Still there: it was starting, not closing, and its window is up by now.)
+        if (old && this.platform === 'win32' && await this.forward({ dir, pid: old.pid, platform: this.platform })) return 'forward';
         const child = this.start(program, argsFor(url, dir, placeOf(dir, url, this.areas())), { detached: true, stdio: 'ignore' });
         let ended = false;
         child.once('exit', () => { ended = true; });
