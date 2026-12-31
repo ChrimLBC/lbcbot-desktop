@@ -17,6 +17,9 @@ const { MAX_ACCOUNTS } = require('./accounts');
 
 const REFRESH_MARGIN_MS = 60_000;
 
+/** The proxy closes a socket with this when its sign-in was ended: revoked on the website, or the account suspended. */
+const CLOSE_ENDED = 4403;
+
 /**
  * Several accounts (2026-11-20): the app holds one credential per account (store.js, accounts.js) and works as the
  * ACTIVE one. Everything here — the cached token, the STOMP subscription, every call — is that account's. A switch
@@ -24,8 +27,10 @@ const REFRESH_MARGIN_MS = 60_000;
  * behind can never be taken as the new one's.
  */
 class LbcBot {
-    constructor({ onLog }) {
+    constructor({ onLog, onRefused }) {
         this.onLog = onLog || (() => {});
+        // LBCBot turned the active account's credential down just now, and it was forgotten.
+        this.onRefused = onRefused || (() => {});
         this.accessToken = null;
         this.tokenExpiresAt = 0;
         this.userId = null;
@@ -129,6 +134,7 @@ class LbcBot {
             // credential that can never work again. The account stays listed, signed out.
             this.onLog(`LBCBot no longer accepts ${this.accountName(id)} on this computer. Sign in to it again.`);
             store.signOutAccount(id, credential);
+            this.onRefused();
             return null;
         }
         if (!answer.ok) {
@@ -453,9 +459,20 @@ class LbcBot {
             });
         };
         client.onStompError = (frame) => this.onLog(`STOMP error: ${frame.headers?.message || 'unknown'}`);
+        client.onWebSocketClose = (event) => {
+            // The token in hand is the ended sign-in's, with up to an hour left on paper: the reconnect asks for a new one.
+            if (event?.code === CLOSE_ENDED && this.stompClient === client) {
+                this.accessToken = null;
+            }
+        };
         // A reconnect re-reads the token, because by then the old one may have expired.
         client.beforeConnect = async () => {
             const fresh = await this.token();
+            if (!fresh && !store.getCredential()) {
+                // Signed out: nothing to connect as. Signing in again starts a new client.
+                client.deactivate();
+                return;
+            }
             client.connectHeaders = { Authorization: `Bearer ${fresh}` };
         };
 
