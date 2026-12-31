@@ -58,14 +58,14 @@ const windowOf = (x) => x.args.filter((a) => a.startsWith('--window-'));
 
 test('it opens with a profile of its own, at the size and place it was last given', async () => {
     const s = setup(), last = { left: 100, top: 50, right: 700, bottom: 850, maximized: false }, usual = ['--window-size=440,680'];
-    const kept = [null, last, { ...last, maximized: true }, { ...last, right: 300 }, { ...last, left: 2000, right: 2600 }, '{"browser":{}}', '{"brow'];
+    const kept = [null, last, { ...last, maximized: true }, { ...last, right: 300 }, { ...last, left: 2000, right: 2600 }, '{"browser":{}}', '{"brow', { left: 99.6, top: 50, right: 3000, bottom: 2000 }];
     for (const at of kept) {
         if (at) keep(s.dir, at);
         assert.equal(await s.w.open(URL_), 'opened');
         delete s.lock.chromium;
     }
     assert.ok(s.started.every((x) => x.args.includes(`--app=${URL_}`) && x.args.includes(`--user-data-dir=${s.dir}`) && x.options.detached));
-    assert.deepEqual(s.started.map(windowOf), [usual, ['--window-size=600,800', '--window-position=100,50'], usual, usual, usual, usual, usual]);
+    assert.deepEqual(s.started.map(windowOf), [usual, ['--window-size=600,800', '--window-position=100,50'], usual, usual, usual, usual, usual, ['--window-size=1920,1040', '--window-position=0,0']]);
     assert.ok(!argsFor(URL_, s.dir, null).some((a) => /remote-debugging|enable-automation/.test(a)), 'nothing that lets another program drive a signed-in browser');
 });
 
@@ -88,6 +88,11 @@ test('pressed right after closing: one start, answered as soon as it has the fol
     setTimeout(() => { keep(win.dir, { left: 100, top: 50, right: 700, bottom: 850 }); delete win.lock.msedge; }, 10);
     assert.equal(await win.w.open(URL_), 'opened');
     assert.deepEqual(win.started.map(windowOf), [['--window-size=600,800', '--window-position=100,50']]);
+    // Windows, one that is slow to show its window: that one comes forward, no second start.
+    let looks = 0;
+    const slow = setup({ program: EDGE, platform: 'win32', lock: { msedge: 7 }, forward: async () => ++looks > 1 });
+    assert.equal(await slow.w.open(URL_), 'forward');
+    assert.equal(slow.started.length, 0);
     // Elsewhere, or a slow one: ours is started beside it and takes the folder over, so it never ends.
     const mac = setup({ platform: 'darwin', lock: { chromium: 7 }, forward: async () => false, starts: 'waits' });
     assert.equal(await mac.w.open(URL_), 'opened');
