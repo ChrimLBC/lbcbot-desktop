@@ -91,8 +91,8 @@ function run(a) {
     $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid).activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
 }`;
 
-/** The command a process was started with, or '' when there's none by that number. */
-const commandOf = (pid) => { try { return execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return ''; } };
+/** The command a process was started with, or '' when there's none by that number. (Without a language, ps spells é as M-CM-).) */
+const commandOf = (pid) => { try { return execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'en_US.UTF-8' } }); } catch { return ''; } };
 
 /** Whether a browser is running on this profile folder, and its process where the system says. */
 function runningOn(dir, platform = process.platform, command = commandOf) {
