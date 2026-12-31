@@ -5,12 +5,44 @@
  */
 import { armCalibrationOf, REST_NEAR_DEG, REST_AWAY_DEG } from '../shared/tracker/armFrame.js';
 import { remap, faceBoxOf } from '../shared/tracker/faceFrame.js';
+import { makeTrackClock } from '../shared/avatar/trackFrame.js';
 
 export const POSE_POINTS = 33, HAND_POINTS = 21, HAND_LEN = HAND_POINTS * 6 + 2;
 const HANG = { u: [0, -1, 0], f: [0, -1, 0] };
 const smooth = (x) => x * x * (3 - 2 * x);
 const angleDeg = (a, b) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))) * (180 / Math.PI);
 const orNone = (v) => (typeof v === 'number' ? v : -1);
+
+/**
+ * The camera's time of each frame on the page's clock (VT-37). A camera stamps its frames on a clock of its own; what that and the page's are
+ * apart is the least gap between a frame's stamp and when it was in hand (makeTrackClock: the last 10 to 20 s' least, so neither a slow clock
+ * over hours nor a sleep leaves it wrong). `read(cameraMs, inHand)` answers { ct, late }: `ct` when the frame was made, ms since `began` (a
+ * performance.now()), and `late` how much of the way to in hand is this frame's own. The delay every frame of the camera has can't be told.
+ *
+ * <p>A stamp of 0, or none, says nothing: the frame's time is when it was in hand. So it is for one that goes back (a camera opened again),
+ * which the fit starts over from. `again()`: another camera from here on; the times go on from the same start.
+ */
+export function cameraClock(began) {
+    const fit = makeTrackClock();
+    return {
+        again: fit.again,
+        read(cameraMs, inHand) {
+            const late = cameraMs > 0 ? fit.late(cameraMs, inHand) : 0;
+            return { ct: Math.max(0, inHand - late - began), late };
+        },
+    };
+}
+
+/** The middle one of `list` (0 for none). */
+export const medianOf = (list) => (list.length ? [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)] : 0);
+
+/**
+ * How far the avatar in OBS is behind the camera at the least, whole ms, or null while that isn't known: how late the camera's frames come to
+ * hand (`lateMs`, cameraClock's), how old they are as main sends them (`agedMs`) and half of OBS's round trip (`medianMs`; OBS on another PC is in it).
+ * Not in it, so "at least": the camera's own fixed delay, and the drawing in OBS.
+ */
+export const delayOf = (lateMs, timing) => (timing && typeof timing.agedMs === 'number' && typeof timing.medianMs === 'number'
+    ? Math.floor(lateMs + timing.agedMs + timing.medianMs / 2) : null);
 
 /**
  * What main keeps of a frame read (main's vtuberRecord.js says each field): its times, the tracker's state, each arm's rest before the gate,

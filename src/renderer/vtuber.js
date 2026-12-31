@@ -12,10 +12,13 @@
  * <p>The arms and hands (VT-10): "Arms" adds MediaPipe's Pose Landmarker and "Hands" its Hand Landmarker on the same frames, each read from
  * the app's files as the face's model is. Switched while it runs, a new tracker is made with them beside the one running, which carries on
  * until the new one takes over (the camera isn't stopped).
+ *
+ * <p>Another tracker (VT-36, vtuberOther.js) can have the face, the head or the arms. With nothing left for the webcam to do, it's let go (fitWebcam).
  */
+import { initOther } from './vtuberOther.js';
 import { makeFaceTracker } from '../shared/tracker/faceTracker.js';
 import { initCaptureCard } from './vtuberCaptureCard.js';
-import { readingOf } from './vtuberReading.js';
+import { readingOf, cameraClock, medianOf, delayOf } from './vtuberReading.js';
 
 const api = window.lbcbot.vtuber;
 const $ = (id) => document.getElementById(id);
@@ -31,6 +34,8 @@ const POSE_MODEL = '../assets/vtuber/pose_landmarker_lite.task';
 const HAND_MODEL = '../assets/vtuber/hand_landmarker.task';
 /** No face this long and the page says so (a blink or a hand across the face isn't a lost face). */
 const LOST_MS = 500;
+/** How often the page asks main how long its frames take to reach OBS (ms), while it's in view. */
+const DELAY_EVERY_MS = 1000;
 const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
 const FLASH_MS = 1400;
 /** The face reader failing this many frames in a row (a lost GPU after a sleep) stops the page and says so, rather than "No face" forever. */
@@ -79,7 +84,13 @@ const state = {
     lastFaceAt: -Infinity,
     face: false,
     cameras: [],
-    stats: { frames: 0, faces: 0, sent: 0, lat: [], rec: [] },
+    stats: { frames: 0, faces: 0, sent: 0, lat: [], rec: [], late: [] },
+    /** The camera's time of each frame on this page's clock (vtuberReading.js's cameraClock), this run's. */
+    clock: cameraClock(0),
+    /** "Camera to avatar: at least … ms" (null: not known), and when main was last asked for its part of it. */
+    delay: null,
+    delayAt: -Infinity,
+    delayGone: 0,
     /** The face's blendshape names as main last had them (the record's), '' none yet this run. */
     namesSent: '',
     /** The last "Save the last 2 minutes": { ok, name, file } or null; and the frame counter's last painted number. */
@@ -87,6 +98,9 @@ const state = {
     savingNow: false,
     counted: -1,
 };
+
+/** The other tracker's half of the page (vtuberOther.js), once the page is wired. */
+let other = null;
 
 /* ---- Reading the app's own files (file://: no fetch) ------------------------------------------------------------------------------ */
 
@@ -102,7 +116,8 @@ const readBytes = (url) => new Promise((resolve, reject) => {
 /** What the tracker reads besides the face, from the settings: the arms (Pose), and the hands with them. */
 const trackOptions = () => {
     const s = state.settings || {};
-    return { moods: s.smile ? 'smile' : 'none', arms: s.arms !== false, hands: s.arms !== false && !!s.hands };
+    const arms = s.arms !== false && (!other || other.webcamArms()); // (another tracker's arms: the webcam's needn't be read)
+    return { moods: s.smile ? 'smile' : 'none', arms, hands: arms && !!s.hands };
 };
 /** (What only a new tracker can change: the smile's a running one's setMoods.) */
 const readsOf = (o) => `${o.arms}/${o.hands}`;
@@ -169,8 +184,9 @@ async function listCameras() {
 /** `cameraId`: this camera for this run only (the Capture card's Front camera), the saved one kept; otherwise the saved one. */
 async function start(cameraId = null) {
     const run = ++state.run;
-    Object.assign(state, { phase: 'starting', why: '', blocked: false, lastFaceAt: -Infinity, face: false, namesSent: '', saved: null, counted: -1 });
-    state.stats = { frames: 0, faces: 0, sent: 0, lat: [], rec: [] };
+    Object.assign(state, { phase: 'starting', why: '', blocked: false, lastFaceAt: -Infinity, face: false, namesSent: '', saved: null, counted: -1,
+        clock: cameraClock(performance.now()), delay: null, delayAt: -Infinity });
+    state.stats = { frames: 0, faces: 0, sent: 0, lat: [], rec: [], late: [] };
     paint();
     // Main first: on a Mac it asks the system for the camera, once.
     const r = await api.start().catch(() => null);
@@ -179,11 +195,18 @@ async function start(cameraId = null) {
         fail(run, r && r.blocked ? { why: "LBCBot isn't allowed to use the camera.", blocked: true } : { why: "The camera didn't start." });
         return;
     }
+    if (!other.needsWebcam()) { state.phase = 'on'; paint(); }
+    else if (r.noCamera) lose(run, { why: "LBCBot isn't allowed to use the camera.", blocked: r.blocked });
+    else await startWebcam(run, cameraId);
+}
+
+/** The webcam and its tracker, for this run (main has started, and asked the system for the camera). */
+async function startWebcam(run, cameraId) {
     let stream;
     try {
         stream = await openCamera(cameraId || (state.settings && state.settings.cameraId));
     } catch (e) {
-        fail(run, cameraWhy(e));
+        lose(run, cameraWhy(e));
         return;
     }
     if (run !== state.run) { stopStream(stream); return; }
@@ -194,7 +217,7 @@ async function start(cameraId = null) {
         tracker = await makeTracker(opts);
     } catch (e) {
         stopStream(stream);
-        fail(run, { why: "The face reader didn't start." });
+        lose(run, { why: "The face reader didn't start." });
         return;
     }
     if (run !== state.run) { try { tracker.close(); } catch { /* closed */ } stopStream(stream); return; }
@@ -207,6 +230,29 @@ async function start(cameraId = null) {
     // (The smile switched while it started: this one takes it. Arms or Hands switched: the tracker with them takes over once it's loaded.)
     tracker.setMoods(trackOptions().moods);
     if (readsOf(trackOptions()) !== reads) retrack();
+    if (!other.needsWebcam()) fitWebcam(); // (the other tracker given all of it meanwhile)
+}
+
+/** What's left for the webcam to do may have changed while it runs: it's let go when that's nothing, opened when it's something again. */
+async function fitWebcam() {
+    if (state.phase !== 'on') return;
+    if (!other.needsWebcam()) {
+        if (state.stream) { state.run += 1; release(); }
+        Object.assign(state, { why: '', blocked: false }); // (what kept the webcam off no longer matters)
+        paint();
+        return;
+    }
+    if (state.stream) { if (state.loading || !state.tracker || readsOf(state.tracker.reads) !== readsOf(trackOptions())) retrack(); return; }
+    const run = ++state.run;
+    Object.assign(state, { phase: 'starting', why: '', blocked: false });
+    paint();
+    // (Main again: on a Mac the system is asked for the camera only now.)
+    const r = await api.start().catch(() => null);
+    if (run !== state.run) return;
+    if (!r || !r.ok) { fail(run, { why: "LBCBot isn't allowed to use the camera.", blocked: !!(r && r.blocked) }); return; }
+    if (!other.needsWebcam()) { state.phase = 'on'; paint(); return; } // (the other tracker given all of it meanwhile)
+    if (r.noCamera) { lose(run, { why: "LBCBot isn't allowed to use the camera.", blocked: r.blocked }); return; }
+    await startWebcam(run, null);
 }
 
 /** Read frames from this camera (the last one, if any, let go). */
@@ -216,6 +262,9 @@ function useStream(stream) {
     // eslint-disable-next-line no-undef
     const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
     Object.assign(state, { stream, reader });
+    state.clock.again(); // (another camera, another clock)
+    state.stats.late = [];
+    state.delay = null;
     if (old.reader) old.reader.cancel().catch(() => {});
     stopStream(old.stream);
     paint();
@@ -231,6 +280,16 @@ function release() {
     Object.assign(state, { stream: null, opening: null, reader: null, tracker: null, face: false, loading: 0, calDue: 0 });
     const pic = $('vt-pic');
     pic.getContext('2d').clearRect(0, 0, pic.width, pic.height);
+}
+
+/** The webcam can't be had, or has stopped: what another tracker moves goes on without it. Everything stops when that's nothing. */
+function lose(run, { why, blocked = false }) {
+    if (run !== state.run) return;
+    if (!other.goesOn()) { fail(run, { why, blocked }); return; }
+    state.run += 1;
+    release();
+    Object.assign(state, { phase: 'on', why: `${why} The other tracker goes on without it.`, blocked });
+    paint();
 }
 
 function fail(run, { why, blocked = false }) {
@@ -261,7 +320,7 @@ const sending = () => !!(state.status && state.status.shown && state.status.show
 async function pump(run, reader) {
     let fails = 0;
     // (Ended while it's still this run's camera: unplugged, taken away or lost. Let go of on purpose, it's another run or reader by then.)
-    const ended = () => { if (run === state.run && reader === state.reader) fail(run, { why: 'The camera stopped.' }); };
+    const ended = () => { if (run === state.run && reader === state.reader) lose(run, { why: 'The camera stopped.' }); };
     for (;;) {
         let got;
         try {
@@ -278,7 +337,10 @@ async function pump(run, reader) {
             return;
         }
         try {
+            // (Every frame, read or not: the quickest of them is what the rest go by.)
+            const { ct, late } = state.clock.read(vf.timestamp / 1000, inHand);
             const f = state.tracker.read(vf);
+            if (f) f.ct = ct;
             const now = performance.now();
             state.stats.frames += 1;
             // (Every frame read goes to main with its reading, sent or not: main keeps the last 2 minutes for "Save the last 2 minutes".
@@ -299,8 +361,10 @@ async function pump(run, reader) {
                 // (From the camera's frame in hand to its numbers handed to main: the tracker's read, mostly.)
                 state.stats.lat.push(performance.now() - inHand);
                 if (state.stats.lat.length > 300) state.stats.lat.shift();
+                state.stats.late.push(late);
+                if (state.stats.late.length > 300) state.stats.late.shift();
             }
-            if (onScreen()) { draw(vf, points, state.tracker.pose, state.tracker.hands); count(); }
+            if (onScreen()) { draw(vf, points, state.tracker.pose, state.tracker.hands); count(); askDelay(now); }
             const face = now - state.lastFaceAt < LOST_MS;
             if (face !== state.face) { state.face = face; paint(); }
             fails = 0;
@@ -311,7 +375,7 @@ async function pump(run, reader) {
         } finally {
             vf.close();
         }
-        if (fails >= READ_FAILS) { fail(run, { why: "The face reader stopped. Start again." }); return; }
+        if (fails >= READ_FAILS) { lose(run, { why: "The face reader stopped. Start again." }); return; }
     }
 }
 
@@ -374,6 +438,20 @@ function count() {
     $('vt-count').textContent = String(n);
 }
 
+/** How long the avatar takes, at the least: main's part asked for once a second, only while the page is in view and frames go out. */
+async function askDelay(now) {
+    if (!sending() || now - state.delayAt < DELAY_EVERY_MS) return;
+    state.delayAt = now;
+    // (Not asked again within two seconds, as when the camera hangs or the page was out of view: the last figure goes.)
+    clearTimeout(state.delayGone);
+    state.delayGone = setTimeout(() => { state.delay = null; paint(); }, 2 * DELAY_EVERY_MS);
+    const run = state.run, timing = await api.timing().catch(() => null);
+    // (An answer over two seconds late would put back a figure that has gone, with nothing left to take it away.)
+    if (run !== state.run || performance.now() - now > 2 * DELAY_EVERY_MS) return;
+    const ms = state.stats.late.length ? delayOf(medianOf(state.stats.late), timing) : null;
+    if (ms !== state.delay) { state.delay = ms; paint(); }
+}
+
 /** "Save the last 2 minutes" (its button or shortcut): main writes it; the preview says where, and a click shows it in its folder. */
 async function saveRecord() {
     if (state.phase !== 'on' || state.savingNow) return;
@@ -407,6 +485,7 @@ async function setReads(patch) {
         return;
     }
     paint();
+    if (!other.needsWebcam() || !state.stream) { fitWebcam(); return; } // (with another tracker on, the arms may have been the webcam's last work)
     retrack();
 }
 
@@ -608,6 +687,10 @@ function paint() {
     else if (on) setPill($('vt-state'), state.face ? 'Tracking' : 'No face', state.face ? 'on' : 'warn');
     else setPill($('vt-state'), '', 'off');
 
+    // Another tracker's say (VT-36): in the picture's corner when the face isn't the webcam's, and in the picture's place when the webcam is off.
+    if (on && other && other.pill()) setPill($('vt-state'), ...other.pill());
+    if (on && !state.stream) { $('vt-empty').hidden = false; $('vt-why').textContent = state.why || (other ? other.why() : ''); }
+
     // The camera: a list only when there's a choice.
     const sel = $('vt-camera');
     const chosen = (state.settings && state.settings.cameraId) || '';
@@ -655,13 +738,16 @@ function paint() {
     go.classList.toggle('primary', !running);
     go.classList.toggle('is-running', running);
     $('vt-go-label').textContent = running ? 'Stop' : 'Start';
-    go.title = running ? 'Stop the camera' : 'Start the camera';
+    go.title = `${running ? 'Stop' : 'Start'} ${other && !other.needsWebcam() ? 'moving your avatar' : 'the camera'}`;
 
     const line = obsLine();
     $('vt-obs-dot').className = `dot dot--${line.dot}`;
     $('vt-obs-text').textContent = line.text;
     $('vt-obs-text').title = line.text;
     $('vt-obs').classList.toggle('is-empty', !line.text);
+    const delay = $('vt-delay');
+    delay.hidden = !(on && sending() && state.delay !== null);
+    delay.textContent = delay.hidden ? '' : `Camera to avatar: at least ${state.delay} ms`;
     $('vt-obs-go').hidden = !line.settings;
     $('vt-refresh').hidden = !line.look;
 
@@ -688,6 +774,7 @@ function paint() {
     $('vt-hands').checked = arms && !!(state.settings && state.settings.hands);
     $('vt-hands-switch').classList.toggle('is-away', !arms);
     $('vt-hands').disabled = !arms;
+    if (other) other.paint();
 }
 
 /* ---- Wiring ------------------------------------------------------------------------------------------------------------------------ */
@@ -713,12 +800,13 @@ function wire() {
         if (state.calCount) { endCount(); paint(); } // (a Calibrate counting down is called off: it was for the other camera's picture)
         state.settings = await api.update({ cameraId: id });
         if (state.phase !== 'on' || pick !== state.pick) return;
+        if (!state.stream) { if (other.needsWebcam()) fitWebcam(); return; } // (another tracker going without it: this one, if the webcam is wanted)
         const run = state.run;
         let stream;
         try {
             stream = await openCamera(id);
         } catch (err) {
-            if (pick === state.pick) fail(run, cameraWhy(err));
+            if (pick === state.pick) lose(run, cameraWhy(err));
             return;
         }
         // (Another camera picked meanwhile, or stopped: this one lets go.)
@@ -754,6 +842,7 @@ function wire() {
     window.addEventListener('keydown', onKey, true);
     navigator.mediaDevices.addEventListener('devicechange', listCameras);
     api.onStatus((s) => { state.status = s; paint(); });
+    other = initOther({ api, state, paint, fitWebcam });
 }
 
 /** For the page's own checks (tools/vtuber-check.js): what it has done, in numbers. */
@@ -762,7 +851,7 @@ window.vtuberStats = () => {
     const at = (q) => (k ? Math.round(lat[Math.min(k - 1, Math.floor(q * k))] * 10) / 10 : 0);
     return {
         phase: state.phase, face: state.face, delegate: state.delegate, frames: state.stats.frames, faces: state.stats.faces, sent: state.stats.sent,
-        frameToSentMs: { median: at(0.5), p95: at(0.95) }, landmarker: state.tracker ? state.tracker.timing() : null,
+        frameToSentMs: { median: at(0.5), p95: at(0.95) }, lateMs: Math.round(medianOf(state.stats.late) * 10) / 10, delayMs: state.delay, landmarker: state.tracker ? state.tracker.timing() : null,
         reads: trackOptions(), seen: state.tracker && state.tracker.armsSeen ? state.tracker.armsSeen() : null, drawn: state.drawn,
         counter: $('vt-count').hidden ? null : $('vt-count').textContent, saved: state.saved,
         // (The record's share of a frame: its reading made and handed to main, ms.)
@@ -778,6 +867,7 @@ window.vtuberStats = () => {
     // stopped. Always, as a Start still waiting reports not tracking yet.)
     const stopped = await api.stop();
     if (stopped) state.status = stopped;
+    state.status = (await api.other.here().catch(() => null)) || state.status; // (another tracker's port opens, if its switch is on)
     state.ready = true;
     paint();
     listCameras();

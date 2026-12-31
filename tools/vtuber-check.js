@@ -682,6 +682,10 @@ async function realObs(url, password) {
             recordOut = { file: path.basename(byButton.file), frames: rec.frames.length, seconds: rec.span.seconds, results: rec.results, bytes: fs.statSync(byButton.file).size, recordMs: st.recordMs };
         }
 
+        // The time, camera to OBS: the page's in hand to sent, main's send to answer. (Before OBS goes: main lets its times go with it.)
+        const s2 = await stats();
+        const main = await page.evaluate(() => window.lbcbot.vtuber.get().then((g) => g.timing));
+
         // 7. OBS gone: said, and nothing breaks.
         const received = obs.vendor.map((x) => ({ at: x.at, ...(x.answeredAt ? { answeredAt: x.answeredAt } : {}), frame: x.d.requestData.event_data }));
         await obs.close();
@@ -704,9 +708,6 @@ async function realObs(url, password) {
         await until(async () => /Follow my face/.test(await obsText()), 2000);
         await shot('9-no-overlay-follows');
 
-        // The time, camera to OBS: the page's capture-to-sent, main's send-to-answer.
-        const s2 = await stats();
-        const main = await page.evaluate(() => window.lbcbot.vtuber.get().then((g) => g.timing));
         fs.writeFileSync(path.join(OUT, 'received.json'), JSON.stringify({ v: 1, source: 'vtuber-check', camera: path.basename(CAMERA), shots: shotAt, frames: received }));
         const bytes = obs.wire.length ? obs.wire.reduce((a, b) => a + b, 0) / obs.wire.length : 0;
         // A frame's JSON by version: the face alone, and with an arm or hand (what obs-browser hands the page).

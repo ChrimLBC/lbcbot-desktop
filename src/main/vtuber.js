@@ -4,6 +4,7 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const { performance } = require('perf_hooks');
 const { makeRecordRing, cleanReading, cleanNames, writeRecord } = require('./vtuberRecord');
+const { OtherTracker, cleanOther } = require('./vtuberOther');
 
 /**
  * The VTuber page's main half (HANDOFF-vtuber step 4 part 2, VT-9): the frames the page's face tracker makes go out to OBS, to the overlays
@@ -27,6 +28,9 @@ const { makeRecordRing, cleanReading, cleanNames, writeRecord } = require('./vtu
  *
  * <p>The record (VT-25c, vtuberRecord.js): while it tracks, the last two minutes of frames are kept here, each with the reading the page made
  * it from and what became of it; "Save the last 2 minutes" (the page's button, or its own hotkey) writes them to the app's data folder.
+ *
+ * <p>Another tracker (VT-36, vtuberOther.js): with its switch on, another app's face, head or arms take the webcam's place in the frame. Off,
+ * there is no socket, no timer and nothing of it in the way.
  */
 
 const MOODS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
@@ -38,6 +42,8 @@ const DEFAULT_HOTKEYS = Object.freeze({ happy: 'Control+Shift+1', angry: 'Contro
 /** What a hotkey can do: a mood, or save the last two minutes (the record). */
 const HOTKEY_ACTIONS = [...MOODS, 'record'];
 const RATE_HZ = 30, BURST = 2, IN_FLIGHT = 3, MOOD_EASE_MS = 200, WALK_DEBOUNCE_MS = 150, WALK_MAX_WAIT_MS = 500, REREAD_MS = 30_000, READ_TIMEOUT_MS = 8000;
+/** OBS answering no frame for this long (ms): how long frames take isn't known any more (OBS stuck or gone, or nobody before the camera). */
+const QUIET_MS = 2000;
 /**
  * The OBS events that can change which sources are shown (obs-websocket 5's Config, Scenes, Inputs, SceneItems and Ui, all in its default
  * subscription). InputSettingsChanged counts only for a browser source a walk has read: a clock or a now-playing text changes its settings
@@ -90,6 +96,8 @@ const cleanSettings = (raw, readCalibration) => {
         smile: r.smile === true,
         arms: typeof r.arms === 'boolean' ? r.arms : ARMS_DEFAULT,
         hands: typeof r.hands === 'boolean' ? r.hands : HANDS_DEFAULT,
+        // (Another tracker's, VT-36: only once it's been set.)
+        ...(r.other ? { other: cleanOther(r.other) } : {}),
     };
 };
 
@@ -327,7 +335,7 @@ class ShownWatch {
 class Vtuber {
     constructor({ bridges, readFollowing, shortcuts, load = () => ({}), save = () => {}, onStatus = () => {}, onLog = () => {},
         now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, importShared = defaultImport, record = null, onRecord = () => {},
-        mono = () => performance.now() }) {
+        mono = () => performance.now(), other = {} }) {
         Object.assign(this, { bridges, readFollowing, shortcuts, load, save, onStatus, onLog, now, setTimer, clearTimer, importShared, record, onRecord, mono });
         /** The last two minutes' frames, while tracking (the record); the save writing now, if one is. */
         this.ring = makeRecordRing();
@@ -345,12 +353,18 @@ class Vtuber {
         this.readSeq = 0;
         this.rate = makeRate({ now });
         this.moods = makeMoods({ now });
+        // (Another tracker, VT-36. `other`: a test's own door. Its own frames go out only while tracking, and only with no webcam frame to go with.)
+        this.other = new OtherTracker({
+            now: mono, setTimer, clearTimer, onLog, ...other, shared: () => this.shared, onStatus: () => this.publish(),
+            onFrame: () => { const f = this.tracking && this.shared && this.other.alone(); if (f) this.send(f); },
+        });
         this.registered = {}; // mood -> 'ok' | 'taken' | 'off'
         this.held = []; // the accelerators registered
         this.scratch = {};
         this.shared = null;
         this.sent = 0;
-        this.rtts = [];
+        /** Each OBS's last 300 answers: how long each took, how old the frame was as it went (ms), and when the last came (mono). See timesOf. */
+        this.times = new Map();
     }
 
     /** The web app's frame format and calibration check (src/shared), loaded once. */
@@ -379,15 +393,38 @@ class Vtuber {
             ...(typeof p.arms === 'boolean' ? { arms: p.arms } : {}),
             ...(typeof p.hands === 'boolean' ? { hands: p.hands } : {}),
             hotkeys: { ...now.hotkeys, ...(p.hotkeys && typeof p.hotkeys === 'object' ? p.hotkeys : {}) },
+            other: p.other && typeof p.other === 'object' ? { ...(now.other || {}), ...p.other } : now.other,
         }, readCalibration);
         this.save(next);
-        if (this.tracking && ['calibration', 'smile', 'arms', 'hands'].some((k) => Object.prototype.hasOwnProperty.call(p, k))) {
+        if (p.other && next.other) this.other.set(next.other);
+        if (this.tracking && ['calibration', 'smile', 'arms', 'hands', 'other'].some((k) => Object.prototype.hasOwnProperty.call(p, k))) {
             this.ring.event('settings', settingsOf(next), this.mono());
             this.tapEvent('settings', settingsOf(next));
         }
         if (this.tracking && p.hotkeys) this.registerHotkeys(next.hotkeys);
         this.publish();
         return next;
+    }
+
+    /** The page is there: another tracker's door opens, if its switch is on. */
+    async otherHere() {
+        const { left } = this.other, { other } = await this.settings();
+        if (left !== this.other.left) return this.status; // (gone again meanwhile)
+        if (other) this.other.set(other);
+        this.other.here(true);
+        return this.status;
+    }
+
+    /** The other tracker's head as it is now is straight ahead. Answers the settings, or null: no head is coming from it. */
+    async lookAhead() {
+        const zero = this.other.ahead();
+        return zero ? this.update({ other: { zero } }) : null;
+    }
+
+    /** The page is gone (closed, crashed, or the app quitting): as Stop, and the other tracker's door shuts. */
+    gone() {
+        this.other.here(false);
+        return this.stop();
     }
 
     /** Start, unless a Stop came after `gen` was read (index.js reads it before asking the system for the camera). */
@@ -475,7 +512,7 @@ class Vtuber {
                 bridge,
                 // (An overlay the last read didn't have, or no read: undefined, and the list is read again, at most every 30 s.)
                 follows: (id) => (this.following.has(id) ? true : this.known && this.known.has(id) ? false : undefined),
-                onChange: () => this.publish(),
+                onChange: () => { this.forgetTimes(); this.publish(); }, // (a Stop too, or another OBS's: how long frames take is read afresh)
                 onUnknown: () => { if (this.now() - this.lastRead > REREAD_MS) this.refresh(); },
                 onLog: this.onLog,
                 setTimer: this.setTimer,
@@ -498,7 +535,7 @@ class Vtuber {
         const r = reading === undefined ? null : cleanReading(reading);
         if (r && reading.names !== undefined) { const names = cleanNames(reading.names); if (names) this.ring.names = names; }
         const kept = r ? { ...r, at: this.mono(), result: '', frame: null, rtt: null } : null;
-        const result = this.send(raw, kept);
+        const result = this.send(this.other.on ? this.other.withWebcam(raw) : raw, kept);
         if (kept) {
             kept.result = result;
             this.ring.push(kept);
@@ -510,13 +547,16 @@ class Vtuber {
 
     send(raw, kept) {
         if (raw == null) return kept ? 'none' : 'bad';
-        const { readTrack, packTrack } = this.shared.track;
+        const { readTrack, packTrack, NO_TIME } = this.shared.track;
         const f = readTrack(raw, this.scratch);
         if (!f) return 'bad';
+        f.ag = NO_TIME; // (main's to say, once it goes: never the page's)
         const targets = [...this.watches].filter(([bridge, w]) => w.shown.length && bridge.connected).map(([bridge]) => bridge);
         // (Not sent: the frame as the page made it, checked.)
         if (!targets.length) { if (kept) kept.frame = packTrack(f); return 'none-shown'; }
         if (!this.rate.take()) { if (kept) kept.frame = packTrack(f); return 'capped'; }
+        // (How old it is as it goes (VT-37): the tracker's read, then what's passed since by the computer's clock, which the page and main share.)
+        if (kept) { const [, , wall, readMs] = kept.t; f.ag = readMs + Math.max(0, this.now() - wall); }
         const out = packTrack(this.moods.apply(f));
         if (kept) kept.frame = out;
         const m0 = this.mono();
@@ -527,12 +567,12 @@ class Vtuber {
             const slot = this.inFlight.get(bridge);
             if (slot.n >= IN_FLIGHT) continue;
             slot.n += 1;
-            const t0 = this.now();
-            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => { this.note(t0); answered(); }, () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
+            const t0 = this.mono(), times = this.timesOf(bridge);
+            bridge.emitEvent(this.shared.track.TRACK_EVENT, out).then(() => { this.note(times, t0, out.ag); answered(); }, () => {}).finally(() => { slot.n = Math.max(0, slot.n - 1); });
             sent += 1;
         }
         this.sent += sent;
-        if (!sent && kept) kept.frame = packTrack(f);
+        if (!sent && kept) { f.ag = NO_TIME; kept.frame = packTrack(f); }
         return sent ? 'sent' : 'busy';
     }
 
@@ -604,16 +644,42 @@ class Vtuber {
         this.registered = {};
     }
 
-    note(t0) {
-        this.rtts.push(this.now() - t0);
-        if (this.rtts.length > 300) this.rtts.shift();
+    /** One OBS's own times, so that one on another PC isn't mixed with one on this. */
+    timesOf(bridge) {
+        if (!this.times.has(bridge)) this.times.set(bridge, { rtts: [], ages: [], answeredAt: -Infinity });
+        return this.times.get(bridge);
     }
 
-    /** The time from a frame's arrival here to OBS's answer to its emit_event, the last 300: { frames, medianMs, p95Ms }. */
+    /**
+     * An OBS answered a frame sent at `t0` (mono: the computer's clock may be set meanwhile), `ag` ms old as it went (`times`: that OBS's). After
+     * a quiet spell they're read afresh: its network may be another. The frames it was stuck on, or the computer slept on, say nothing of the next,
+     * and aren't an OBS that answers: slowed down past that, how long frames take isn't known any more, whatever it was before.
+     */
+    note(times, t0, ag) {
+        const at = this.mono();
+        if (at - times.answeredAt > QUIET_MS) { times.rtts = []; times.ages = []; }
+        if (at - t0 > QUIET_MS) return;
+        times.answeredAt = at;
+        for (const [list, ms] of [[times.rtts, at - t0], [times.ages, ag]]) {
+            if (ms === undefined) continue;
+            list.push(ms);
+            if (list.length > 300) list.shift();
+        }
+    }
+
+    /** (An answer still to come goes to the times let go, never among the new ones.) */
+    forgetTimes() { this.times = new Map(); }
+
+    /**
+     * How long frames take, from the last 300 an OBS answered since its times were last read afresh: the time from a frame's arrival here to
+     * its answer to the emit_event (`medianMs`, `p95Ms`), and how old a frame is as it goes, from the picture in the page's hand (`agedMs`;
+     * null while no OBS has answered lately, or no age is known). With more than one OBS: the quickest that answers, so "at least" holds for each.
+     */
     timing() {
-        const list = [...this.rtts].sort((a, b) => a - b), k = list.length;
-        const at = (q) => (k ? list[Math.min(k - 1, Math.floor(q * k))] : 0);
-        return { frames: this.sent, medianMs: at(0.5), p95Ms: at(0.95) };
+        const at = (list, q) => { const l = [...list].sort((a, b) => a - b); return l.length ? l[Math.min(l.length - 1, Math.floor(q * l.length))] : 0; };
+        const all = [...this.times.values()].filter((t) => t.rtts.length), live = all.filter((t) => this.mono() - t.answeredAt <= QUIET_MS);
+        const [best] = (live.length ? live : all).map((t) => ({ t, ms: at(t.rtts, 0.5) })).sort((a, b) => a.ms - b.ms);
+        return { frames: this.sent, medianMs: best ? best.ms : 0, p95Ms: best ? at(best.t.rtts, 0.95) : 0, agedMs: live.length && best.t.ages.length ? at(best.t.ages, 0.5) : null };
     }
 
     get status() {
@@ -628,6 +694,7 @@ class Vtuber {
             shown: [...this.watches].filter(([, w]) => w.shown.length).map(([bridge, w]) => ({ obs: (bridge.name && bridge.name()) || bridge.status.host || 'OBS', sources: w.shown })),
             mood: this.moods.on,
             hotkeys: { ...this.registered },
+            other: this.other.status,
         };
     }
 
@@ -637,7 +704,10 @@ class Vtuber {
 }
 
 /** The settings a record notes: what changes how a frame is made. */
-const settingsOf = (s) => ({ arms: s.arms, hands: s.hands, smile: s.smile, calibration: s.calibration });
+const settingsOf = (s) => ({
+    arms: s.arms, hands: s.hands, smile: s.smile, calibration: s.calibration,
+    ...(s.other && s.other.on ? { other: { face: s.other.face, head: s.other.head, hands: s.other.hands, swap: s.other.swap } } : {}),
+});
 
 /** src/shared: the web app's trackFrame and faceFrame (ES modules: tools/sync-tracker.sh copies them). */
 async function defaultImport() {

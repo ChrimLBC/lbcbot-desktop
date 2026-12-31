@@ -17,14 +17,17 @@ const urlOf = (overlayId, host = 'https://lbcbot.com') => `${host}/component-vie
 
 /**
  * An OBS stand-in with scenes: `scenes` name -> items; `inputs` name -> url. It answers what ShownWatch asks and records each call.
- * `hold` keeps every CallVendorRequest unanswered (OBS busy).
+ * `hold` keeps every CallVendorRequest unanswered (OBS busy) until `answer()`.
  */
 class FakeObs extends EventEmitter {
     constructor({ scenes, inputs, program = 'Main', preview = null, hold = false }) {
         super();
         Object.assign(this, { scenes, inputs: { ...inputs }, program, preview, hold });
         this.calls = [];
+        this.held = [];
     }
+
+    answer() { for (const go of this.held.splice(0)) go({}); }
 
     async connect() {}
 
@@ -41,7 +44,7 @@ class FakeObs extends EventEmitter {
                 if (!this.scenes[args.sceneName]) throw new Error('No source was found');
                 return { sceneItems: this.scenes[args.sceneName].map((i) => ({ ...i })) };
             case 'GetInputSettings': return { inputSettings: { url: this.inputs[args.inputName] || '' } };
-            case 'CallVendorRequest': return this.hold ? new Promise(() => {}) : { vendorName: 'obs-browser', requestType: 'emit_event', responseData: {} };
+            case 'CallVendorRequest': return this.hold ? new Promise((go) => { this.held.push(go); }) : { vendorName: 'obs-browser', requestType: 'emit_event', responseData: {} };
             default: return {};
         }
     }
@@ -71,7 +74,7 @@ function setup({ obsOptions = {}, readFollowing = FOLLOWING, shortcuts, saved = 
     const bridge = new ObsBridge({ client, settings: () => ({ obsUrl: 'ws://127.0.0.1:4455' }), name: () => 'Main PC' });
     bridge.connected = true;
     client.own = SHOWN_EVENTS.reduce((n, e) => n + client.listenerCount(e), 0);
-    let clock = 1_000_000;
+    let clock = 1_000_000, wall = 0;
     const timers = new Map();
     let nextTimer = 1;
     const statuses = [];
@@ -88,7 +91,7 @@ function setup({ obsOptions = {}, readFollowing = FOLLOWING, shortcuts, saved = 
         load: () => store,
         save: (value) => { store = JSON.parse(JSON.stringify(value)); },
         onStatus: (s) => statuses.push(s),
-        now: () => clock,
+        now: () => clock + wall,
         mono: () => clock,
         record,
         ...(onRecord ? { onRecord } : {}),
@@ -103,7 +106,7 @@ function setup({ obsOptions = {}, readFollowing = FOLLOWING, shortcuts, saved = 
             await new Promise((r) => setImmediate(r));
         }
     };
-    return { v, bridge, client, statuses, flush, registered, tick: (ms) => { clock += ms; }, stored: () => store };
+    return { v, bridge, client, statuses, flush, registered, tick: (ms) => { clock += ms; }, setWall: (ms) => { wall += ms; }, stored: () => store };
 }
 
 const FACE = { v: 1, hy: 12.34, hp: -3, hr: 1, ex: 0.1, ey: 0, bl: 0.05, br: 0.05, mo: 0.3, aa: 0.4, ha: 0, re: 0 };
@@ -592,7 +595,7 @@ test('the record: every frame read kept with what became of it and the frame as 
     // The shortcut saves too (Control+Shift+9 unless changed), into a new file.
     tick(1000);
     registered.get('Control+Shift+9')();
-    await new Promise((r) => setTimeout(r, 50));
+    for (let n = 0; n < 500 && saved.length < 2; n += 1) await new Promise((r) => setTimeout(r, 10)); // until it's written, however busy the machine
     assert.equal(saved.length, 2);
     assert.notEqual(saved[1].file, got.file);
     assert.equal(fs.readdirSync(dir).length, 2);
@@ -627,4 +630,329 @@ test('a setting changed while it records is noted in the record; with no folder 
     none.v.frame(FACE, readingFor(1));
     assert.deepEqual(await none.v.saveRecord(), { ok: false, why: 'off' });
     none.v.stop();
+});
+
+// ---- The frame's two times (VT-37) ----
+
+const clocks = () => import('../src/renderer/vtuberReading.js');
+/** A reading whose picture came to hand on the wall clock's `wall` less its read of `readMs`. */
+const readAt = (n, wall, readMs) => { const r = readingFor(n); r.t[2] = wall; r.t[3] = readMs; return r; };
+
+test("a frame's two times: the page's `ct` goes as it is; `ag` is main's own, the read and the wait since; neither where it isn't known, and the version stays", async () => {
+    const { v, client, flush, tick } = setup();
+    await v.start();
+    await flush();
+    tick(9);
+    assert.equal(v.frame({ ...FACE, ct: 4210.4 }, readAt(1, 1_000_000, 14.2)), 'sent');
+    await flush();
+    tick(40);
+    assert.equal(v.frame({ ...FACE, ct: 4243, ag: 3 }), 'sent', 'no reading (an older page): how old it is is not known, whatever the page says');
+    await flush();
+    tick(40);
+    assert.equal(v.frame(FACE, readAt(3, 1_000_089 + 5000, 12)), 'sent', "the computer's clock set back meanwhile: the read alone, never below it");
+    await flush();
+    tick(40);
+    assert.equal(v.frame({ ...FACE, ct: -1 }, readAt(4, NaN, NaN)), 'sent');
+    await flush();
+    tick(40);
+    assert.equal(v.frame({ ...FACE, ct: 'soon' }, readAt(5, 0, 5)), 'sent', 'a time that cannot be is left out, and the frame still goes');
+    const got = vendorCalls(client).map((a) => a.requestData.event_data);
+    assert.deepEqual(got.map((f) => [f.v, f.hy, f.ct, f.ag]), [[1, 12.3, 4210, 23], [1, 12.3, 4243, undefined], [1, 12.3, undefined, 12], [1, 12.3, undefined, undefined], [1, 12.3, undefined, undefined]]);
+    assert.ok(!('ct' in got[2]) && !('ag' in got[1]));
+});
+
+test('how long the frames take, for the page: the middle age as sent and OBS\'s round trip, this run\'s alone; not known till OBS has answered', async () => {
+    const { v, flush, tick } = setup();
+    const { delayOf } = await clocks();
+    await v.start();
+    await flush();
+    assert.equal(v.timing().agedMs, null);
+    assert.equal(delayOf(0, v.timing()), null, 'nothing answered yet: no figure');
+    for (const [n, readMs] of [[1, 10], [2, 30], [3, 20]]) { v.frame(FACE, readAt(n, v.now(), readMs)); await flush(); tick(40); }
+    assert.equal(v.timing().agedMs, 20);
+    [...v.times.values()][0].rtts = [6, 6, 6];
+    assert.equal(delayOf(4.5, v.timing()), 27, 'late to hand 4.5, 20 old as sent, half of a round trip of 6: 27.5, said as at least 27');
+    assert.equal(delayOf(4.5, null), null);
+    // (OBS stuck: three frames in flight, the rest let go, no answer. The old times aren't said for ever.)
+    tick(2100);
+    assert.equal(v.timing().agedMs, null, 'no answer for 2 s: not known');
+    for (const n of [4, 5]) { v.frame(FACE, readAt(n, v.now(), 40)); await flush(); tick(40); }
+    assert.equal(v.timing().agedMs, 40, 'answering again: read afresh, not mixed with the times from before');
+    v.stop();
+    const started = v.start();
+    assert.equal(v.timing().agedMs, null, 'a new run starts its own, before it has looked at OBS again');
+    await started;
+});
+
+test('two OBSs show the avatar: the page\'s figure is the quicker one\'s, so "at least" holds for both; one that goes quiet no longer counts', async () => {
+    const { v, client, bridge, flush, tick } = setup({ obsOptions: { hold: true } });
+    const far = new FakeObs({ scenes: scenesWith(), inputs: INPUTS, hold: true });
+    const other = new ObsBridge({ client: far, settings: () => ({ obsUrl: 'ws://127.0.0.1:4456' }), name: () => 'Other PC' });
+    other.connected = true;
+    v.bridges = () => [other, bridge];
+    await v.start();
+    await flush();
+    const both = async (n) => {
+        assert.equal(v.frame(FACE, readAt(n, v.now(), 20)), 'sent');
+        tick(2); client.answer(); await flush();
+        tick(58); far.answer(); await flush();
+    };
+    for (let n = 1; n <= 3; n += 1) await both(n);
+    assert.deepEqual({ ...v.timing(), frames: 0 }, { frames: 0, medianMs: 2, p95Ms: 2, agedMs: 20 });
+    // (The near one stuck, the far one going on: the far one's figure, not the near one's from before.)
+    for (let n = 4; n <= 50; n += 1) { v.frame(FACE, readAt(n, v.now(), 20)); tick(60); far.answer(); await flush(); }
+    assert.equal(v.timing().medianMs, 60);
+    v.stop();
+});
+
+test('an answer that comes after a Stop and a new Start is not among the new run\'s times', async () => {
+    const { v, client, flush, tick } = setup({ obsOptions: { hold: true } });
+    await v.start();
+    await flush();
+    for (let n = 1; n <= 3; n += 1) v.frame(FACE, readAt(n, v.now(), 90));
+    v.stop();
+    await v.start();
+    await flush();
+    tick(400);
+    client.answer();
+    await flush();
+    assert.deepEqual([v.timing().medianMs, v.timing().agedMs], [0, null]);
+    v.stop();
+});
+
+test('OBS stuck with frames in flight, or a sleep: the ones it was stuck on are not how long frames take; nor is a computer clock set back meanwhile', async () => {
+    const { v, client, flush, tick, setWall } = setup({ obsOptions: { hold: true } });
+    await v.start();
+    await flush();
+    const one = async (n, ms) => { assert.equal(v.frame(FACE, readAt(n, v.now(), 20)), 'sent'); tick(ms); client.answer(); await flush(); tick(40); };
+    for (let n = 1; n <= 3; n += 1) { assert.equal(v.frame(FACE, readAt(n, v.now(), 20)), 'sent'); tick(40); }
+    tick(5000);
+    client.answer();
+    await flush();
+    assert.deepEqual([v.timing().medianMs, v.timing().agedMs], [0, null], 'answered at last: nothing known yet, not 5 s');
+    await one(4, 6);
+    assert.deepEqual([v.timing().medianMs, v.timing().agedMs], [6, 20], 'the next one says');
+    // (One stuck frame among quick ones: the quick ones' answers came lately, so nothing is read afresh, and it still isn't counted.)
+    v.frame(FACE, readAt(5, v.now(), 20));
+    const [late] = client.held.splice(0);
+    for (let n = 6; n <= 40; n += 1) await one(n, 60);
+    assert.equal(v.timing().p95Ms, 60);
+    v.times.values().next().value.rtts = [];
+    late({});
+    await flush();
+    assert.equal(v.timing().medianMs, 0);
+    // The computer's clock set back 5 s between a frame and its answer.
+    v.frame(FACE, readAt(41, v.now(), 20));
+    setWall(-5000);
+    tick(6);
+    client.answer();
+    await flush();
+    assert.equal(v.timing().medianMs, 6);
+    v.stop();
+});
+
+test('an OBS that slows down until every answer is over 2 s old: the figure from when it was quick goes', async () => {
+    const { v, client, flush, tick } = setup({ obsOptions: { hold: true } });
+    await v.start();
+    await flush();
+    let n = 0;
+    const send = () => { n += 1; assert.equal(v.frame(FACE, readAt(n, v.now(), 20)), 'sent'); };
+    for (let k = 0; k < 20; k += 1) { send(); tick(6); client.answer(); await flush(); tick(40); }
+    assert.deepEqual([v.timing().medianMs, v.timing().agedMs], [6, 20]);
+    // (Slower bit by bit, or the times would be read afresh by themselves: answered after 0.85 s, 1.7 s, then 2.55 s each, and never 2 s without one.)
+    const oldest = async () => { client.held.splice(0, 1)[0]({}); await flush(); };
+    send(); tick(850); send(); await oldest(); tick(850); send(); tick(850); await oldest();
+    assert.equal(v.timing().agedMs, 20, 'slower, and still known');
+    send(); tick(850); send(); tick(850);
+    for (let k = 0; k < 6; k += 1) { await oldest(); send(); tick(850); }
+    assert.equal(v.timing().agedMs, null);
+    // Quick again: read afresh.
+    client.answer(); await flush();
+    for (let k = 0; k < 3; k += 1) { send(); tick(9); client.answer(); await flush(); tick(40); }
+    assert.deepEqual([v.timing().medianMs, v.timing().agedMs], [9, 20]);
+    v.stop();
+});
+
+test('a frame no OBS had room for says no age in the record: it never went', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vt-record-'));
+    const { v, flush, tick } = setup({ record: { dir, app: {} }, obsOptions: { hold: true } });
+    await v.start();
+    await flush();
+    const got = [];
+    for (let n = 1; n <= 4; n += 1) { got.push(v.frame({ ...FACE, ct: n * 40 }, readAt(n, v.now(), 14))); tick(40); }
+    assert.deepEqual(got, ['sent', 'sent', 'sent', 'busy']);
+    assert.deepEqual(v.ring.entries().map((e) => [e.frame.ct, e.frame.ag]), [[40, 14], [80, 14], [120, 14], [160, undefined]]);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("the camera's time of a frame on the page's clock: the quickest frame's gap, a late frame's lateness taken off", async () => {
+    const { cameraClock } = await clocks();
+    const c = cameraClock(1000), late = [0, 12, 3, 30, 0, 7], out = late.map((l, i) => c.read(5e6 + i * 33, 1500 + i * 33 + l));
+    assert.deepEqual(out.map((x) => x.late), late);
+    assert.deepEqual(out.map((x) => x.ct), late.map((_, i) => 500 + i * 33), 'evenly apart as the camera made them, however they came to hand');
+    // (Nine held up 300 ms and in hand together: each its own time still.)
+    const bunch = Array.from({ length: 9 }, (_, i) => c.read(5e6 + (6 + i) * 33, 1500 + 6 * 33 + 300));
+    assert.deepEqual(bunch.map((x) => x.ct), bunch.map((_, i) => 500 + (6 + i) * 33));
+});
+
+test('a camera whose stamp says nothing: 0, none, or one that goes back is the time in hand, and the next good ones are read afresh', async () => {
+    const { cameraClock } = await clocks();
+    for (const bad of [0, NaN, undefined, -5]) assert.deepEqual(cameraClock(100).read(bad, 160), { ct: 60, late: 0 });
+    const c = cameraClock(0);
+    c.read(9e6, 100); c.read(9e6 + 33, 140);
+    assert.equal(c.read(0, 170).ct, 170);
+    assert.deepEqual(c.read(9e6 + 100, 215), { ct: 200, late: 15 }, 'the fit from before a stamp of 0 still holds');
+    assert.deepEqual(c.read(50, 260), { ct: 260, late: 0 }, 'back to a small stamp: a camera opened again');
+    assert.deepEqual(c.read(83, 313), { ct: 293, late: 20 }, '…and it is fitted from there');
+});
+
+test('a sleep, another camera, and a camera clock a little slow over hours: a frame is never read as minutes late', async () => {
+    const { cameraClock } = await clocks();
+    const c = cameraClock(0);
+    for (let i = 0; i < 100; i += 1) c.read(7e6 + i * 33, 1000 + i * 33);
+    // (The page's clock went on two hours while the camera's stood; and the other way round.)
+    assert.deepEqual(c.read(7e6 + 3333, 7_200_000 + 4333), { ct: 7_204_333, late: 0 });
+    assert.equal(c.read(7e6 + 3366 + 7_200_000, 7_200_000 + 4366).late, 0);
+    // (Another camera a second later, its clock 200 ms behind this one's: unsaid, that would read as 200 ms late.)
+    const d = cameraClock(0);
+    d.read(5000, 1000); d.read(5033, 1033);
+    d.again();
+    assert.deepEqual(d.read(5866, 2066), { ct: 2066, late: 0 });
+    // (Six hours at 30 a second on a clock 100 parts in a million slow: 2.2 s behind by the end.)
+    const slow = cameraClock(0);
+    let worst = 0;
+    for (let i = 0; i < 6 * 3600 * 30; i += 1) { const at = (i * 100) / 3; worst = Math.max(worst, slow.read(1 + at * (1 - 1e-4), at + 50).late); }
+    assert.ok(worst < 2.5, `${worst}`);
+});
+
+/**
+ * The page's own camera loop: its functions cut out of renderer/vtuber.js as they are (the page itself needs a browser), over stand-ins for the
+ * camera, the tracker and main, on a hand-wound clock. `shown()`: the figure as last painted.
+ */
+async function pageLoop() {
+    const { cameraClock, medianOf, delayOf } = await clocks();
+    const src = `\n${fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'vtuber.js'), 'utf8').replace(/\r\n/g, '\n')}`;
+    const cut = (head, end) => { const i = src.indexOf(`\n${head}`); assert.ok(i >= 0, `renderer/vtuber.js has no "${head}"`); return src.slice(i, src.indexOf(end, i + 1) + end.length); };
+    let clock = 5000, shown = null, nextTimer = 1;
+    const timers = new Map(), sent = [], main = { asked: 0, held: null };
+    const state = { run: 1, stream: null, reader: null, tracker: null, face: false, lastFaceAt: 0, calDue: 0, loading: 0, delay: null, delayAt: -Infinity, delayGone: 0,
+        status: { shown: ['LBCBot - Avatar'] }, clock: cameraClock(clock), stats: { frames: 0, faces: 0, sent: 0, lat: [], rec: [], late: [] } };
+    state.tracker = { landmarks: [{ x: 0.5, y: 0.5 }], pose: null, hands: null, read: () => ({ ...FACE }) };
+    const given = {
+        state, cameraClock, medianOf, delayOf,
+        performance: { now: () => clock },
+        setTimeout: (fn, ms) => { timers.set(nextTimer, { at: clock + ms, fn }); return nextTimer++; },
+        clearTimeout: (id) => timers.delete(id),
+        MediaStreamTrackProcessor: function made({ track }) { return { readable: { getReader: () => track } }; },
+        api: {
+            frame: (f) => sent.push(f),
+            timing: () => { main.asked += 1; const got = { frames: 1, medianMs: 2, p95Ms: 2, agedMs: 20 }; return main.held ? new Promise((go) => { main.held.push(() => go(got)); }) : Promise.resolve(got); },
+        },
+        paint: () => { shown = state.delay; },
+        onScreen: () => true,
+        readingOf: () => null, readCtx: () => null, calibrate: async () => {}, draw() {}, count() {}, stopStream() {},
+        fail: (_run, { why }) => assert.fail(why),
+    };
+    const page = new Function(...Object.keys(given), [
+        ...['DELAY_EVERY_MS', 'LOST_MS', 'READ_FAILS', 'sending'].map((name) => cut(`const ${name} = `, ';\n')),
+        ...['function useStream(', 'async function pump(', 'async function askDelay('].map((head) => cut(head, '\n}\n')),
+        'return { useStream };',
+    ].join('\n'))(...Object.values(given));
+    const flush = () => new Promise((r) => { setImmediate(r); });
+    /** Time passes, the timers that come due run. */
+    const wind = async (ms) => {
+        const end = clock + ms;
+        for (;;) {
+            const [due] = [...timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at);
+            if (!due) break;
+            timers.delete(due[0]);
+            clock = Math.max(clock, due[1].at);
+            due[1].fn();
+        }
+        clock = end;
+        await flush();
+    };
+    /** A camera (its stream, its track and the track's reader in one); `from`: its own clock at its first frame. */
+    const camera = (from) => {
+        let next = null, stamp = from, was = 0;
+        const cam = {
+            getVideoTracks: () => [cam],
+            read: () => new Promise((go) => { next = go; }),
+            cancel: async () => { if (next) next({ done: true }); },
+            /** `n` frames at 30 a second, each in hand `late(i)` ms late. */
+            give: async (n, late = () => 0) => {
+                for (let i = 0; i < n; i += 1) {
+                    await wind(33 + late(i) - was); // (the one after a late one is in hand that much sooner after it)
+                    was = late(i);
+                    stamp += 33;
+                    next({ value: { timestamp: stamp * 1000, close() {} } });
+                    await flush();
+                }
+            },
+        };
+        return cam;
+    };
+    return { page, state, sent, main, camera, wind, flush, shown: () => shown };
+}
+
+test("the page's camera loop: each frame goes with its time, and main is asked once a second how long frames take", async () => {
+    const { page, sent, main, camera, shown } = await pageLoop();
+    const cam = camera(70_000);
+    page.useStream(cam);
+    await cam.give(60, (i) => (i % 3 === 2 ? 12 : 0));
+    assert.deepEqual(sent.map((f) => f.ct), Array.from({ length: 60 }, (_, i) => 33 * (i + 1)), "the camera's even steps, the late ones' lateness taken off");
+    assert.equal(main.asked, 2, 'in two seconds');
+    assert.equal(shown(), 21, '20 old as sent and half of a round trip of 2, a third of the frames late: the middle one is not');
+});
+
+test('the camera hangs without ending: the figure goes two seconds after it was last asked for, and is back with the frames', async () => {
+    const { page, camera, wind, shown } = await pageLoop();
+    const cam = camera(70_000);
+    page.useStream(cam);
+    await cam.give(1);
+    assert.equal(shown(), 21);
+    await wind(1990);
+    assert.equal(shown(), 21);
+    await wind(20);
+    assert.equal(shown(), null);
+    await cam.give(1);
+    assert.equal(shown(), 21);
+});
+
+test("another camera picked: the figure goes at once, the one before's lateness with it, and the frames' times go on", async () => {
+    const { page, state, sent, camera, wind, shown } = await pageLoop();
+    // (The other's clock half a second apart from the first's: read against the first's, each of its frames would be half a second late.)
+    const cam = camera(70_000), other = camera(70_660);
+    page.useStream(cam);
+    await cam.give(20, (i) => (i && i < 19 ? 15 : 0));
+    assert.equal(shown(), 21);
+    assert.equal(state.stats.late.length, 20);
+    page.useStream(other);
+    assert.equal(shown(), null);
+    assert.equal(state.stats.late.length, 0);
+    await wind(500);
+    await other.give(40);
+    assert.equal(shown(), 21);
+    const cts = sent.map((f) => f.ct);
+    assert.deepEqual(cts.slice(1).map((ct, i) => ct - cts[i]), Array.from({ length: 59 }, (_, i) => (i === 19 ? 533 : 33)));
+});
+
+test('main slow to say how long frames take: said if it answers within two seconds, and never put back once the figure has gone', async () => {
+    const { page, main, camera, wind, flush, shown } = await pageLoop();
+    const cam = camera(70_000), answer = async () => { for (const go of main.held.splice(0)) go(); await flush(); };
+    main.held = [];
+    page.useStream(cam);
+    await cam.give(1);
+    await wind(1500);
+    await answer();
+    assert.equal(shown(), 21);
+    await wind(600);
+    assert.equal(shown(), null);
+    // (Asked, then the camera hangs, and main answers after two and a half seconds.)
+    await cam.give(1);
+    await wind(2500);
+    await answer();
+    assert.equal(shown(), null);
+    await wind(3_600_000);
+    assert.equal(shown(), null);
 });

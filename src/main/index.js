@@ -20,6 +20,7 @@ const { applyTwitchPasskeyPolicy } = require('./twitchPasskeys');
 const { keepChatOnRaid } = require('./raidChat');
 const { SongWindow } = require('./songWindow');
 const { Vtuber, followingOf } = require('./vtuber');
+const { needsWebcam, usesOther } = require('./vtuberOther');
 const { RECORD_DIR } = require('./vtuberRecord');
 const { VtuberCapture, CAPTURE_DIR, cleanCardStart, fromPage, cleanPrefs, prefsOut } = require('./vtuberCapture');
 const { CaptureReport } = require('./vtuberCaptureReport');
@@ -186,7 +187,7 @@ function createWindow() {
     mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     // (A page that crashed has no camera: its hotkeys and OBS listeners let go, as on close. Loaded again, it starts stopped.)
     mainWindow.webContents.on('render-process-gone', () => {
-        if (vtuber) vtuber.stop();
+        if (vtuber) vtuber.gone();
         // (A capture session is shown only by this page: with it gone, the session stops (CAP-2).)
         if (capture && capture.s) capture.stop('the app window crashed');
     });
@@ -201,7 +202,7 @@ function createWindow() {
         // (A capture session goes with the app's window: its hidden window would keep the app open.)
         if (capture) capture.stop('main window closed');
         // (The page's camera went with it: its hotkeys and OBS listeners go too.)
-        if (vtuber) vtuber.stop();
+        if (vtuber) vtuber.gone();
     });
 }
 
@@ -2060,6 +2061,8 @@ function registerIpc() {
         if (!fromOwnWindow(event)) return null;
         return { settings: await vtuber.settings(), status: vtuber.status, platform: process.platform, timing: vtuber.timing(), testRun: TEST_RUN };
     });
+    // (How long its frames take to reach OBS, for the page's "Camera to avatar": asked once a second while it's in view.)
+    ipcMain.handle('vtuber-timing', async (event) => (fromOwnWindow(event) ? vtuber.timing() : null));
     // "Save the last 2 minutes": main picks the file (the record folder, a new name each time); "Show it" opens that folder at the last one.
     ipcMain.handle('vtuber-save-record', async (event) => (fromOwnWindow(event) ? vtuber.saveRecord('button') : null));
     ipcMain.handle('vtuber-show-record', async (event) => {
@@ -2078,8 +2081,9 @@ function registerIpc() {
         if (!fromOwnWindow(event)) return { ok: false };
         // (A Stop while the system asks about the camera, or the window closed, and this Start lands nowhere.)
         const gen = vtuber.gen;
-        const camera = await cameraAllowed();
-        if (!camera.ok) return camera;
+        // (Another tracker doing all of it: no camera, so nothing to ask. Doing some of it: it goes on when the camera isn't allowed, and the page says so.)
+        const settings = await vtuber.settings(), camera = needsWebcam(settings) ? await cameraAllowed() : { ok: true };
+        if (!camera.ok && !usesOther(settings)) return camera;
         if (gen !== vtuber.gen || !fromOwnWindow(event)) return { ok: false, stopped: true };
         // (Tracking goes on behind OBS, the window covered or minimized: Chromium would otherwise slow its timers.)
         mainWindow.webContents.setBackgroundThrottling(false);
@@ -2090,7 +2094,7 @@ function registerIpc() {
         }
         // (A capture session that stopped while this started throttled the page before tracking was on: not now it is.)
         if (fromOwnWindow(event)) mainWindow.webContents.setBackgroundThrottling(false);
-        return { ok: true, status };
+        return { ok: true, status, ...(camera.ok ? {} : { noCamera: true, blocked: !!camera.blocked }) };
     });
     ipcMain.handle('vtuber-stop', async (event) => {
         if (!fromOwnWindow(event)) return null;
@@ -2099,6 +2103,11 @@ function registerIpc() {
         return vtuber.stop();
     });
     ipcMain.handle('vtuber-refresh', async (event) => (fromOwnWindow(event) ? vtuber.refresh() : null));
+    // Another tracker (VT-36, vtuberOther.js): its settings go by 'vtuber-update'. Here the page says it's there, asks for its port again (another
+    // app had it), and takes its head as straight ahead.
+    ipcMain.handle('vtuber-other-here', async (event) => (fromOwnWindow(event) ? vtuber.otherHere() : null));
+    ipcMain.handle('vtuber-other-again', async (event) => { if (fromOwnWindow(event)) vtuber.other.again(); });
+    ipcMain.handle('vtuber-other-ahead', async (event) => (fromOwnWindow(event) ? vtuber.lookAhead() : null));
     ipcMain.handle('vtuber-mood', async (event, mood) => (fromOwnWindow(event) ? vtuber.pressMood(mood) : null));
     ipcMain.handle('vtuber-hold-keys', async (event, on) => (fromOwnWindow(event) ? vtuber.holdKeys(on === true) : null));
     ipcMain.handle('vtuber-camera-settings', async (event) => {
@@ -2445,7 +2454,7 @@ app.on('before-quit', (event) => {
 
 // (The VTuber page's hotkeys are the system's while it tracks: given back on the way out, whatever stopped it.)
 app.on('will-quit', () => {
-    if (vtuber) vtuber.stop();
+    if (vtuber) vtuber.gone();
     globalShortcut.unregisterAll();
 });
 

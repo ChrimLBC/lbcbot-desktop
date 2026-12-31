@@ -75,6 +75,7 @@ contextBridge.exposeInMainWorld('lbcbot', {
         openCameraSettings: () => ipcRenderer.invoke('vtuber-camera-settings'),
         // (With each frame read, sent or not, the reading it was made from: kept by main for "Save the last 2 minutes", numbers only.)
         frame: (frame, reading) => ipcRenderer.send('vtuber-frame', frame, reading),
+        timing: () => ipcRenderer.invoke('vtuber-timing'),
         saveRecord: () => ipcRenderer.invoke('vtuber-save-record'),
         // The Capture card (test tools): main checks every argument and names every file; the page gets the status and previews back.
         capture: {
@@ -101,6 +102,12 @@ contextBridge.exposeInMainWorld('lbcbot', {
                 ipcRenderer.on('vtuber-capture-thumb', listener);
                 return () => ipcRenderer.removeListener('vtuber-capture-thumb', listener);
             },
+        },
+        // Another tracker (VT-36): the page is there; try its port again; its head as it is now is straight ahead. Its settings go by `update`.
+        other: {
+            here: () => ipcRenderer.invoke('vtuber-other-here'),
+            again: () => ipcRenderer.invoke('vtuber-other-again'),
+            ahead: () => ipcRenderer.invoke('vtuber-other-ahead'),
         },
         showRecord: () => ipcRenderer.invoke('vtuber-show-record'),
         testRunDone: (result) => ipcRenderer.invoke('vtuber-test-run-done', result),
