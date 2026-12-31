@@ -877,7 +877,9 @@ const pathOf = (target) => {
 /** Our own page that never opens in-app but in a window of its own (songWindow.js). Must match routes.SONG_PLAYER in the web app. */
 const SONG_PLAYER_PATH = '/song-player';
 let songWindow = null;
-function openSongPlayer(url) {
+function openSongPlayer() {
+    // The page's own address as the site knows it, whatever the link said: only that one keeps the title OBS looks for.
+    const url = new URL(SONG_PLAYER_PATH, store.endpoints().siteUrl).href;
     if (!songWindow) {
         // (No answer for the default browser on Linux: the usual ones are looked for.)
         const askDefault = async () => (app.getApplicationInfoForProtocol ? (await app.getApplicationInfoForProtocol('https://')).path : '');
@@ -925,8 +927,8 @@ const windowOpenPolicy = ({ url: target }) => {
      * The song player must NOT run in here: YouTube serves ads to any plain Chromium, this app included, Premium can't
      * be signed in to in one, and OBS would hear the whole app with it. It gets a window of the streamer's own browser.
      */
-    if (onOurSite(target) && pathOf(target) === SONG_PLAYER_PATH) {
-        openSongPlayer(new URL(target).href);
+    if (ours && pathOf(target) === SONG_PLAYER_PATH) {
+        openSongPlayer();
         return { action: 'deny' };
     }
     // "Confirm it's you" can't be answered in here, so its box sends the person to the same page in their browser; a
